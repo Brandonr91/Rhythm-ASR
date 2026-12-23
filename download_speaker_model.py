@@ -22,7 +22,7 @@ def download_speaker_model(target_dir: Path = DEFAULT_SPEAKER_DIR) -> Path:
         return dst
     tmp = dst.with_suffix(".partial")
     print(f"[download] Fetching {MODEL_NAME} ...")
-    req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "parakeet-asr"})
+    req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "rhythm-asr"})
     with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
         while True:
             chunk = resp.read(1 << 18)

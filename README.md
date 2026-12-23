@@ -1,4 +1,4 @@
-# Parakeet ASR Pro
+# Rhythm-ASR
 
 A standalone, ground-up Windows 10/11 local AI live-captioning, speaker-diarization, and transcript-intelligence desktop suite. Runs **100% locally** on `onnxruntime-gpu` (or CPU fallback) + `PySide6` with **zero PyTorch dependencies**, **zero subscriptions**, and **zero cloud audio uploads**.
 
@@ -238,7 +238,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `requirements.txt` / `requirements-cpu.txt` | Pinned NVIDIA CUDA 12 (`onnxruntime-gpu`) and CPU-only (`onnxruntime`) dependency manifests |
 | `config.example.json` | Clean reference starter configuration (`config.json` is auto-generated locally and gitignored) |
 | `OPTIMIZATION_LOG.md` | Commit-by-commit optimization ledger, 1:1 reproducible telemetry progression, and verified engineering invariants |
-| `LICENSE` | MIT License for the Parakeet ASR Pro application code |
+| `LICENSE` | MIT License for the Rhythm-ASR application code |
 
 ---
 
@@ -256,10 +256,10 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 
 ## Privacy, Git Hygiene & Optional Cleanup
 
-* **Local-Only Runtime Data:** `config.json`, `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `parakeet-asr.log`, raw `.wav`/`.flac`/`.mp3`/`.npz` captures, and `.env` secrets are excluded via `.gitignore`.
+* **Local-Only Runtime Data:** `config.json`, `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `rhythm-asr.log`, raw `.wav`/`.flac`/`.mp3`/`.npz` captures, and `.env` secrets are excluded via `.gitignore`.
 * **No Stored Cloud Secrets:** Custom OpenAI-compatible endpoints in the Analyzer store only an environment variable name (never a raw API key).
 * **Optional Windows Shortcut Cleanup:**
   ```powershell
-  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Parakeet ASR Pro.lnk" -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Parakeet ASR Pro.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Rhythm-ASR.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Rhythm-ASR.lnk" -ErrorAction SilentlyContinue
   ```

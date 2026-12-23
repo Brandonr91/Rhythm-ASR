@@ -1,4 +1,4 @@
-"""Opt-in, zero-dependency JSONL diagnostic telemetry logger for Parakeet ASR.
+"""Opt-in, zero-dependency JSONL diagnostic telemetry logger for Rhythm-ASR.
 
 When disabled (`enabled=False`), all emit calls short-circuit immediately with
 negligible overhead. When enabled, events are serialized on a background writer

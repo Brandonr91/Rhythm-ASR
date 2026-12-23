@@ -1,4 +1,4 @@
-"""Stitch iOS-redesigned 3-tab Settings panel for Parakeet ASR."""
+"""Stitch iOS-redesigned 3-tab Settings panel for Rhythm-ASR."""
 
 from __future__ import annotations
 
@@ -238,7 +238,7 @@ class TranscriptAnalyzerDialog(QDialog):
         self.ctrl = app_ctrl
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setWindowTitle("Parakeet ASR - Transcript Analyzer")
+        self.setWindowTitle("Rhythm-ASR - Transcript Analyzer")
         self.setMinimumSize(460, 680)
         self.resize(520, 840)
 
@@ -473,7 +473,7 @@ class TranscriptAnalyzerDialog(QDialog):
         self.fast_think_btn.setToolTip("Disable hidden reasoning tokens in Ollama/Qwen3.5 for much faster output")
         self.fast_think_btn.toggled.connect(self._save_preferences)
         self.unload_gpu_btn = IOSPillToggle("Unload ASR GPU", tint=True)
-        self.unload_gpu_btn.setToolTip("Release Parakeet/Cohere/ReDimNet2 VRAM before local LLM inference on 16 GB GPU")
+        self.unload_gpu_btn.setToolTip("Release Parakeet/Cohere/ReDimNet2 VRAM before local LLM inference")
         self.unload_gpu_btn.toggled.connect(self._save_preferences)
         self.auto_save_md_btn = IOSPillToggle("Auto-save .summary.md", tint=True)
         self.auto_save_md_btn.setToolTip("Automatically save output next to the active/loaded transcript file")
@@ -1056,7 +1056,7 @@ class SettingsWindow(QWidget):
     def __init__(self, app_ctrl: "OverlayApp") -> None:
         super().__init__(None)
         self.ctrl = app_ctrl
-        self.setWindowTitle("Parakeet ASR - Settings")
+        self.setWindowTitle("Rhythm-ASR - Settings")
         self.setMinimumWidth(548)
         self.resize(560, 880)
         self._did_initial_fit = False
@@ -1160,7 +1160,7 @@ class SettingsWindow(QWidget):
         self.btn_quit = QPushButton("Quit")
         self.btn_quit.setObjectName("dangerBtn")
         self.btn_quit.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_quit.setToolTip("Quit Parakeet ASR completely")
+        self.btn_quit.setToolTip("Quit Rhythm-ASR completely")
         self.btn_quit.clicked.connect(self.ctrl.qapp.quit)
 
         right_btns.addWidget(self.btn_theme)

@@ -73,7 +73,7 @@ def download_resnet293() -> Path:
         return dst
     tmp = dst.with_suffix(".partial")
     print(f"[download] Fetching {RESNET_NAME} (~109 MB) ...")
-    req = urllib.request.Request(RESNET_URL, headers={"User-Agent": "parakeet-asr"})
+    req = urllib.request.Request(RESNET_URL, headers={"User-Agent": "rhythm-asr"})
     with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
         while True:
             chunk = resp.read(1 << 18)
@@ -265,7 +265,7 @@ def download_cohere_nano(precision: str = "fp32") -> Path:
 def main(argv: list[str] | None = None) -> int:
     from download_speaker_model import download_speaker_model
 
-    parser = argparse.ArgumentParser(description="Download Parakeet ASR Pro ONNX speaker, VAD, and refiner models.")
+    parser = argparse.ArgumentParser(description="Download Rhythm-ASR ONNX speaker, VAD, and refiner models.")
     parser.add_argument(
         "--tier",
         choices=("best", "fast", "balanced", "eco", "all"),

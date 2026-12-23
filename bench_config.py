@@ -1,4 +1,4 @@
-"""Standalone zero-install A/B performance benchmark harness for Parakeet ASR.
+"""Standalone zero-install A/B performance benchmark harness for Rhythm-ASR.
 
 Benchmarks config.json, built-in MODEL_PRESETS, and ad-hoc beta config overrides
 in strictly isolated sequential subprocesses (one per config variant) so ONNX
@@ -135,7 +135,7 @@ def summarize_ms(values: list[float]) -> dict[str, float | int]:
 # ---------------------------------------------------------------------------
 
 def detect_live_overlay_processes() -> tuple[list[dict[str, Any]], str]:
-    """Detect active parakeet-asr GPU processes on Windows. Returns (procs, warning)."""
+    """Detect active Rhythm-ASR GPU processes on Windows. Returns (procs, warning)."""
     if os.name != "nt":
         return [], ""
     ps_cmd = (
@@ -808,7 +808,7 @@ def parse_override_value(raw_val: str, current_val: Any) -> Any:
 
 def render_markdown_report(summary: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append(f"# Parakeet ASR Config Benchmark Report ({summary['run_id']})")
+    lines.append(f"# Rhythm-ASR Config Benchmark Report ({summary['run_id']})")
     lines.append("")
     lines.append(f"- **Timestamp**: {summary['timestamp']}")
     lines.append(f"- **Modes**: `{summary['modes']}` | **Trials (burst)**: `{summary['trials']}` | **48 kHz loopback sim**: `{summary['simulate_48k']}`")
@@ -900,7 +900,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Standalone A/B performance benchmark for Parakeet ASR config.")
+    parser = argparse.ArgumentParser(description="Standalone A/B performance benchmark for Rhythm-ASR config.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Base config.json path")
     parser.add_argument("--presets", type=str, default="", help="'all' or comma-separated MODEL_PRESETS names")
     parser.add_argument("--override", action="append", default=[], help="Beta config override key=value (repeatable)")
@@ -929,7 +929,7 @@ def main() -> int:
     if live_procs and not args.allow_live_app:
         pids = ", ".join(str(p["pid"]) for p in live_procs)
         print(
-            f"ERROR: Live parakeet-asr overlay process detected (PID: {pids}).\n"
+            f"ERROR: Live Rhythm-ASR overlay process detected (PID: {pids}).\n"
             "Pause or close the system-tray app first for clean isolated GPU benchmarks,\n"
             "or re-run with --allow-live-app to benchmark on the shared GPU anyway.",
             file=sys.stderr,
@@ -998,7 +998,7 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
 
-    print(f"Starting Parakeet ASR benchmark run {run_id} ({len(variants)} variant(s), sequential GPU isolation)...")
+    print(f"Starting Rhythm-ASR benchmark run {run_id} ({len(variants)} variant(s), sequential GPU isolation)...")
     if live_procs:
         print(f"WARNING: {len(live_procs)} live overlay_app.py process(es) active (--allow-live-app set).")
 

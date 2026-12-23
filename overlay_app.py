@@ -1,4 +1,4 @@
-"""Parakeet ASR Pro OLED Overlay (Low-Latency Streaming, Speaker ID + VAD, 2nd-Pass Refiner).
+"""Rhythm-ASR OLED Overlay (Low-Latency Streaming, Speaker ID + VAD, 2nd-Pass Refiner).
 
 Launch:
   pythonw.exe overlay_app.py             # quiet tray start (ideal for Windows Startup)
@@ -80,8 +80,8 @@ from ui_theme import UI_THEMES, build_stylesheet
 APP_DIR = Path(__file__).resolve().parent
 MODEL_DIR = APP_DIR / "models" / "parakeet-unified-en-0.6b-streaming-240ms"
 TRANSCRIPTS_DIR = APP_DIR / "transcripts"
-LOG_FILE = APP_DIR / "parakeet-asr.log"
-INSTANCE_KEY = "ParakeetASR-Overlay-v1"
+LOG_FILE = APP_DIR / "rhythm-asr.log"
+INSTANCE_KEY = "RhythmASR-Overlay-v1"
 ERROR_ALREADY_EXISTS = 183
 _INSTANCE_MUTEX = None
 
@@ -798,7 +798,7 @@ class CaptionOverlay(QWidget):
         self._cached_font: QFont | None = None
         self._cached_fm: QFontMetricsF | None = None
 
-        self.setWindowTitle("Parakeet ASR Overlay")
+        self.setWindowTitle("Rhythm-ASR Overlay")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -902,7 +902,7 @@ class CaptionOverlay(QWidget):
         self._scroll = 0.0
         self.update()
 
-    def flash_guide(self, text: str = "Parakeet ASR: drag to move, drag edges to resize", ms: int = 5000) -> None:
+    def flash_guide(self, text: str = "Rhythm-ASR: drag to move, drag edges to resize", ms: int = 5000) -> None:
         self.guide_text = text
         self._flash_guide = True
         self._flash_timer.start(ms)
@@ -1073,7 +1073,7 @@ class CaptionOverlay(QWidget):
             if not self.lines:
                 p.setFont(QFont("Segoe UI", 13))
                 p.setPen(QColor("#D0EAEAEA"))
-                msg = self.guide_text or "Parakeet ASR (drag to move, drag edges to resize, Ctrl+Wheel font)"
+                msg = self.guide_text or "Rhythm-ASR (drag to move, drag edges to resize, Ctrl+Wheel font)"
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, msg)
                 p.end()
                 return
@@ -1438,7 +1438,7 @@ class OverlayApp(QObject):
         self._icons = {s: _make_tray_icon(s) for s in STATE_COLORS}
         self.qapp.setWindowIcon(self._icons["live"])
         self.tray = QSystemTrayIcon(self._icons["live"], self.qapp)
-        self.tray.setToolTip("Parakeet ASR")
+        self.tray.setToolTip("Rhythm-ASR")
         self.tray.activated.connect(self._on_tray_click)
         self._build_tray_menu()
         self.tray.show()
@@ -1462,7 +1462,7 @@ class OverlayApp(QObject):
 
     def _build_tray_menu(self) -> None:
         menu = QMenu()
-        hdr = menu.addAction("Parakeet ASR Pro")
+        hdr = menu.addAction("Rhythm-ASR")
         hdr.setEnabled(False)
         menu.addSeparator()
         self.act_toggle = menu.addAction("Pause captions (Ctrl+Alt+S)", self.toggle_live)
@@ -1504,7 +1504,7 @@ class OverlayApp(QObject):
         if self.cfg.visible:
             self.overlay.show()
             if not self.cfg.locked:
-                self.overlay.flash_guide("Parakeet ASR ready (drag to move, edges to resize)", ms=3500)
+                self.overlay.flash_guide("Rhythm-ASR ready (drag to move, edges to resize)", ms=3500)
         if self.cfg.autostart_live:
             self.worker.start()
         if open_settings:
@@ -1553,7 +1553,7 @@ class OverlayApp(QObject):
             self.set_visible(True)
         if self.cfg.locked:
             self.set_locked(False)
-        self.overlay.flash_guide("Parakeet ASR: drag to move, drag edges to resize", ms=5000)
+        self.overlay.flash_guide("Rhythm-ASR: drag to move, drag edges to resize", ms=5000)
 
     def show_test_caption(self) -> None:
         if not self.cfg.visible:
@@ -1603,7 +1603,7 @@ class OverlayApp(QObject):
                 persist_saved=True,
             )
         except Exception as exc:
-            self.tray.showMessage("Parakeet ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            self.tray.showMessage("Rhythm-ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
             return False
 
         for idx, (s_seq, e_seq, sp_id) in list(self._turn_spans.items()):
@@ -1621,7 +1621,7 @@ class OverlayApp(QObject):
 
         vp_note = " (saved voiceprint updated)" if persisted else ""
         self.tray.showMessage(
-            "Parakeet ASR",
+            "Rhythm-ASR",
             f"Merged '{src_label}' into '{tgt_label}'{vp_note}.",
             QSystemTrayIcon.MessageIcon.Information,
             2500,
@@ -1632,18 +1632,18 @@ class OverlayApp(QObject):
         try:
             saved_name = self.diarizer.save_voiceprint(speaker_id)
             self.tray.showMessage(
-                "Parakeet ASR",
+                "Rhythm-ASR",
                 f"Saved voiceprint for '{saved_name}' across future sessions.",
                 QSystemTrayIcon.MessageIcon.Information,
                 2500,
             )
         except Exception as exc:
-            self.tray.showMessage("Parakeet ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            self.tray.showMessage("Rhythm-ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
 
     def delete_speaker_voiceprint(self, name: str) -> None:
         if self.diarizer.delete_voiceprint(name):
             self.tray.showMessage(
-                "Parakeet ASR",
+                "Rhythm-ASR",
                 f"Deleted saved voiceprint '{name}'.",
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
@@ -1659,12 +1659,12 @@ class OverlayApp(QObject):
     def copy_recent_transcript(self) -> None:
         text = self.transcript.recent_text(self.cfg.copy_lines_count)
         if not text:
-            self.tray.showMessage("Parakeet ASR", "No transcript lines captured yet.", QSystemTrayIcon.MessageIcon.Information, 2000)
+            self.tray.showMessage("Rhythm-ASR", "No transcript lines captured yet.", QSystemTrayIcon.MessageIcon.Information, 2000)
             return
         self.qapp.clipboard().setText(text)
         count = len(text.splitlines())
         self.tray.showMessage(
-            "Parakeet ASR",
+            "Rhythm-ASR",
             f"Copied last {count} transcript line(s) to clipboard.",
             QSystemTrayIcon.MessageIcon.Information,
             2000,
@@ -1718,7 +1718,7 @@ class OverlayApp(QObject):
                 self.last_saved_transcript_path = last_path
                 self.transcript.unbind_session()
                 self.tray.showMessage(
-                    "Parakeet ASR",
+                    "Rhythm-ASR",
                     f"Transcript saved to {saved_name}.",
                     QSystemTrayIcon.MessageIcon.Information,
                     2200,
@@ -1800,7 +1800,7 @@ class OverlayApp(QObject):
             )
             self.last_saved_transcript_path = saved
             self.tray.showMessage(
-                "Parakeet ASR",
+                "Rhythm-ASR",
                 f"Saved transcript to {saved.name}.",
                 QSystemTrayIcon.MessageIcon.Information,
                 2500,
@@ -1808,7 +1808,7 @@ class OverlayApp(QObject):
         except Exception as exc:
             logger.exception("Failed to save transcript")
             self.tray.showMessage(
-                "Parakeet ASR",
+                "Rhythm-ASR",
                 f"Save failed: {exc}",
                 QSystemTrayIcon.MessageIcon.Warning,
                 3000,
@@ -2097,7 +2097,7 @@ class OverlayApp(QObject):
         self.last_state = state
         self.last_status = detail
         self.tray.setIcon(self._icons.get(state, self._icons["off"]))
-        self.tray.setToolTip(f"Parakeet ASR: {detail}")
+        self.tray.setToolTip(f"Rhythm-ASR: {detail}")
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.set_status(state, detail)
         if self._analyzer_dialog is not None:
@@ -2160,13 +2160,13 @@ class OverlayApp(QObject):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Parakeet ASR 5K2K OLED Overlay")
+    parser = argparse.ArgumentParser(description="Rhythm-ASR OLED Overlay")
     parser.add_argument("--settings", action="store_true", help="Open Settings panel on startup.")
     args = parser.parse_args()
 
     _setup_logging()
     qapp = QApplication(sys.argv)
-    qapp.setApplicationName("Parakeet ASR")
+    qapp.setApplicationName("Rhythm-ASR")
     qapp.setQuitOnLastWindowClosed(False)
 
     if sys.platform == "win32":
@@ -2190,7 +2190,7 @@ def main() -> int:
     server = QLocalServer()
     server.listen(INSTANCE_KEY)
 
-    logger.info("Parakeet ASR Pro Overlay starting (open_settings=%s)", args.settings)
+    logger.info("Rhythm-ASR Overlay starting (open_settings=%s)", args.settings)
     ctrl = OverlayApp(qapp)
     server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.show_settings()))
     ctrl.start(open_settings=args.settings)

@@ -1,4 +1,4 @@
-"""$0 deterministic scorecard analyzer for Parakeet ASR diagnostic telemetry (.jsonl).
+"""$0 deterministic scorecard analyzer for Rhythm-ASR diagnostic telemetry (.jsonl).
 
 Usage:
   python analyze_telemetry.py                     # analyzes newest telemetry/*.jsonl
@@ -221,7 +221,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
 def format_scorecard(report: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append("=" * 72)
-    lines.append(f"PARAKEET ASR TELEMETRY SCORECARD: {Path(report['file']).name}")
+    lines.append(f"RHYTHM-ASR TELEMETRY SCORECARD: {Path(report['file']).name}")
     lines.append("=" * 72)
     lines.append(
         f"Duration: {report['duration_s']} s | Events: {report['total_events']} | Malformed lines: {report['bad_lines']}"
@@ -307,7 +307,7 @@ def format_scorecard(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Analyze Parakeet ASR diagnostic telemetry JSONL.")
+    parser = argparse.ArgumentParser(description="Analyze Rhythm-ASR diagnostic telemetry JSONL.")
     parser.add_argument("path", nargs="?", help="Path to telemetry-*.jsonl (defaults to newest in telemetry/)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON scorecard instead of text")
     args = parser.parse_args(argv)

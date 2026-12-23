@@ -1,4 +1,4 @@
-"""Persistent JSON configuration and visual presets for Parakeet ASR OLED Overlay."""
+"""Persistent JSON configuration and visual presets for Rhythm-ASR OLED Overlay."""
 
 from __future__ import annotations
 

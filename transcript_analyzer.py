@@ -543,7 +543,7 @@ def _stream_chat_request(
             "model": model,
             "messages": messages,
             "stream": True,
-            "keep_alive": keep_alive,  # 0 on final call releases RTX 5080 VRAM back to Parakeet ASR
+            "keep_alive": keep_alive,  # 0 on final call releases GPU VRAM back to Rhythm-ASR
             "options": {"temperature": 0.2, "num_ctx": int(num_ctx)},
         }
         if fast_no_think:

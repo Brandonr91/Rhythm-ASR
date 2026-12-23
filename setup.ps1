@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  One-command Windows 10/11 setup for Parakeet ASR Pro (PowerShell 5.1+ compatible).
+  One-command Windows 10/11 setup for Rhythm-ASR (PowerShell 5.1+ compatible).
 .DESCRIPTION
   Creates an isolated .venv, auto-detects NVIDIA GPU VRAM (or CPU-only fallback),
   installs matching onnxruntime dependencies, and downloads only the models needed
@@ -22,7 +22,7 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location -LiteralPath $Root
 $ExplicitTier = $Tier
 
-Write-Host "=== Parakeet ASR Pro Setup ===" -ForegroundColor Cyan
+Write-Host "=== Rhythm-ASR Setup ===" -ForegroundColor Cyan
 
 # 1. Detect Python 3.11 - 3.13
 $PyCmd = $null
@@ -149,12 +149,12 @@ gui_config.save_config(cfg)
 if ($Shortcut) {
     $Wsh = New-Object -ComObject WScript.Shell
     $StartDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
-    $LnkPath = Join-Path $StartDir "Parakeet ASR Pro.lnk"
+    $LnkPath = Join-Path $StartDir "Rhythm-ASR.lnk"
     $Sc = $Wsh.CreateShortcut($LnkPath)
     $Sc.TargetPath = $VenvPyw
     $Sc.Arguments = "`"$(Join-Path $Root 'overlay_app.py')`" --settings"
     $Sc.WorkingDirectory = $Root
-    $Sc.Description = "Parakeet ASR Pro Local Live Captions"
+    $Sc.Description = "Rhythm-ASR Local Live Captions"
     $Sc.Save()
     Write-Host "[ok] Created Start Menu shortcut: $LnkPath" -ForegroundColor Green
 }

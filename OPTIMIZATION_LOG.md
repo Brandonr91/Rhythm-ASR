@@ -1,4 +1,4 @@
-# Parakeet ASR Optimization & Telemetry Ledger
+# Rhythm-ASR Optimization & Telemetry Ledger
 
 Tracks every verified optimization milestone against its Git commit, measured telemetry scorecard, and exact problem solved so improvements move strictly forward without regressions or circular tuning.
 
