@@ -1,0 +1,1904 @@
+"""Parakeet ASR 5K2K OLED Overlay + RTX 5080 Pro Suite (Low-Latency, ResNet293+VAD, TDT Refiner).
+
+Launch:
+  pythonw.exe overlay_app.py             # quiet tray start (ideal for Windows Startup)
+  pythonw.exe overlay_app.py --settings  # opens Settings panel visibly (Start Menu)
+
+Hotkeys:
+  Ctrl+Alt+S : Pause / Resume live captions
+  Ctrl+Alt+L : Lock / Unlock click-through overlay (flashes box frame on unlock)
+  Ctrl+Alt+H : Hide / Show overlay
+  Ctrl+Alt+C : Copy recent transcript lines to clipboard
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import gc
+import logging
+import math
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import numpy as np
+import soxr
+from PySide6.QtCore import (
+    QAbstractNativeEventFilter,
+    QEasingCurve,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    QUrl,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QDesktopServices,
+    QFont,
+    QFontMetricsF,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (
+    QApplication,
+    QMenu,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+from engine import SAMPLE_RATE, ParakeetUnifiedEngine
+from gui_config import (
+    OverlayConfig,
+    load_config,
+    save_config,
+)
+from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
+from settings_window import SaveTranscriptDialog, SettingsWindow
+from speaker_id import SpeakerDiarizer, speaker_color
+from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
+from ui_theme import UI_THEMES, build_stylesheet
+
+APP_DIR = Path(__file__).resolve().parent
+MODEL_DIR = APP_DIR / "models" / "parakeet-unified-en-0.6b-streaming-240ms"
+TRANSCRIPTS_DIR = APP_DIR / "transcripts"
+LOG_FILE = APP_DIR / "parakeet-asr.log"
+INSTANCE_KEY = "ParakeetASR-Overlay-v1"
+ERROR_ALREADY_EXISTS = 183
+_INSTANCE_MUTEX = None
+
+STATE_COLORS = {
+    "off": "#7A818A",
+    "loading": "#E0A526",
+    "live": "#2EB872",
+    "error": "#E0483E",
+}
+
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+HK_TOGGLE = 1
+HK_LOCK = 2
+HK_VISIBLE = 3
+HK_COPY = 4
+
+logger = logging.getLogger("parakeet_overlay")
+
+
+def _setup_logging() -> None:
+    handlers: list[logging.Handler] = [
+        RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    ]
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+    )
+
+
+def _make_font(cfg: OverlayConfig) -> QFont:
+    font = QFont(cfg.font_family)
+    font.setPixelSize(max(12, int(cfg.font_size)))
+    font.setBold(cfg.bold)
+    font.setItalic(cfg.italic)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return font
+
+
+def _effect_margin(cfg: OverlayConfig) -> float:
+    return cfg.outline_width + max(0.0, cfg.shadow_offset) + cfg.shadow_softness * 1.5 + 4.0
+
+
+def _gaussian_blur_alpha(alpha_2d: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Fast separable 1D Gaussian blur over a float32 HxW alpha mask (zero extra deps)."""
+    if sigma_px <= 0.25:
+        return alpha_2d
+    radius = max(1, min(18, int(math.ceil(sigma_px * 2.5))))
+    xs = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (xs / float(sigma_px)) ** 2)
+    kernel /= float(kernel.sum())
+
+    h, w = alpha_2d.shape
+    pad_x = np.pad(alpha_2d, ((0, 0), (radius, radius)), mode="constant")
+    tmp = np.zeros((h, w), dtype=np.float32)
+    for idx, weight in enumerate(kernel):
+        tmp += float(weight) * pad_x[:, idx : idx + w]
+
+    pad_y = np.pad(tmp, ((radius, radius), (0, 0)), mode="constant")
+    out = np.zeros((h, w), dtype=np.float32)
+    for idx, weight in enumerate(kernel):
+        out += float(weight) * pad_y[idx : idx + h, :]
+    return out
+
+
+def _block_height(cfg: OverlayConfig) -> int:
+    fm = QFontMetricsF(_make_font(cfg))
+    lines = max(1, int(cfg.max_lines))
+    return int(
+        fm.height()
+        + (lines - 1) * fm.height() * cfg.line_spacing
+        + 2 * cfg.padding_y
+        + 2 * _effect_margin(cfg)
+        + 16
+    )
+
+
+def _make_anim(parent: QObject, duration: int, on_val) -> QVariantAnimation:
+    anim = QVariantAnimation(parent)
+    anim.setDuration(max(1, duration))
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    anim.valueChanged.connect(on_val)
+    return anim
+
+
+def _make_tray_icon(state: str) -> QIcon:
+    icon = QIcon()
+    color = QColor(STATE_COLORS.get(state, STATE_COLORS["off"]))
+    for size in (16, 20, 24, 32, 48):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        rect = QRectF(0.5, size * 0.14, size - 1, size * 0.72)
+        p.drawRoundedRect(rect, size * 0.18, size * 0.18)
+        f = QFont("Segoe UI")
+        f.setPixelSize(max(7, int(size * 0.42)))
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("white"))
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "CC")
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+def _bring_window_front(widget: QWidget) -> None:
+    widget.showNormal()
+    widget.show()
+    widget.raise_()
+    widget.activateWindow()
+    if sys.platform == "win32":
+        try:
+            hwnd = int(widget.winId())
+            user32 = ctypes.windll.user32
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+        except Exception:
+            pass
+
+
+def list_loopback_names() -> list[str]:
+    names: list[str] = []
+    try:
+        import pyaudiowpatch as pyaudio
+
+        with pyaudio.PyAudio() as p:
+            for dev in p.get_loopback_device_info_generator():
+                names.append(str(dev["name"]))
+    except Exception as exc:
+        logger.warning("Could not enumerate loopback devices: %s", exc)
+    return names
+
+
+class IdleSilenceGate:
+    """Gates ASR GPU steps during prolonged silence while retaining a 0.35s pre-roll buffer."""
+
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        rms_thresh: float = 0.0025,
+        sleep_after_s: float = 1.0,
+        preroll_s: float = 0.35,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self.rms_thresh = float(rms_thresh)
+        self.sleep_after_s = float(sleep_after_s)
+        self.max_preroll_samples = max(1, int(round(preroll_s * sample_rate)))
+        self._preroll: deque[np.ndarray] = deque()
+        self._preroll_len: int = 0
+        self.silent_s: float = 0.0
+        self.sleeping: bool = False
+
+    def reset(self) -> None:
+        self._preroll.clear()
+        self._preroll_len = 0
+        self.silent_s = 0.0
+        self.sleeping = False
+
+    def _push_preroll(self, pcm: np.ndarray) -> None:
+        self._preroll.append(pcm)
+        self._preroll_len += pcm.size
+        while self._preroll_len > self.max_preroll_samples and len(self._preroll) > 1:
+            dropped = self._preroll.popleft()
+            self._preroll_len -= dropped.size
+
+    def process(self, pcm_16k: np.ndarray) -> tuple[str, np.ndarray]:
+        """Return (action, audio): 'feed' (active/woke), 'flush' (enter sleep), or 'skip' (asleep)."""
+        if pcm_16k.size == 0:
+            return ("skip", pcm_16k)
+        rms = float(np.sqrt(np.mean(pcm_16k * pcm_16k)))
+        if rms >= self.rms_thresh:
+            self.silent_s = 0.0
+            if self.sleeping:
+                self.sleeping = False
+                if self._preroll:
+                    parts = list(self._preroll)
+                    parts.append(pcm_16k)
+                    self._preroll.clear()
+                    self._preroll_len = 0
+                    return ("feed", np.concatenate(parts))
+                return ("feed", pcm_16k)
+            return ("feed", pcm_16k)
+
+        self.silent_s += pcm_16k.size / float(self.sample_rate)
+        if self.sleeping:
+            self._push_preroll(pcm_16k)
+            return ("skip", pcm_16k)
+        if self.silent_s >= self.sleep_after_s:
+            self.sleeping = True
+            self._preroll.clear()
+            self._preroll_len = 0
+            self._push_preroll(pcm_16k)
+            return ("flush", pcm_16k)
+        return ("feed", pcm_16k)
+
+
+class CaptureWorker(QObject):
+    """Runs low-latency WASAPI loopback capture (5/10/25 ms) + ParakeetUnifiedEngine + SpeakerDiarizer."""
+
+    caption_update = Signal(list, str, str)  # committed words, pending word, speaker_id
+    speakers_changed = Signal()
+    state_changed = Signal(str, str)         # off | loading | live | error, detail
+
+    MAX_UTTERANCE_SAMPLES = 18 * SAMPLE_RATE
+    PRE_ROLL_S = 0.35
+
+    @staticmethod
+    def trim_refiner_silence(
+        pcm_16k: np.ndarray,
+        margin_s: float = 0.15,
+        rms_thresh: float = 0.004,
+    ) -> np.ndarray:
+        """Trim excess leading/trailing dead air while preserving a safety margin around speech."""
+        wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        frame = 320  # 20 ms at 16 kHz
+        min_keep = SAMPLE_RATE  # match TranscriptRefiner.submit() >= 1.0 s floor
+        if wav.size <= min_keep + 2 * frame:
+            return wav
+        n_frames = wav.size // frame
+        if n_frames <= 4:
+            return wav
+        framed = wav[: n_frames * frame].reshape(n_frames, frame)
+        rms = np.sqrt(np.mean(framed * framed, axis=1))
+        active = np.flatnonzero(rms >= rms_thresh)
+        if active.size == 0:
+            return wav
+        margin = int(round(margin_s * SAMPLE_RATE))
+        start = max(0, int(active[0]) * frame - margin)
+        end = min(wav.size, (int(active[-1]) + 1) * frame + margin)
+        if (end - start) < min_keep:
+            return wav
+        return wav[start:end]
+
+    def __init__(self, cfg: OverlayConfig, diarizer: SpeakerDiarizer) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.diarizer = diarizer
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._engine: ParakeetUnifiedEngine | None = None
+        self._loaded_provider: str = ""
+        self._utt_lock = threading.Lock()
+        self._utt_chunks: list[np.ndarray] = []
+        self._utt_len: int = 0
+        self._active_label: str = ""
+        self._active_sp_tag: str = ""
+        self._active_block_ms: int = 10
+        self.running = False
+
+    def take_utterance_audio(self, keep_tail_s: float = PRE_ROLL_S) -> np.ndarray:
+        """Pop accumulated 16 kHz mono audio, optionally keeping a short tail pre-roll for next turn."""
+        with self._utt_lock:
+            if not self._utt_chunks:
+                return np.zeros(0, dtype=np.float32)
+            audio = np.concatenate(self._utt_chunks)
+            self._utt_chunks.clear()
+            self._utt_len = 0
+            tail_n = int(round(max(0.0, float(keep_tail_s)) * SAMPLE_RATE))
+            if tail_n > 0 and audio.size > 0:
+                keep_n = min(audio.size, tail_n)
+                tail = audio[-keep_n:].copy()
+                self._utt_chunks.append(tail)
+                self._utt_len = tail.size
+            return audio
+
+    def clear_utterance_audio(self) -> None:
+        """Discard all buffered utterance audio including any pre-roll tail."""
+        self.take_utterance_audio(keep_tail_s=0.0)
+
+    def _push_utterance_audio(self, pcm_16k: np.ndarray) -> None:
+        if pcm_16k.size == 0:
+            return
+        with self._utt_lock:
+            self._utt_chunks.append(pcm_16k)
+            self._utt_len += pcm_16k.size
+            while self._utt_len > self.MAX_UTTERANCE_SAMPLES and len(self._utt_chunks) > 1:
+                dropped = self._utt_chunks.pop(0)
+                self._utt_len -= dropped.size
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        self._stop_evt.clear()
+        self.state_changed.emit("loading", "Loading Parakeet-unified + Speaker ID on GPU...")
+        self._thread = threading.Thread(target=self._run, daemon=True, name="parakeet-worker")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.running = False
+        self._active_label = ""
+        self._stop_evt.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._active_label = ""
+        self.clear_utterance_audio()
+        self.state_changed.emit("off", "Paused (Ctrl+Alt+S to resume)")
+
+    def restart(self) -> None:
+        was_running = self.running
+        self.stop()
+        if was_running:
+            self.start()
+
+    def unload_engine(self) -> None:
+        if self._engine is not None:
+            self._engine.unload()
+            self._engine = None
+            self._loaded_provider = ""
+
+    def apply_live_engine_params(self) -> None:
+        if self._engine is not None:
+            self._engine.configure(
+                min_chunks=self.cfg.step_chunks,
+                right_frames=self.cfg.right_frames,
+                use_agc=self.cfg.use_agc,
+            )
+            if self.running and self._active_label:
+                ep_short = "GPU" if self._engine.active_provider == "CUDAExecutionProvider" else "CPU"
+                step_ms = int(self._engine.min_chunks) * 80
+                look_ms = int(self._engine.right_frames) * 10
+                self.state_changed.emit(
+                    "live",
+                    f"Listening: {self._active_label} ({ep_short} {step_ms}ms+{look_ms}ms, {self._active_block_ms}ms block{self._active_sp_tag})",
+                )
+
+    def _ensure_engine(self) -> ParakeetUnifiedEngine:
+        if self._engine is not None and self._loaded_provider == self.cfg.provider:
+            self._engine.configure(
+                min_chunks=self.cfg.step_chunks,
+                right_frames=self.cfg.right_frames,
+                use_agc=self.cfg.use_agc,
+            )
+            self._engine.reset()
+            return self._engine
+        engine = ParakeetUnifiedEngine(
+            MODEL_DIR,
+            provider=self.cfg.provider,
+            right_frames=self.cfg.right_frames,
+            min_chunks=self.cfg.step_chunks,
+            use_agc=self.cfg.use_agc,
+        )
+        load_s = engine.load()
+        logger.info("Loaded %s in %.2fs", engine.active_provider, load_s)
+        self._engine = engine
+        self._loaded_provider = self.cfg.provider
+        return engine
+
+    def _ensure_diarizer(self) -> bool:
+        if not self.cfg.speaker_id_enabled:
+            return False
+        if not self.diarizer.is_available():
+            logger.warning("Speaker embedding model missing; Speaker ID disabled")
+            return False
+        try:
+            self.diarizer.configure(
+                self.cfg.speaker_threshold,
+                self.cfg.speaker_max_count,
+                model_choice=self.cfg.speaker_model,
+                provider=self.cfg.provider,
+                use_vad=self.cfg.speaker_use_vad,
+            )
+            self.diarizer.load()
+            return True
+        except Exception as exc:
+            logger.warning("Could not load speaker model: %s", exc)
+            return False
+
+    def _run(self) -> None:
+        import pyaudiowpatch as pyaudio
+        from cuda_env import configure_cuda_dlls
+
+        try:
+            configure_cuda_dlls()
+            if self.cfg.provider == "cuda":
+                import onnxruntime as ort
+                ort.preload_dlls()
+            if self.cfg.speaker_id_enabled:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_eng = pool.submit(self._ensure_engine)
+                    fut_sp = pool.submit(self._ensure_diarizer)
+                    engine = fut_eng.result()
+                    sp_ready = fut_sp.result()
+            else:
+                engine = self._ensure_engine()
+                sp_ready = False
+            if self._stop_evt.is_set():
+                return
+
+            with pyaudio.PyAudio() as p:
+                wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                default_out = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+
+                target = None
+                wanted = (self.cfg.device or "").strip().lower()
+                for dev in p.get_loopback_device_info_generator():
+                    name_l = str(dev["name"]).lower()
+                    if wanted:
+                        if wanted in name_l:
+                            target = dev
+                            break
+                    elif str(default_out["name"]).lower() in name_l:
+                        target = dev
+                        break
+
+                if target is None:
+                    raise RuntimeError(
+                        f"Loopback audio device not found ({self.cfg.device or default_out['name']})."
+                    )
+
+                sr = int(target["defaultSampleRate"])
+                ch = max(1, int(target["maxInputChannels"]))
+                raw_block_ms = int(self.cfg.capture_block_ms)
+                block_ms = raw_block_ms if raw_block_ms in (5, 10, 25) else 10
+                frames = max(1, int(round((block_ms / 1000.0) * sr)))
+                rs_qual = "QQ" if block_ms <= 10 else "LQ"
+                resampler = (
+                    soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32", quality=rs_qual)
+                    if sr != SAMPLE_RATE
+                    else None
+                )
+                label = str(target["name"])
+                ep_short = "GPU" if engine.active_provider == "CUDAExecutionProvider" else "CPU"
+                step_ms = int(engine.min_chunks) * 80
+                look_ms = int(engine.right_frames) * 10
+                sp_tag = ""
+                if sp_ready:
+                    sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
+                    sp_tag = f" + {sp_short}"
+                self._active_label = label
+                self._active_sp_tag = sp_tag
+                self._active_block_ms = block_ms
+                logger.info(
+                    "Capturing %s (%d ch @ %d Hz, %dms block) [%s %dms+%dms%s]",
+                    label, ch, sr, block_ms, ep_short, step_ms, look_ms, sp_tag,
+                )
+                self.state_changed.emit(
+                    "live",
+                    f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
+                )
+
+                last_sp_count = len(self.diarizer.list_speakers())
+                self.speakers_changed.emit()
+
+                stream = p.open(
+                    format=pyaudio.paFloat32,
+                    channels=ch,
+                    rate=sr,
+                    input=True,
+                    input_device_index=int(target["index"]),
+                    frames_per_buffer=frames,
+                )
+                silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
+                try:
+                    while not self._stop_evt.is_set():
+                        raw = stream.read(frames, exception_on_overflow=False)
+                        pcm = np.frombuffer(raw, dtype=np.float32)
+                        if ch > 1:
+                            pcm = pcm.reshape(-1, ch).mean(axis=1)
+                        if resampler is not None and pcm.size > 0:
+                            pcm_16k = resampler.resample_chunk(pcm).astype(np.float32, copy=False)
+                        else:
+                            pcm_16k = pcm.astype(np.float32, copy=False)
+                        if pcm_16k.size == 0:
+                            continue
+
+                        action, feed_pcm = silence_gate.process(pcm_16k)
+
+                        speaker_id = ""
+                        if self.cfg.speaker_id_enabled:
+                            if not sp_ready:
+                                sp_ready = self._ensure_diarizer()
+                            if sp_ready:
+                                speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
+                                cur_count = len(self.diarizer.list_speakers())
+                                if cur_count != last_sp_count:
+                                    last_sp_count = cur_count
+                                    self.speakers_changed.emit()
+
+                        if action == "skip":
+                            # Clear any lingering pre-roll once prolonged silence exceeds PARAGRAPH_GAP_S (3.0 s)
+                            if silence_gate.silent_s >= 3.5 and self._utt_len > 0:
+                                self.clear_utterance_audio()
+                            continue
+
+                        if action == "flush":
+                            res = engine.flush()
+                            if res.committed or res.pending:
+                                self.caption_update.emit(res.committed, res.pending, speaker_id)
+                            continue
+
+                        if self.cfg.refiner_enabled or self.cfg.speaker_id_enabled:
+                            self._push_utterance_audio(feed_pcm)
+
+                        res = engine.feed(feed_pcm, sample_rate=SAMPLE_RATE)
+                        if res.committed or res.pending:
+                            self.caption_update.emit(res.committed, res.pending, speaker_id)
+                finally:
+                    stream.stop_stream()
+                    stream.close()
+        except Exception as exc:
+            logger.exception("Capture worker failed")
+            self.running = False
+            self.state_changed.emit("error", str(exc))
+
+
+class CaptionOverlay(QWidget):
+    """Frameless, transparent OLED-friendly overlay with smooth fade, roll-up, and speaker colors."""
+
+    geometry_changed = Signal(int, int, int)
+    font_size_changed = Signal(int)
+    settings_requested = Signal()
+    lock_toggled = Signal(bool)
+
+    EDGE = 14
+    MIN_WIDTH = 240
+    FADE_IN_MS = 110
+    SCROLL_MS = 200
+
+    def __init__(self, cfg: OverlayConfig) -> None:
+        super().__init__(None)
+        self.cfg = cfg
+        self.lines: list[DisplayLine] = []
+        self._outgoing: DisplayLine | None = None
+        self._opacity: float = 1.0
+        self._scroll: float = 0.0
+        self.guide_text: str = ""
+        self._hover = False
+        self._flash_guide = False
+        self._drag: tuple[str, QPoint, QRect] | None = None
+        self._line_cache: OrderedDict[tuple, tuple[QPixmap, float, float]] = OrderedDict()
+        self._line_cache_max = 48
+        self._cached_font: QFont | None = None
+        self._cached_fm: QFontMetricsF | None = None
+
+        self.setWindowTitle("Parakeet ASR Overlay")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+
+        self._fade_anim = _make_anim(self, 180, self._on_fade_val)
+        self._fade_anim.finished.connect(self._on_fade_done)
+        self._scroll_anim = _make_anim(self, self.SCROLL_MS, self._on_scroll_val)
+        self._scroll_anim.finished.connect(self._on_scroll_done)
+
+        self._flash_timer = QTimer(self, singleShot=True, timeout=self._end_flash)
+        self._hover_poll = QTimer(self, interval=150, timeout=self._poll_hover)
+        self._hover_poll.start()
+        self._topmost_timer = QTimer(self, interval=2000, timeout=self._keep_topmost)
+        self._topmost_timer.start()
+
+        self.apply_config(initial=True)
+
+    def make_fits_fn(self):
+        fm = self._cached_fm or QFontMetricsF(_make_font(self.cfg))
+        avail = max(120.0, float(self.width()) - 2.0 * (_effect_margin(self.cfg) + self.cfg.padding_x))
+        upper = self.cfg.uppercase
+        return lambda text: fm.horizontalAdvance(text.upper() if upper else text) <= avail
+
+    def set_lines(self, lines: list[DisplayLine]) -> None:
+        fading_out = (
+            self._fade_anim.state() == QVariantAnimation.State.Running
+            and self._fade_anim.endValue() == 0.0
+        )
+        if not lines:
+            if self.lines and self.cfg.fade_ms > 0:
+                if not fading_out:
+                    self._start_fade(self._opacity, 0.0, self.cfg.fade_ms)
+                return
+            self.lines = []
+            self._outgoing = None
+            self.update()
+            return
+
+        if lines == self.lines and not fading_out:
+            return
+
+        appearing = (not self.lines) or fading_out
+        old = self.lines
+        self.lines = list(lines)
+
+        if appearing:
+            self._outgoing = None
+            self._scroll_anim.stop()
+            self._scroll = 0.0
+            self._start_fade(0.0 if not old else self._opacity, 1.0, self.FADE_IN_MS)
+        else:
+            self._fade_anim.stop()
+            self._opacity = 1.0
+            if self.cfg.animate_rollup and self.cfg.flow_mode == "rollup" and self._did_roll(old, self.lines):
+                self._outgoing = old[0]
+                self._scroll_anim.stop()
+                self._scroll_anim.setStartValue(1.0)
+                self._scroll_anim.setEndValue(0.0)
+                self._scroll_anim.start()
+        self.update()
+
+    @staticmethod
+    def _did_roll(old: list[DisplayLine], new: list[DisplayLine]) -> bool:
+        if not old or not new or old[0].full_text == new[0].full_text:
+            return False
+        if len(old) >= 2:
+            return new[0].full_text == old[1].full_text
+        return not new[0].full_text.startswith(old[0].full_text)
+
+    def _start_fade(self, start: float, end: float, ms: int) -> None:
+        self._fade_anim.stop()
+        self._fade_anim.setDuration(max(1, int(ms)))
+        self._fade_anim.setStartValue(float(start))
+        self._fade_anim.setEndValue(float(end))
+        self._opacity = float(start)
+        self._fade_anim.start()
+
+    def _on_fade_val(self, val) -> None:
+        self._opacity = float(val)
+        self.update()
+
+    def _on_fade_done(self) -> None:
+        if self._opacity <= 0.0:
+            self.lines = []
+            self._outgoing = None
+            self._opacity = 1.0
+            self.update()
+
+    def _on_scroll_val(self, val) -> None:
+        self._scroll = float(val)
+        self.update()
+
+    def _on_scroll_done(self) -> None:
+        self._outgoing = None
+        self._scroll = 0.0
+        self.update()
+
+    def flash_guide(self, text: str = "Parakeet ASR: drag to move, drag edges to resize", ms: int = 5000) -> None:
+        self.guide_text = text
+        self._flash_guide = True
+        self._flash_timer.start(ms)
+        self.update()
+
+    def _end_flash(self) -> None:
+        self._flash_guide = False
+        self.update()
+
+    def snap_bottom_center(self) -> None:
+        self.cfg.x = None
+        self.cfg.y = None
+        self.apply_config(initial=True)
+        self.geometry_changed.emit(self.x(), self.y(), self.width())
+
+    def apply_config(self, initial: bool = False) -> None:
+        self._line_cache.clear()
+        self._cached_font = _make_font(self.cfg)
+        self._cached_fm = QFontMetricsF(self._cached_font)
+        w = max(self.MIN_WIDTH, int(self.cfg.width))
+        h = _block_height(self.cfg)
+        if self.cfg.x is None or self.cfg.y is None or not self._on_any_screen(self.cfg.x, self.cfg.y, w, h):
+            screen = QGuiApplication.primaryScreen().availableGeometry()
+            x = screen.center().x() - w // 2
+            y = screen.bottom() - h - int(screen.height() * 0.06)
+        elif initial:
+            x, y = int(self.cfg.x), int(self.cfg.y)
+        else:
+            x = self.x()
+            y = self.geometry().bottom() + 1 - h
+        self.setGeometry(x, y, w, h)
+        self._apply_lock()
+        self.setVisible(self.cfg.visible)
+        self.update()
+
+    @staticmethod
+    def _on_any_screen(x: int, y: int, w: int, h: int) -> bool:
+        target = QRect(x, y, w, h)
+        return any(s.geometry().intersects(target) for s in QGuiApplication.screens())
+
+    def _apply_lock(self) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, self.cfg.locked)
+        if was_visible:
+            self.show()
+        if self.cfg.locked:
+            self._hover_poll.stop()
+            if self._hover:
+                self._hover = False
+                self.update()
+        elif not self._hover_poll.isActive():
+            self._hover_poll.start()
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                GWL_EXSTYLE = -20
+                WS_EX_TRANSPARENT = 0x00000020
+                WS_EX_LAYERED = 0x00080000
+                user32 = ctypes.windll.user32
+                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                if self.cfg.locked:
+                    style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+                else:
+                    style &= ~WS_EX_TRANSPARENT
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+            except Exception:
+                pass
+
+    def _keep_topmost(self) -> None:
+        if not self.isVisible() or sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            HWND_TOPMOST = -1
+            FLAGS = 0x0001 | 0x0002 | 0x0010
+            ctypes.windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, FLAGS)
+        except Exception:
+            pass
+
+    def _poll_hover(self) -> None:
+        if not self.isVisible() or self._drag is not None:
+            return
+        hover = (not self.cfg.locked) and self.frameGeometry().contains(QCursor.pos())
+        if hover != self._hover:
+            self._hover = hover
+            self.update()
+
+    def _hit_mode(self, pos: QPoint) -> str:
+        if pos.x() <= self.EDGE:
+            return "left"
+        if pos.x() >= self.width() - self.EDGE:
+            return "right"
+        return "move"
+
+    def mousePressEvent(self, event) -> None:
+        if self.cfg.locked:
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            mode = self._hit_mode(event.position().toPoint())
+            self._drag = (mode, event.globalPosition().toPoint(), self.geometry())
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            menu = QMenu(self)
+            menu.addAction("Open Settings...", self.settings_requested.emit)
+            menu.addAction("Lock click-through (Ctrl+Alt+L)", lambda: self.lock_toggled.emit(True))
+            menu.addAction("Snap to bottom center", self.snap_bottom_center)
+            menu.exec(event.globalPosition().toPoint())
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if not self.cfg.locked and event.button() == Qt.MouseButton.LeftButton:
+            self.snap_bottom_center()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.cfg.locked:
+            return
+        if self._drag is None:
+            mode = self._hit_mode(event.position().toPoint())
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor if mode in ("left", "right") else Qt.CursorShape.SizeAllCursor
+            )
+            return
+        mode, origin, start_geo = self._drag
+        delta = event.globalPosition().toPoint() - origin
+        if mode == "move":
+            self.move(start_geo.x() + delta.x(), start_geo.y() + delta.y())
+        elif mode == "right":
+            new_w = max(self.MIN_WIDTH, start_geo.width() + delta.x())
+            self.setGeometry(start_geo.x(), start_geo.y(), new_w, start_geo.height())
+        elif mode == "left":
+            new_w = max(self.MIN_WIDTH, start_geo.width() - delta.x())
+            new_x = start_geo.right() + 1 - new_w
+            self.setGeometry(new_x, start_geo.y(), new_w, start_geo.height())
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.cfg.x, self.cfg.y, self.cfg.width = self.x(), self.y(), self.width()
+            self.geometry_changed.emit(self.x(), self.y(), self.width())
+
+    def wheelEvent(self, event) -> None:
+        if self.cfg.locked:
+            return
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            step = 2 if event.angleDelta().y() > 0 else -2
+            new_size = max(16, min(96, int(self.cfg.font_size) + step))
+            if new_size != self.cfg.font_size:
+                self.cfg.font_size = new_size
+                self.apply_config()
+                self.font_size_changed.emit(new_size)
+            event.accept()
+
+    def paintEvent(self, _event) -> None:
+        show_frame = self._flash_guide or (self._hover and not self.cfg.locked)
+        if not self.lines and not show_frame:
+            return
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        rect = QRectF(self.rect())
+
+        if show_frame:
+            pen = QPen(QColor("#B0EAEAEA"), 1.5, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(QColor("#24000000"))
+            p.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 8, 8)
+            if not self.lines:
+                p.setFont(QFont("Segoe UI", 13))
+                p.setPen(QColor("#D0EAEAEA"))
+                msg = self.guide_text or "Parakeet ASR (drag to move, drag edges to resize, Ctrl+Wheel font)"
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, msg)
+                p.end()
+                return
+
+        if not self.lines:
+            p.end()
+            return
+
+        base_opacity = self._opacity * max(0.3, min(1.0, self.cfg.text_opacity / 100.0))
+        if self._outgoing and self._scroll > 0.0:
+            p.save()
+            p.setClipRect(rect)
+            self._paint_lines(
+                p,
+                rect,
+                [self._outgoing],
+                base_opacity * self._scroll * self._scroll,
+                (self._scroll - 1.0) - (len(self.lines) - 1),
+            )
+            p.restore()
+        self._paint_lines(p, rect, self.lines, base_opacity, self._scroll)
+        p.end()
+
+    def _style_cache_key(self, dpr: float) -> tuple:
+        c = self.cfg
+        return (
+            c.font_family,
+            int(c.font_size),
+            bool(c.bold),
+            bool(c.italic),
+            bool(c.uppercase),
+            c.text_color,
+            c.outline_color,
+            round(float(c.outline_width), 2),
+            c.shadow_color,
+            round(float(c.shadow_offset), 2),
+            round(float(c.shadow_softness), 2),
+            round(dpr, 2),
+        )
+
+    def _get_line_pixmap(
+        self,
+        prefix: str,
+        body: str,
+        sp_hex: str,
+        font: QFont,
+        fm: QFontMetricsF,
+        margin: float,
+        dpr: float,
+    ) -> tuple[QPixmap, float, float]:
+        key = (prefix, body, sp_hex, self._style_cache_key(dpr))
+        cached = self._line_cache.get(key)
+        if cached is not None:
+            self._line_cache.move_to_end(key)
+            return cached
+
+        full = f"{prefix}{body}"
+        text_w = fm.horizontalAdvance(full)
+        text_h = fm.height()
+        pad_x = margin + (max(10.0, float(self.cfg.font_size) * 0.24) if self.cfg.italic else 0.0)
+        img_w = max(1, int(math.ceil((text_w + 2.0 * pad_x) * dpr)))
+        img_h = max(1, int(math.ceil((text_h + 2.0 * margin) * dpr)))
+
+        img = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        img.setDevicePixelRatio(dpr)
+
+        baseline = margin + fm.ascent()
+
+        # Build vector glyph paths once so outline, shadow, and fill align with zero scalloping
+        has_colored_prefix = bool(prefix and sp_hex)
+        if has_colored_prefix:
+            prefix_path = QPainterPath()
+            prefix_path.addText(QPointF(pad_x, baseline), font, prefix)
+            body_path = QPainterPath()
+            if body:
+                body_path.addText(QPointF(pad_x + fm.horizontalAdvance(prefix), baseline), font, body)
+            combined_path = QPainterPath(prefix_path)
+            combined_path.addPath(body_path)
+        else:
+            prefix_path = None
+            body_path = None
+            combined_path = QPainterPath()
+            combined_path.addText(QPointF(pad_x, baseline), font, full)
+
+        ow = float(self.cfg.outline_width)
+        outline_pen = (
+            QPen(
+                QColor(self.cfg.outline_color),
+                ow * 2.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            if ow > 0.0
+            else None
+        )
+        if outline_pen is not None:
+            outline_pen.setMiterLimit(2.0)
+
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # Single-pass broadcast-grade vector outline behind crisp vector foreground fill
+        if outline_pen is not None:
+            p.strokePath(combined_path, outline_pen)
+
+        if has_colored_prefix and prefix_path is not None and body_path is not None:
+            p.fillPath(prefix_path, QColor(sp_hex))
+            if body:
+                p.fillPath(body_path, QColor(self.cfg.text_color))
+        else:
+            p.fillPath(combined_path, QColor(self.cfg.text_color))
+
+        # True separable Gaussian drop shadow composited BEHIND the foreground using its exact alpha silhouette
+        shadow = QColor(self.cfg.shadow_color)
+        if shadow.alpha() > 0 and (self.cfg.shadow_offset or self.cfg.shadow_softness):
+            soft = max(0.0, float(self.cfg.shadow_softness))
+            off = float(self.cfg.shadow_offset)
+            sigma_px = soft * 0.55 * dpr
+            p.save()
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOver)
+            # Extract alpha directly from the already-rasterized foreground (zero duplicate strokePath!)
+            bpl = img.bytesPerLine()
+            raw = np.frombuffer(img.constBits(), dtype=np.uint8, count=img_h * bpl).reshape(img_h, bpl)
+            alpha_full = raw[:, 3 : img_w * 4 : 4]
+            if sigma_px > 0.3:
+                # Downsample 2x for 4x faster Gaussian blur when sigma >= 1.2 px (visually identical)
+                if sigma_px >= 1.2 and img_w >= 8 and img_h >= 8:
+                    ds = 2
+                    ah = img_h // ds
+                    aw = img_w // ds
+                    alpha_ds = (
+                        alpha_full[: ah * ds, : aw * ds]
+                        .reshape(ah, ds, aw, ds)
+                        .mean(axis=(1, 3), dtype=np.float32)
+                        * (1.0 / 255.0)
+                    )
+                    blurred = _gaussian_blur_alpha(alpha_ds, sigma_px / ds)
+                    sh_h, sh_w = ah, aw
+                    draw_w, draw_h = (aw * ds) / dpr, (ah * ds) / dpr
+                else:
+                    blurred = _gaussian_blur_alpha(alpha_full.astype(np.float32) * (1.0 / 255.0), sigma_px)
+                    sh_h, sh_w = img_h, img_w
+                    draw_w, draw_h = img_w / dpr, img_h / dpr
+                smooth_shadow = True
+            else:
+                # Crisp hard shadow reusing foreground alpha directly (zero double-composite seam)
+                blurred = alpha_full.astype(np.float32) * (1.0 / 255.0)
+                sh_h, sh_w = img_h, img_w
+                draw_w, draw_h = img_w / dpr, img_h / dpr
+                smooth_shadow = False
+
+            scaled_a = np.clip(blurred * shadow.alphaF(), 0.0, 1.0)
+            bgra = np.empty((sh_h, sh_w, 4), dtype=np.uint8)
+            bgra[:, :, 0] = np.round(scaled_a * shadow.blue()).astype(np.uint8)
+            bgra[:, :, 1] = np.round(scaled_a * shadow.green()).astype(np.uint8)
+            bgra[:, :, 2] = np.round(scaled_a * shadow.red()).astype(np.uint8)
+            bgra[:, :, 3] = np.round(scaled_a * 255.0).astype(np.uint8)
+            sh_img = QImage(
+                bgra.data,
+                sh_w,
+                sh_h,
+                sh_w * 4,
+                QImage.Format.Format_ARGB32_Premultiplied,
+            )
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth_shadow)
+            p.drawImage(QRectF(off, off, draw_w, draw_h), sh_img)
+            p.restore()
+        p.end()
+
+        pm = QPixmap.fromImage(img)
+        pm.setDevicePixelRatio(dpr)
+        res = (pm, text_w, pad_x)
+        self._line_cache[key] = res
+        while len(self._line_cache) > self._line_cache_max:
+            self._line_cache.popitem(last=False)
+        return res
+
+    def _paint_lines(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        lines: list[DisplayLine],
+        opacity: float,
+        shift_lines: float,
+    ) -> None:
+        p.save()
+        p.setOpacity(opacity)
+        font = self._cached_font or _make_font(self.cfg)
+        fm = self._cached_fm or QFontMetricsF(font)
+        step = fm.height() * self.cfg.line_spacing
+        margin = _effect_margin(self.cfg)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+
+        left = rect.left() + margin + self.cfg.padding_x
+        right = rect.right() - margin - self.cfg.padding_x
+        last_baseline = rect.bottom() - margin - self.cfg.padding_y - 6.0 - fm.descent() + shift_lines * step
+
+        draw_items: list[tuple[QPixmap, float, float]] = []
+        boxes: list[QRectF] = []
+
+        for i, dl in enumerate(lines):
+            prefix = dl.speaker_prefix.upper() if self.cfg.uppercase else dl.speaker_prefix
+            body = dl.text.upper() if self.cfg.uppercase else dl.text
+            if not (prefix or body):
+                continue
+            sp_hex = speaker_color(dl.speaker_id) if (prefix and self.cfg.speaker_colors_enabled and dl.speaker_id) else ""
+            pm, w, pad_x = self._get_line_pixmap(prefix, body, sp_hex, font, fm, margin, dpr)
+
+            baseline = last_baseline - (len(lines) - 1 - i) * step
+            if self.cfg.align == "left":
+                x = left
+            elif self.cfg.align == "right":
+                x = right - w
+            else:
+                x = (left + right - w) / 2.0
+
+            top = baseline - fm.ascent()
+            draw_items.append((pm, x - pad_x, top - margin))
+            if self.cfg.background in ("line", "block"):
+                boxes.append(
+                    QRectF(
+                        x - self.cfg.padding_x,
+                        top - self.cfg.padding_y,
+                        w + 2 * self.cfg.padding_x,
+                        fm.height() + 2 * self.cfg.padding_y,
+                    )
+                )
+
+        if self.cfg.background in ("line", "block") and boxes:
+            bg_path = QPainterPath()
+            r = float(self.cfg.corner_radius)
+            if self.cfg.background == "block":
+                union = boxes[0]
+                for b in boxes[1:]:
+                    union = union.united(b)
+                bg_path.addRoundedRect(union, r, r)
+            else:
+                for b in boxes:
+                    bg_path.addRoundedRect(b, r, r)
+                bg_path = bg_path.simplified()
+            bg_col = QColor(self.cfg.background_color)
+            bg_col.setAlphaF(max(0.0, min(1.0, self.cfg.bg_opacity / 100.0)))
+            p.fillPath(bg_path, bg_col)
+
+        animating = abs(shift_lines) >= 1e-6
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, animating)
+        for pm, dx, dy in draw_items:
+            if not animating:
+                dx = round(dx * dpr) / dpr
+                dy = round(dy * dpr) / dpr
+            p.drawPixmap(QPointF(dx, dy), pm)
+        p.restore()
+
+
+class HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, callbacks: dict[int, callable]) -> None:
+        super().__init__()
+        self.callbacks = callbacks
+        self._registered: list[int] = []
+        if sys.platform == "win32":
+            user32 = ctypes.windll.user32
+            mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+            bindings = (
+                (HK_TOGGLE, ord("S")),
+                (HK_LOCK, ord("L")),
+                (HK_VISIBLE, ord("H")),
+                (HK_COPY, ord("C")),
+            )
+            for hid, vk in bindings:
+                if user32.RegisterHotKey(None, hid, mods, vk):
+                    self._registered.append(hid)
+                else:
+                    logger.warning("Could not register hotkey id=%d", hid)
+
+    def unregister(self) -> None:
+        if sys.platform == "win32":
+            user32 = ctypes.windll.user32
+            for hid in self._registered:
+                user32.UnregisterHotKey(None, hid)
+            self._registered.clear()
+
+    def nativeEventFilter(self, event_type, message):
+        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            class MSG(ctypes.Structure):
+                _fields_ = [
+                    ("hwnd", ctypes.c_void_p),
+                    ("message", ctypes.c_uint),
+                    ("wParam", ctypes.c_size_t),
+                    ("lParam", ctypes.c_ssize_t),
+                    ("time", ctypes.c_uint),
+                    ("pt_x", ctypes.c_long),
+                    ("pt_y", ctypes.c_long),
+                ]
+            msg = ctypes.cast(int(message), ctypes.POINTER(MSG)).contents
+            if msg.message == WM_HOTKEY and msg.wParam in self.callbacks:
+                self.callbacks[msg.wParam]()
+                return True, 0
+        return False, 0
+
+
+class OverlayApp(QObject):
+    transcript_refined = Signal(int, str)
+    speaker_polished = Signal(int, str)
+    speaker_merged = Signal(str, str)
+
+    def __init__(self, qapp: QApplication) -> None:
+        super().__init__()
+        self.qapp = qapp
+        self.cfg = load_config()
+        self.buffer = CaptionBuffer()
+        self.transcript = TranscriptLogger(TRANSCRIPTS_DIR)
+        self.diarizer = SpeakerDiarizer(
+            threshold=self.cfg.speaker_threshold,
+            max_speakers=self.cfg.speaker_max_count,
+            model_choice=self.cfg.speaker_model,
+            provider=self.cfg.provider,
+            use_vad=self.cfg.speaker_use_vad,
+            on_utterance_speaker=self.speaker_polished.emit,
+            on_speaker_merged=self.speaker_merged.emit,
+        )
+        self.refiner = TranscriptRefiner(
+            DEFAULT_REFINER_DIR,
+            provider=self.cfg.provider,
+            model_kind=self.cfg.refiner_model,
+            precision=self.cfg.refiner_precision,
+            on_refined=self.transcript_refined.emit,
+        )
+        self._turn_start_seq: int = self.buffer.current_seq()
+        self._turn_spans: dict[int, tuple[int, int, str]] = {}
+        self.overlay = CaptionOverlay(self.cfg)
+        self.worker = CaptureWorker(self.cfg, self.diarizer)
+        self.settings_win: SettingsWindow | None = None
+        self._save_dialog: SaveTranscriptDialog | None = None
+        self.last_state: str = "loading"
+        self.last_status: str = "Starting..."
+
+        self.overlay.geometry_changed.connect(self._on_overlay_geometry)
+        self.overlay.font_size_changed.connect(self._on_overlay_font)
+        self.overlay.settings_requested.connect(self.show_settings)
+        self.overlay.lock_toggled.connect(self.set_locked)
+
+        self.worker.caption_update.connect(self._on_caption)
+        self.worker.speakers_changed.connect(self._on_speakers_changed)
+        self.worker.state_changed.connect(self._on_state)
+        self.transcript_refined.connect(self._on_transcript_refined)
+        self.speaker_polished.connect(self._on_speaker_polished)
+        self.speaker_merged.connect(self._on_speaker_merged)
+
+        self._icons = {s: _make_tray_icon(s) for s in STATE_COLORS}
+        self.qapp.setWindowIcon(self._icons["live"])
+        self.tray = QSystemTrayIcon(self._icons["live"], self.qapp)
+        self.tray.setToolTip("Parakeet ASR")
+        self.tray.activated.connect(self._on_tray_click)
+        self._build_tray_menu()
+        self.tray.show()
+        self.apply_ui_theme(self.cfg.ui_theme, persist=False)
+
+        self._tick_timer = QTimer(self, interval=250, timeout=self._on_tick)
+        self._tick_timer.start()
+
+        self.hotkeys = HotkeyFilter({
+            HK_TOGGLE: self.toggle_live,
+            HK_LOCK: self.toggle_lock,
+            HK_VISIBLE: self.toggle_visible,
+            HK_COPY: self.copy_recent_transcript,
+        })
+        self.qapp.installNativeEventFilter(self.hotkeys)
+        self.qapp.aboutToQuit.connect(self._cleanup)
+
+    @staticmethod
+    def list_loopback_names() -> list[str]:
+        return list_loopback_names()
+
+    def _build_tray_menu(self) -> None:
+        menu = QMenu()
+        hdr = menu.addAction("Parakeet ASR Pro (RTX 5080)")
+        hdr.setEnabled(False)
+        menu.addSeparator()
+        self.act_toggle = menu.addAction("Pause captions (Ctrl+Alt+S)", self.toggle_live)
+        self.act_unload_gpu = menu.addAction("Unload GPU models", self.unload_gpu_models)
+        self.act_unload_gpu.setEnabled(False)
+        self.act_logging = menu.addAction("Stop logging", self.toggle_logging)
+        self.act_save_as = menu.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
+        menu.addSeparator()
+        self.act_visible = QAction("Show overlay (Ctrl+Alt+H)", menu, checkable=True)
+        self.act_visible.setChecked(self.cfg.visible)
+        self.act_visible.triggered.connect(lambda checked: self.set_visible(checked))
+        menu.addAction(self.act_visible)
+        self.act_lock = QAction("Lock click-through (Ctrl+Alt+L)", menu, checkable=True)
+        self.act_lock.setChecked(self.cfg.locked)
+        self.act_lock.triggered.connect(lambda checked: self.set_locked(checked))
+        menu.addAction(self.act_lock)
+        menu.addAction("Locate box (5s)", self.locate_box)
+        menu.addAction("Copy recent transcript (Ctrl+Alt+C)", self.copy_recent_transcript)
+        menu.addAction("Reset session speakers", self.reset_speakers)
+        menu.addAction("Snap to bottom center", self.overlay.snap_bottom_center)
+        menu.addSeparator()
+        menu.addAction("Settings...", self.show_settings)
+        menu.addAction("Quit", self.qapp.quit)
+        self.tray.setContextMenu(menu)
+
+    def _render_buffer(self) -> None:
+        dlines = self.buffer.display_lines(
+            self.cfg,
+            fits_px=self.overlay.make_fits_fn(),
+            resolve_name=self.diarizer.display_name,
+        )
+        self.overlay.set_lines(dlines)
+
+    def start(self, open_settings: bool) -> None:
+        if self.cfg.visible:
+            self.overlay.show()
+            if not self.cfg.locked:
+                self.overlay.flash_guide("Parakeet ASR ready (drag to move, edges to resize)", ms=3500)
+        if self.cfg.autostart_live:
+            self.worker.start()
+        if open_settings:
+            self.show_settings()
+
+    def apply_ui_theme(self, theme: str, persist: bool = True) -> None:
+        self.cfg.ui_theme = theme if theme in UI_THEMES else "Dark"
+        qss = build_stylesheet(self.cfg.ui_theme)
+        if self.settings_win is not None:
+            self.settings_win.setStyleSheet(qss)
+            self.settings_win.apply_theme(self.cfg.ui_theme)
+            self._apply_win_titlebar_theme(self.settings_win, dark=(self.cfg.ui_theme != "Light"))
+        if self._save_dialog is not None:
+            self._save_dialog.setStyleSheet(qss)
+            self._apply_win_titlebar_theme(self._save_dialog, dark=(self.cfg.ui_theme != "Light"))
+        if self.tray.contextMenu() is not None:
+            self.tray.contextMenu().setStyleSheet(qss)
+        if persist:
+            save_config(self.cfg)
+
+    @staticmethod
+    def _apply_win_titlebar_theme(widget: QWidget, dark: bool) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = int(widget.winId())
+            val = ctypes.c_int(1 if dark else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+    def show_settings(self) -> None:
+        if self.settings_win is None:
+            self.settings_win = SettingsWindow(self)
+            self.settings_win.setStyleSheet(build_stylesheet(self.cfg.ui_theme))
+        self.settings_win.sync_transcript_view()
+        self.settings_win.refresh()
+        self._apply_win_titlebar_theme(self.settings_win, dark=(self.cfg.ui_theme != "Light"))
+        _bring_window_front(self.settings_win)
+
+    def locate_box(self) -> None:
+        if not self.cfg.visible:
+            self.set_visible(True)
+        if self.cfg.locked:
+            self.set_locked(False)
+        self.overlay.flash_guide("Parakeet ASR: drag to move, drag edges to resize", ms=5000)
+
+    def show_test_caption(self) -> None:
+        if not self.cfg.visible:
+            self.set_visible(True)
+        now = time.monotonic()
+        self.buffer.clear()
+        self.buffer.add(
+            ["Welcome", "to", "the", "5K2K", "OLED", "Pro", "overlay", "preview."],
+            "",
+            self.cfg,
+            now=now,
+            speaker_id="Speaker 1",
+        )
+        sp_tag = SpeakerDiarizer.short_model_tag(self.cfg.speaker_model)
+        self.buffer.add(
+            [sp_tag, "GPU", "Speaker", "ID", "and", "Silero", "VAD", "are", "active!"],
+            "",
+            self.cfg,
+            now=now,
+            speaker_id="Speaker 2",
+        )
+        self._render_buffer()
+
+    def rename_speaker(self, speaker_id: str, new_name: str) -> str:
+        clean = new_name.strip()
+        if clean:
+            existing_id = self.diarizer.find_speaker_by_name(clean, exclude_id=speaker_id)
+            if existing_id is not None:
+                if self.merge_speakers(speaker_id, existing_id):
+                    return existing_id
+        old_label = self.diarizer.display_name(speaker_id)
+        self.diarizer.rename(speaker_id, clean)
+        new_label = self.diarizer.display_name(speaker_id)
+        self._render_buffer()
+        tx_changed = self.transcript.remap_speaker(old_label, new_label, self.cfg)
+        if self.settings_win and self.settings_win.isVisible():
+            if tx_changed:
+                self.settings_win.sync_transcript_view()
+            self.settings_win.refresh_speakers()
+        return speaker_id
+
+    def merge_speakers(self, source_id: str, target_id: str) -> bool:
+        try:
+            src_id, src_label, tgt_id, tgt_label, persisted = self.diarizer.merge_speakers(
+                source_id,
+                target_id,
+                persist_saved=True,
+            )
+        except Exception as exc:
+            self.tray.showMessage("Parakeet ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            return False
+
+        for idx, (s_seq, e_seq, sp_id) in list(self._turn_spans.items()):
+            if sp_id == src_id:
+                self._turn_spans[idx] = (s_seq, e_seq, tgt_id)
+        if self.buffer.remap_speaker(src_id, tgt_id):
+            self._render_buffer()
+        tx_changed = self.transcript.remap_speaker(src_label, tgt_label, self.cfg)
+        if src_id != src_label:
+            tx_changed = self.transcript.remap_speaker(src_id, tgt_label, self.cfg) or tx_changed
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh_speakers()
+            if tx_changed:
+                self.settings_win.sync_transcript_view()
+
+        vp_note = " (saved voiceprint updated)" if persisted else ""
+        self.tray.showMessage(
+            "Parakeet ASR",
+            f"Merged '{src_label}' into '{tgt_label}'{vp_note}.",
+            QSystemTrayIcon.MessageIcon.Information,
+            2500,
+        )
+        return True
+
+    def save_speaker_voiceprint(self, speaker_id: str) -> None:
+        try:
+            saved_name = self.diarizer.save_voiceprint(speaker_id)
+            self.tray.showMessage(
+                "Parakeet ASR",
+                f"Saved voiceprint for '{saved_name}' across future sessions.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+        except Exception as exc:
+            self.tray.showMessage("Parakeet ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+
+    def delete_speaker_voiceprint(self, name: str) -> None:
+        if self.diarizer.delete_voiceprint(name):
+            self.tray.showMessage(
+                "Parakeet ASR",
+                f"Deleted saved voiceprint '{name}'.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
+
+    def reset_speakers(self) -> None:
+        self.diarizer.reset(keep_saved=True)
+        self.buffer.clear()
+        self.overlay.set_lines([])
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh_speakers()
+
+    def copy_recent_transcript(self) -> None:
+        text = self.transcript.recent_text(self.cfg.copy_lines_count)
+        if not text:
+            self.tray.showMessage("Parakeet ASR", "No transcript lines captured yet.", QSystemTrayIcon.MessageIcon.Information, 2000)
+            return
+        self.qapp.clipboard().setText(text)
+        count = len(text.splitlines())
+        self.tray.showMessage(
+            "Parakeet ASR",
+            f"Copied last {count} transcript line(s) to clipboard.",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000,
+        )
+
+    def clear_transcript(self) -> None:
+        self.transcript.clear()
+        self._turn_spans.clear()
+        self._turn_start_seq = self.buffer.current_seq()
+        if self.settings_win:
+            self.settings_win.sync_transcript_view()
+
+    def has_loaded_gpu_models(self) -> bool:
+        return bool(
+            self.worker._engine is not None
+            or self.refiner._model is not None
+            or self.diarizer.is_loaded
+        )
+
+    def unload_gpu_models(self) -> None:
+        """Release all loaded ONNX models from GPU VRAM while paused."""
+        if self.worker.running:
+            self.worker.stop()
+            self.buffer.clear()
+            self.overlay.set_lines([])
+        self.worker.unload_engine()
+        self.refiner.unload()
+        self.diarizer.unload()
+        gc.collect()
+        self._on_state("off", "GPU Unloaded · Standby (Ctrl+Alt+S to load)")
+
+    def toggle_logging(self) -> None:
+        self.set_logging_enabled(not self.cfg.transcript_logging_enabled)
+
+    def set_logging_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self.cfg.transcript_logging_enabled:
+            return
+        if not enabled:
+            flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+            if flushed is not None:
+                idx, line = flushed
+                if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.sync_transcript_view()
+            self.cfg.transcript_logging_enabled = False
+            save_config(self.cfg)
+            if self.transcript.has_unsaved:
+                self.prompt_save_transcript(reason="stop_logging")
+            elif self.transcript.bound_filename:
+                saved_name = self.transcript.bound_filename
+                self.transcript.unbind_session()
+                self.tray.showMessage(
+                    "Parakeet ASR",
+                    f"Transcript saved to {saved_name}.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2200,
+                )
+        else:
+            # Discard any unlogged mid-sentence fragments before starting a new log session
+            self.transcript.force_flush(self.cfg, logging_enabled=False)
+            self.cfg.transcript_logging_enabled = True
+            save_config(self.cfg)
+        self._sync_menus()
+
+    def prompt_save_transcript(self, reason: str = "save_as") -> None:
+        """Open a non-blocking themed filename dialog without pausing live captions or logging."""
+        if self._save_dialog is not None and self._save_dialog.isVisible():
+            _bring_window_front(self._save_dialog)
+            return
+        suggested = self.transcript.bound_filename or self.transcript.default_filename()
+        folder = self.transcript.target_dir(self.cfg)
+        parent = self.settings_win if (self.settings_win and self.settings_win.isVisible()) else None
+        dlg = SaveTranscriptDialog(
+            folder=folder,
+            suggested_name=suggested,
+            line_count=self.transcript.record_count,
+            reason=reason,
+            parent=parent,
+        )
+        dlg.setStyleSheet(build_stylesheet(self.cfg.ui_theme))
+        dlg.saved.connect(lambda dst_dir, raw_name, r=reason: self._finish_save_transcript(dst_dir, raw_name, r))
+        dlg.finished.connect(self._on_save_dialog_closed)
+        dlg.destroyed.connect(lambda _obj=None: self._on_save_dialog_closed())
+        self._save_dialog = dlg
+        dlg.show()
+        self._apply_win_titlebar_theme(dlg, dark=(self.cfg.ui_theme != "Light"))
+        _bring_window_front(dlg)
+
+    def _on_save_dialog_closed(self, _code: int = 0) -> None:
+        self._save_dialog = None
+
+    def _finish_save_transcript(self, folder: Path, raw_name: str, reason: str) -> None:
+        clean_name = self.transcript.sanitize_filename(raw_name)
+        target = Path(folder) / clean_name
+        bind = (reason == "save_as") or (reason == "pause" and self.cfg.transcript_logging_enabled)
+        try:
+            saved = self.transcript.save_to_file(
+                target,
+                self.cfg,
+                bind_session=bind,
+                include_pending=bool(self.cfg.transcript_logging_enabled),
+            )
+            self.tray.showMessage(
+                "Parakeet ASR",
+                f"Saved transcript to {saved.name}.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+        except Exception as exc:
+            logger.exception("Failed to save transcript")
+            self.tray.showMessage(
+                "Parakeet ASR",
+                f"Save failed: {exc}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3000,
+            )
+        self._sync_menus()
+
+    def open_transcripts_folder(self) -> None:
+        folder = self.transcript.target_dir(self.cfg)
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def toggle_live(self) -> None:
+        if self.worker.running:
+            if self.cfg.transcript_logging_enabled:
+                flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+                if flushed is not None:
+                    idx, line = flushed
+                    if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
+                        self.settings_win.sync_transcript_view()
+            self.worker.stop()
+            self.buffer.clear()
+            self.overlay.set_lines([])
+            self._sync_menus()
+            if self.transcript.has_unsaved:
+                self.prompt_save_transcript(reason="pause")
+        else:
+            self.worker.start()
+            self._sync_menus()
+
+    def switch_models(self, reason: str = "model switch") -> None:
+        """Cleanly stop active pipelines, unload superseded ONNX sessions, GC VRAM, and reload."""
+        cfg = self.cfg
+        save_config(cfg)
+        was_running = self.worker.running
+        logger.info("Switching models (%s): stopping active workers and releasing old sessions", reason)
+        self.worker.stop()
+
+        # Always drain & release refiner if disabled or provider/model/precision changed
+        if (
+            not cfg.refiner_enabled
+            or cfg.provider != self.refiner.requested_provider
+            or cfg.refiner_model != self.refiner.requested_model
+            or cfg.refiner_precision != self.refiner.requested_precision
+        ):
+            self.refiner.unload()
+        self.refiner.configure(
+            provider=cfg.provider,
+            model_kind=cfg.refiner_model,
+            precision=cfg.refiner_precision,
+        )
+
+        # Unload speaker model if disabled, model changed, or provider changed
+        want_sp_file = SpeakerDiarizer.expected_model_token(cfg.speaker_model)
+        cur_sp_name = (self.diarizer.active_model_name or "").lower()
+        if (
+            not cfg.speaker_id_enabled
+            or (cur_sp_name and want_sp_file not in cur_sp_name)
+            or (self.diarizer.requested_provider != cfg.provider)
+        ):
+            self.diarizer.unload()
+        self.diarizer.configure(
+            cfg.speaker_threshold,
+            cfg.speaker_max_count,
+            model_choice=cfg.speaker_model,
+            provider=cfg.provider,
+            use_vad=cfg.speaker_use_vad,
+        )
+
+        # Unload primary streaming ASR engine if provider changed
+        if self.worker._loaded_provider and self.worker._loaded_provider != cfg.provider:
+            self.worker.unload_engine()
+        else:
+            self.worker.apply_live_engine_params()
+
+        gc.collect()
+        if was_running:
+            self.worker.start()
+        self._sync_menus()
+
+    def toggle_lock(self) -> None:
+        self.set_locked(not self.cfg.locked)
+
+    def set_locked(self, locked: bool) -> None:
+        self.cfg.locked = bool(locked)
+        save_config(self.cfg)
+        self.overlay.apply_config()
+        if not locked and self.cfg.visible:
+            self.overlay.flash_guide("Unlocked: drag to move, Ctrl+Alt+L to lock", ms=3000)
+        self._sync_menus()
+
+    def toggle_visible(self) -> None:
+        self.set_visible(not self.cfg.visible)
+
+    def set_visible(self, visible: bool) -> None:
+        self.cfg.visible = bool(visible)
+        save_config(self.cfg)
+        self.overlay.apply_config()
+        self._sync_menus()
+
+    def apply_overlay_settings(self) -> None:
+        save_config(self.cfg)
+        self.overlay.apply_config()
+        self._render_buffer()
+        self._sync_menus()
+
+    def _on_overlay_geometry(self, x: int, y: int, width: int) -> None:
+        self.cfg.x, self.cfg.y, self.cfg.width = x, y, width
+        save_config(self.cfg)
+        self._render_buffer()
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh()
+
+    def _on_overlay_font(self, size: int) -> None:
+        self.cfg.font_size = size
+        save_config(self.cfg)
+        self._render_buffer()
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh()
+
+    def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
+        need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
+        need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
+        if not need_ref and not need_sp:
+            return
+        audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s)
+        if audio.size >= SAMPLE_RATE:
+            if need_ref:
+                ref_audio = CaptureWorker.trim_refiner_silence(audio)
+                self.refiner.submit(entry_idx, ref_audio)
+            if need_sp:
+                self.diarizer.submit_utterance(entry_idx, audio)
+
+    def _on_caption(self, committed: list[str], pending: str, speaker_id: str) -> None:
+        now = time.monotonic()
+        accepted = self.buffer.add(committed, pending, self.cfg, now=now, speaker_id=speaker_id)
+        self._render_buffer()
+        if accepted:
+            sp_label = self.diarizer.display_name(speaker_id) if speaker_id else ""
+            logging_on = bool(self.cfg.transcript_logging_enabled)
+            finalized = self.transcript.add_words(
+                accepted,
+                now=now,
+                cfg=self.cfg,
+                speaker_label=sp_label,
+                logging_enabled=logging_on,
+            )
+            if finalized:
+                end_seq = self.buffer.current_seq()
+                last_idx = finalized[-1][0]
+                self._turn_spans[last_idx] = (self._turn_start_seq, end_seq, speaker_id)
+                if len(self._turn_spans) > 8:
+                    oldest = next(iter(self._turn_spans))
+                    self._turn_spans.pop(oldest, None)
+                self._turn_start_seq = end_seq
+                logged_lines = [line for idx, line in finalized if idx >= 0 and line]
+                if logged_lines and self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.sync_transcript_view()
+                self._maybe_submit_refine(last_idx)
+
+    def _on_transcript_refined(self, entry_idx: int, polished_text: str) -> None:
+        updated = self.transcript.replace_entry_text(entry_idx, polished_text, self.cfg)
+        if updated and self.settings_win and self.settings_win.isVisible():
+            self.settings_win.sync_transcript_view()
+        if self.cfg.overlay_polish_enabled and entry_idx in self._turn_spans:
+            start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
+            if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
+                self._render_buffer()
+
+    def _on_speaker_polished(self, entry_idx: int, speaker_id: str) -> None:
+        if not self.cfg.speaker_id_enabled or not speaker_id:
+            return
+        if entry_idx in self._turn_spans:
+            start_seq, end_seq, _prev_sp = self._turn_spans[entry_idx]
+            self._turn_spans[entry_idx] = (start_seq, end_seq, speaker_id)
+            if self.buffer.relabel_span(start_seq, end_seq, speaker_id, self.cfg):
+                self._render_buffer()
+        sp_label = self.diarizer.display_name(speaker_id)
+        updated = self.transcript.replace_entry_speaker(entry_idx, sp_label, self.cfg)
+        if self.settings_win and self.settings_win.isVisible():
+            if updated:
+                self.settings_win.sync_transcript_view()
+            self.settings_win.refresh_speakers()
+
+    def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:
+        if not old_id or not canonical_id or old_id == canonical_id:
+            return
+        for idx, (s_seq, e_seq, sp_id) in list(self._turn_spans.items()):
+            if sp_id == old_id:
+                self._turn_spans[idx] = (s_seq, e_seq, canonical_id)
+        if self.buffer.remap_speaker(old_id, canonical_id):
+            self._render_buffer()
+        canonical_label = self.diarizer.display_name(canonical_id)
+        tx_changed = self.transcript.remap_speaker(old_id, canonical_label, self.cfg)
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh_speakers()
+            if tx_changed:
+                self.settings_win.sync_transcript_view()
+
+    def _on_speakers_changed(self) -> None:
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh_speakers()
+
+    def _on_tick(self) -> None:
+        now = time.monotonic()
+        if (self.buffer.items or self.buffer.pending) and (
+            now - self.buffer.last_activity > self.cfg.clear_after_s
+        ):
+            self.buffer.clear()
+            self.overlay.set_lines([])
+        flushed = self.transcript.flush_if_quiet(
+            now=now,
+            cfg=self.cfg,
+            logging_enabled=bool(self.cfg.transcript_logging_enabled),
+        )
+        if flushed is not None:
+            idx, line = flushed
+            end_seq = self.buffer.current_seq()
+            self._turn_spans[idx] = (self._turn_start_seq, end_seq, self.diarizer.current_speaker_id)
+            if len(self._turn_spans) > 8:
+                oldest = next(iter(self._turn_spans))
+                self._turn_spans.pop(oldest, None)
+            self._turn_start_seq = end_seq
+            if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
+                self.settings_win.sync_transcript_view()
+            self._maybe_submit_refine(idx, keep_tail_s=0.0)
+
+    def _on_state(self, state: str, detail: str) -> None:
+        self.last_state = state
+        self.last_status = detail
+        self.tray.setIcon(self._icons.get(state, self._icons["off"]))
+        self.tray.setToolTip(f"Parakeet ASR: {detail}")
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.set_status(state, detail)
+        self._sync_menus()
+        logger.info("State %s: %s", state, detail)
+
+    def _on_tray_click(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.show_settings()
+        elif reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.toggle_live()
+
+    def _sync_menus(self) -> None:
+        self.act_toggle.setText(
+            "Pause captions (Ctrl+Alt+S)" if self.worker.running else "Start captions (Ctrl+Alt+S)"
+        )
+        self.act_unload_gpu.setEnabled((not self.worker.running) and self.has_loaded_gpu_models())
+        self.act_logging.setText(
+            "Stop logging" if self.cfg.transcript_logging_enabled else "Start logging"
+        )
+        self.act_visible.setChecked(self.cfg.visible)
+        self.act_lock.setChecked(self.cfg.locked)
+        if self.settings_win and self.settings_win.isVisible():
+            self.settings_win.refresh()
+
+    def _cleanup(self) -> None:
+        self.hotkeys.unregister()
+        if self._save_dialog is not None:
+            self._save_dialog.close()
+            self._save_dialog = None
+        self.worker.stop()
+        self.worker.unload_engine()
+        self.diarizer.unload()
+        self.refiner.unload()
+        self.transcript.force_flush(self.cfg, logging_enabled=bool(self.cfg.transcript_logging_enabled))
+        gc.collect()
+        self.tray.hide()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Parakeet ASR 5K2K OLED Overlay")
+    parser.add_argument("--settings", action="store_true", help="Open Settings panel on startup.")
+    args = parser.parse_args()
+
+    _setup_logging()
+    qapp = QApplication(sys.argv)
+    qapp.setApplicationName("Parakeet ASR")
+    qapp.setQuitOnLastWindowClosed(False)
+
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        global _INSTANCE_MUTEX
+        _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, f"Local\\{INSTANCE_KEY}")
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            sock = QLocalSocket()
+            for _ in range(15):
+                sock.connectToServer(INSTANCE_KEY)
+                if sock.waitForConnected(250):
+                    sock.write(b"settings")
+                    sock.waitForBytesWritten(300)
+                    sock.disconnectFromServer()
+                    break
+                time.sleep(0.2)
+            return 0
+
+    QLocalServer.removeServer(INSTANCE_KEY)
+    server = QLocalServer()
+    server.listen(INSTANCE_KEY)
+
+    logger.info("Parakeet ASR Pro Overlay starting (open_settings=%s)", args.settings)
+    ctrl = OverlayApp(qapp)
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.show_settings()))
+    ctrl.start(open_settings=args.settings)
+    return qapp.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

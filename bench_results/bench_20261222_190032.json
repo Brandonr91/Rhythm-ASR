@@ -1,0 +1,137 @@
+{
+  "run_id": "20261222_190032",
+  "timestamp": "2026-12-22T19:00:40",
+  "modes": "burst",
+  "trials": 1,
+  "simulate_48k": true,
+  "multi_utterance_repeats": 3,
+  "live_app_detected": false,
+  "live_app_pids": [],
+  "variants": [
+    {
+      "variant_name": "active (Fast - High Accuracy)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Fast - High Accuracy",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": true,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.666,
+        "speaker": 0.462,
+        "refiner": 1.4,
+        "total": 4.528
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2748.0,
+        "peak_vram_mib": 9903.0,
+        "vram_delta_mib": 7155.0,
+        "vram_total_mib": 16303.0,
+        "samples": 74,
+        "avg_vram_mib": 7448.7,
+        "peak_gpu_util_pct": 50.0,
+        "avg_gpu_util_pct": 23.4,
+        "peak_power_w": 134.7,
+        "avg_power_w": 85.7
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 2.0567,
+          "rtf": 0.2766,
+          "rtfx": 3.61,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 92,
+            "mean": 21.452,
+            "p50": 21.184,
+            "p95": 24.04,
+            "p99": 40.39,
+            "max": 44.81
+          },
+          "step_encoder_ms": {
+            "count": 92,
+            "mean": 20.517,
+            "p50": 20.665,
+            "p95": 22.58,
+            "p99": 39.895,
+            "max": 44.02
+          },
+          "step_decode_ms": {
+            "count": 92,
+            "mean": 0.935,
+            "p50": 0.475,
+            "p95": 2.431,
+            "p99": 3.027,
+            "max": 3.196
+          },
+          "block_feed_ms": {
+            "count": 744,
+            "mean": 2.703,
+            "p50": 0.015,
+            "p95": 21.801,
+            "p99": 23.82,
+            "max": 40.073
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_drops": 0,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+          "name": "0.wav",
+          "trials": 1,
+          "median_rtfx": 3.61,
+          "pass2_sync_ms": 74.66,
+          "pass1_vs_pass2": {
+            "wer": 0.087,
+            "cer": 0.0085,
+            "word_edits": 2,
+            "ref_words": 23,
+            "hyp_words": 22
+          }
+        }
+      ],
+      "realtime_contention": null,
+      "ort_profile_files": []
+    }
+  ]
+}

@@ -1,0 +1,964 @@
+{
+  "run_id": "20261222_190651",
+  "timestamp": "2026-12-22T19:09:07",
+  "modes": "both",
+  "trials": 3,
+  "simulate_48k": true,
+  "multi_utterance_repeats": 2,
+  "live_app_detected": false,
+  "live_app_pids": [],
+  "preflight_warning": "",
+  "variants": [
+    {
+      "variant_name": "preset: Max Accuracy (Canary-1B-v2)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Max Accuracy (Canary-1B-v2)",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": true,
+        "refiner_model": "canary-1b",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "canary-1b",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.485,
+        "speaker": 0.384,
+        "refiner": 4.221,
+        "total": 7.09
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2514.0,
+        "peak_vram_mib": 11490.0,
+        "vram_delta_mib": 8976.0,
+        "vram_total_mib": 16303.0,
+        "samples": 279,
+        "avg_vram_mib": 10294.0,
+        "peak_gpu_util_pct": 54.0,
+        "avg_gpu_util_pct": 22.5,
+        "peak_power_w": 141.6,
+        "avg_power_w": 87.2
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 1.8116,
+          "rtf": 0.2437,
+          "rtfx": 4.1,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 92,
+            "mean": 18.988,
+            "p50": 18.58,
+            "p95": 21.725,
+            "p99": 33.185,
+            "max": 34.237
+          },
+          "step_encoder_ms": {
+            "count": 92,
+            "mean": 18.163,
+            "p50": 17.853,
+            "p95": 20.917,
+            "p99": 32.733,
+            "max": 33.205
+          },
+          "step_decode_ms": {
+            "count": 92,
+            "mean": 0.825,
+            "p50": 0.387,
+            "p95": 2.337,
+            "p99": 2.902,
+            "max": 3.591
+          },
+          "block_feed_ms": {
+            "count": 744,
+            "mean": 2.388,
+            "p50": 0.011,
+            "p95": 19.138,
+            "p99": 21.527,
+            "max": 33.201
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+          "name": "0.wav",
+          "trials": 3,
+          "trial_rtfx_values": [
+            4.02,
+            4.13,
+            4.1
+          ],
+          "median_rtfx": 4.1,
+          "pass2_sync_ms": 230.12,
+          "pass1_vs_pass2": {
+            "wer": 0.087,
+            "cer": 0.0085,
+            "word_edits": 2,
+            "ref_words": 23,
+            "hyp_words": 22
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 16.07,
+        "wall_time_s": 16.1051,
+        "rtf": 1.0022,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 200,
+          "mean": 18.931,
+          "p50": 18.084,
+          "p95": 24.256,
+          "p99": 33.751,
+          "max": 34.349
+        },
+        "step_encoder_ms": {
+          "count": 200,
+          "mean": 18.137,
+          "p50": 17.291,
+          "p95": 23.882,
+          "p99": 33.398,
+          "max": 33.525
+        },
+        "step_decode_ms": {
+          "count": 200,
+          "mean": 0.794,
+          "p50": 0.413,
+          "p95": 2.111,
+          "p99": 2.902,
+          "max": 3.338
+        },
+        "block_feed_ms": {
+          "count": 1607,
+          "mean": 2.538,
+          "p50": 0.037,
+          "p95": 18.993,
+          "p99": 21.53,
+          "max": 34.568
+        },
+        "refiner_submitted": 4,
+        "refiner_completed": 4,
+        "refiner_nonempty": 4,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 4,
+          "mean": 155.226,
+          "p50": 161.404,
+          "p95": 203.843,
+          "p99": 203.868,
+          "max": 203.875
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes it is certainly very like the old portrait",
+        "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. Oh, It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+        "repeats": 2
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Fast - High Accuracy",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Fast - High Accuracy",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": true,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.52,
+        "speaker": 0.363,
+        "refiner": 2.043,
+        "total": 4.925
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2499.0,
+        "peak_vram_mib": 9660.0,
+        "vram_delta_mib": 7161.0,
+        "vram_total_mib": 16303.0,
+        "samples": 256,
+        "avg_vram_mib": 8868.7,
+        "peak_gpu_util_pct": 54.0,
+        "avg_gpu_util_pct": 23.7,
+        "peak_power_w": 142.1,
+        "avg_power_w": 87.7
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 1.8079,
+          "rtf": 0.2432,
+          "rtfx": 4.11,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 92,
+            "mean": 18.944,
+            "p50": 18.844,
+            "p95": 20.92,
+            "p99": 34.307,
+            "max": 36.411
+          },
+          "step_encoder_ms": {
+            "count": 92,
+            "mean": 18.137,
+            "p50": 18.261,
+            "p95": 19.571,
+            "p99": 33.844,
+            "max": 35.452
+          },
+          "step_decode_ms": {
+            "count": 92,
+            "mean": 0.807,
+            "p50": 0.41,
+            "p95": 2.028,
+            "p99": 2.628,
+            "max": 2.809
+          },
+          "block_feed_ms": {
+            "count": 744,
+            "mean": 2.38,
+            "p50": 0.01,
+            "p95": 19.34,
+            "p99": 20.823,
+            "max": 34.219
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+          "name": "0.wav",
+          "trials": 3,
+          "trial_rtfx_values": [
+            4.05,
+            4.11,
+            4.12
+          ],
+          "median_rtfx": 4.11,
+          "pass2_sync_ms": 61.16,
+          "pass1_vs_pass2": {
+            "wer": 0.087,
+            "cer": 0.0085,
+            "word_edits": 2,
+            "ref_words": 23,
+            "hyp_words": 22
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 16.07,
+        "wall_time_s": 16.105,
+        "rtf": 1.0022,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 200,
+          "mean": 18.781,
+          "p50": 18.401,
+          "p95": 21.203,
+          "p99": 28.164,
+          "max": 34.42
+        },
+        "step_encoder_ms": {
+          "count": 200,
+          "mean": 17.979,
+          "p50": 17.422,
+          "p95": 19.88,
+          "p99": 26.8,
+          "max": 33.595
+        },
+        "step_decode_ms": {
+          "count": 200,
+          "mean": 0.802,
+          "p50": 0.408,
+          "p95": 2.173,
+          "p99": 3.02,
+          "max": 3.084
+        },
+        "block_feed_ms": {
+          "count": 1607,
+          "mean": 2.512,
+          "p50": 0.036,
+          "p95": 19.28,
+          "p99": 20.986,
+          "max": 34.032
+        },
+        "refiner_submitted": 4,
+        "refiner_completed": 4,
+        "refiner_nonempty": 4,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 4,
+          "mean": 52.504,
+          "p50": 52.883,
+          "p95": 62.45,
+          "p99": 63.469,
+          "max": 63.724
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes it is certainly very like the old portrait",
+        "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+        "repeats": 2
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Fast - Accurate",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Fast - Accurate",
+        "provider": "cuda",
+        "step_chunks": 2,
+        "right_frames": 16,
+        "capture_block_ms": 25,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": true,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8"
+      },
+      "load_times_s": {
+        "encoder": 2.506,
+        "speaker": 0.372,
+        "refiner": 1.284,
+        "total": 4.162
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2487.0,
+        "peak_vram_mib": 6669.0,
+        "vram_delta_mib": 4182.0,
+        "vram_total_mib": 16303.0,
+        "samples": 225,
+        "avg_vram_mib": 6267.0,
+        "peak_gpu_util_pct": 53.0,
+        "avg_gpu_util_pct": 17.3,
+        "peak_power_w": 136.5,
+        "avg_power_w": 74.8
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 1.0348,
+          "rtf": 0.1392,
+          "rtfx": 7.18,
+          "step_budget_ms": 160.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 46,
+            "mean": 21.398,
+            "p50": 20.669,
+            "p95": 23.671,
+            "p99": 39.9,
+            "max": 40.276
+          },
+          "step_encoder_ms": {
+            "count": 46,
+            "mean": 19.999,
+            "p50": 19.324,
+            "p95": 22.074,
+            "p99": 39.133,
+            "max": 39.369
+          },
+          "step_decode_ms": {
+            "count": 46,
+            "mean": 1.398,
+            "p50": 1.368,
+            "p95": 2.738,
+            "p99": 3.474,
+            "max": 3.966
+          },
+          "block_feed_ms": {
+            "count": 298,
+            "mean": 3.335,
+            "p50": 0.164,
+            "p95": 21.732,
+            "p99": 22.86,
+            "max": 39.561
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+          "name": "0.wav",
+          "trials": 3,
+          "trial_rtfx_values": [
+            7.28,
+            7.18,
+            6.98
+          ],
+          "median_rtfx": 7.18,
+          "pass2_sync_ms": 162.06,
+          "pass1_vs_pass2": {
+            "wer": 0.087,
+            "cer": 0.0085,
+            "word_edits": 2,
+            "ref_words": 23,
+            "hyp_words": 22
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 16.07,
+        "wall_time_s": 16.1047,
+        "rtf": 1.0022,
+        "rtfx": 1.0,
+        "step_budget_ms": 160.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 100,
+          "mean": 20.42,
+          "p50": 20.159,
+          "p95": 24.001,
+          "p99": 33.95,
+          "max": 35.093
+        },
+        "step_encoder_ms": {
+          "count": 100,
+          "mean": 19.088,
+          "p50": 18.961,
+          "p95": 22.238,
+          "p99": 33.009,
+          "max": 34.505
+        },
+        "step_decode_ms": {
+          "count": 100,
+          "mean": 1.332,
+          "p50": 1.09,
+          "p95": 2.978,
+          "p99": 3.757,
+          "max": 3.969
+        },
+        "block_feed_ms": {
+          "count": 643,
+          "mean": 3.585,
+          "p50": 0.545,
+          "p95": 21.182,
+          "p99": 24.01,
+          "max": 35.643
+        },
+        "refiner_submitted": 4,
+        "refiner_completed": 4,
+        "refiner_nonempty": 4,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 4,
+          "mean": 112.818,
+          "p50": 114.949,
+          "p95": 132.301,
+          "p99": 132.652,
+          "max": 132.739
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+        "pass2_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.",
+        "repeats": 2
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Ultra-Low Latency (No Refiner)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Ultra-Low Latency (No Refiner)",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 5,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": false,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": false
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "disabled",
+        "refiner_model": "disabled",
+        "refiner_precision": "disabled"
+      },
+      "load_times_s": {
+        "encoder": 2.493,
+        "speaker": 0.385,
+        "refiner": 0.0,
+        "total": 2.878
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2518.0,
+        "peak_vram_mib": 6191.0,
+        "vram_delta_mib": 3673.0,
+        "vram_total_mib": 16303.0,
+        "samples": 236,
+        "avg_vram_mib": 5889.0,
+        "peak_gpu_util_pct": 54.0,
+        "avg_gpu_util_pct": 25.0,
+        "peak_power_w": 143.4,
+        "avg_power_w": 89.3
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 1.8054,
+          "rtf": 0.2428,
+          "rtfx": 4.12,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 92,
+            "mean": 18.914,
+            "p50": 18.661,
+            "p95": 21.142,
+            "p99": 35.157,
+            "max": 35.534
+          },
+          "step_encoder_ms": {
+            "count": 92,
+            "mean": 18.09,
+            "p50": 18.088,
+            "p95": 19.954,
+            "p99": 34.608,
+            "max": 34.613
+          },
+          "step_decode_ms": {
+            "count": 92,
+            "mean": 0.824,
+            "p50": 0.399,
+            "p95": 2.067,
+            "p99": 3.16,
+            "max": 3.287
+          },
+          "block_feed_ms": {
+            "count": 1487,
+            "mean": 1.19,
+            "p50": 0.002,
+            "p95": 17.065,
+            "p99": 20.511,
+            "max": 35.242
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "",
+          "name": "0.wav",
+          "trials": 3,
+          "trial_rtfx_values": [
+            3.97,
+            4.12,
+            4.18
+          ],
+          "median_rtfx": 4.12,
+          "pass2_sync_ms": 0.0
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 16.07,
+        "wall_time_s": 16.1043,
+        "rtf": 1.0021,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 200,
+          "mean": 18.683,
+          "p50": 18.443,
+          "p95": 21.132,
+          "p99": 26.089,
+          "max": 34.018
+        },
+        "step_encoder_ms": {
+          "count": 200,
+          "mean": 17.901,
+          "p50": 17.634,
+          "p95": 19.963,
+          "p99": 24.767,
+          "max": 33.606
+        },
+        "step_decode_ms": {
+          "count": 200,
+          "mean": 0.782,
+          "p50": 0.395,
+          "p95": 2.09,
+          "p99": 2.634,
+          "max": 3.161
+        },
+        "block_feed_ms": {
+          "count": 3214,
+          "mean": 1.25,
+          "p50": 0.021,
+          "p95": 17.77,
+          "p99": 20.251,
+          "max": 34.457
+        },
+        "refiner_submitted": 0,
+        "refiner_completed": 0,
+        "refiner_nonempty": 0,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 0,
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes it is certainly very like the old portrait",
+        "pass2_text": "",
+        "repeats": 2
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Light (Low VRAM)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Light (Low VRAM)",
+        "provider": "cuda",
+        "step_chunks": 3,
+        "right_frames": 16,
+        "capture_block_ms": 25,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "campplus",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.54,
+        "refiner_enabled": false,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": false
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CPUExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_CAM++_LM.onnx",
+        "refiner_ep": "disabled",
+        "refiner_model": "disabled",
+        "refiner_precision": "disabled"
+      },
+      "load_times_s": {
+        "encoder": 2.482,
+        "speaker": 0.256,
+        "refiner": 0.0,
+        "total": 2.738
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2490.0,
+        "peak_vram_mib": 5920.0,
+        "vram_delta_mib": 3430.0,
+        "vram_total_mib": 16303.0,
+        "samples": 196,
+        "avg_vram_mib": 5616.9,
+        "peak_gpu_util_pct": 53.0,
+        "avg_gpu_util_pct": 13.3,
+        "peak_power_w": 135.8,
+        "avg_power_w": 65.9
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 7.435,
+          "wall_time_s": 0.6475,
+          "rtf": 0.0871,
+          "rtfx": 11.48,
+          "step_budget_ms": 240.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 31,
+            "mean": 19.477,
+            "p50": 18.463,
+            "p95": 28.139,
+            "p99": 34.029,
+            "max": 34.521
+          },
+          "step_encoder_ms": {
+            "count": 31,
+            "mean": 17.84,
+            "p50": 16.536,
+            "p95": 26.242,
+            "p99": 33.253,
+            "max": 33.65
+          },
+          "step_decode_ms": {
+            "count": 31,
+            "mean": 1.637,
+            "p50": 1.357,
+            "p95": 3.221,
+            "p99": 3.265,
+            "max": 3.276
+          },
+          "block_feed_ms": {
+            "count": 298,
+            "mean": 2.055,
+            "p50": 0.134,
+            "p95": 18.3,
+            "p99": 20.77,
+            "max": 32.991
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+          "pass2_text": "",
+          "name": "0.wav",
+          "trials": 3,
+          "trial_rtfx_values": [
+            11.41,
+            11.65,
+            11.48
+          ],
+          "median_rtfx": 11.48,
+          "pass2_sync_ms": 0.0
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 16.07,
+        "wall_time_s": 16.1087,
+        "rtf": 1.0024,
+        "rtfx": 1.0,
+        "step_budget_ms": 240.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 67,
+          "mean": 21.204,
+          "p50": 20.804,
+          "p95": 23.637,
+          "p99": 35.417,
+          "max": 37.876
+        },
+        "step_encoder_ms": {
+          "count": 67,
+          "mean": 19.499,
+          "p50": 19.081,
+          "p95": 20.583,
+          "p99": 34.696,
+          "max": 37.013
+        },
+        "step_decode_ms": {
+          "count": 67,
+          "mean": 1.705,
+          "p50": 1.679,
+          "p95": 3.36,
+          "p99": 3.883,
+          "max": 4.409
+        },
+        "block_feed_ms": {
+          "count": 643,
+          "mean": 2.602,
+          "p50": 0.521,
+          "p95": 21.372,
+          "p99": 23.172,
+          "max": 34.579
+        },
+        "refiner_submitted": 0,
+        "refiner_completed": 0,
+        "refiner_nonempty": 0,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 0,
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "p99": 0.0,
+          "max": 0.0
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait. Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait",
+        "pass2_text": "",
+        "repeats": 2
+      },
+      "ort_profile_files": []
+    }
+  ]
+}

@@ -1,0 +1,846 @@
+"""Pure-Python smart text formatting, custom vocabulary, speaker-aware captions, and transcript log."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from gui_config import OverlayConfig
+
+FILLERS = {"uh", "um", "uhm", "umm", "er", "erm", "ah", "hmm", "mm", "mhm"}
+_SENTENCE_END = re.compile(r"[.!?]['\"\)\]]*$")
+_CLAUSE_END = re.compile(r"[,;:]['\"\)\]]*$")
+_STANDALONE_I = re.compile(r"^([\"'\(\[]*)(i(?:'m|'ve|'ll|'d)?)([.,!?;:\"'\]\)]*)$", re.IGNORECASE)
+_CLEAN_KEY = re.compile(r"[^a-z0-9']+")
+_NO_SINGLE_DEDUPE = frozenset(
+    {
+        "about", "after", "again", "because", "before", "being", "could", "doing",
+        "every", "first", "going", "great", "never", "other", "really", "right",
+        "should", "still", "thank", "thanks", "their", "there", "these", "thing",
+        "think", "those", "today", "under", "until", "water", "where", "which",
+        "while", "would", "youre",
+    }
+)
+
+
+def is_filler(word: str) -> bool:
+    return re.sub(r"[^a-z]", "", word.lower()) in FILLERS
+
+
+def _norm_key(word: str) -> str:
+    return _CLEAN_KEY.sub("", word.lower())
+
+
+def _capitalize_first_alpha(word: str) -> str:
+    for idx, ch in enumerate(word):
+        if ch.isalpha():
+            if ch.islower():
+                return word[:idx] + ch.upper() + word[idx + 1 :]
+            return word
+    return word
+
+
+def dedupe_boundary_overlap(
+    prev_text: str,
+    new_text: str,
+    max_overlap_words: int = 6,
+) -> str:
+    """Strip overlapping prefix words repeated across a Pass 2 audio pre-roll boundary.
+
+    Handles both exact multi-word repeats (e.g. '2026 US.' / '2026 U.S. Midterm...')
+    and clipped-word recovery (e.g. 'It's a fleet.' / 'It's a fleeting opportunity...'),
+    while never returning an empty string when `new_text` has content.
+    """
+    prev_words = prev_text.strip().split()
+    new_words = new_text.strip().split()
+    if not prev_words or len(new_words) < 2:
+        return new_text.strip()
+
+    prev_keys = [_norm_key(w) for w in prev_words]
+    new_keys = [_norm_key(w) for w in new_words]
+    max_k = min(max_overlap_words, len(prev_keys), len(new_keys) - 1)
+    strip_n = 0
+
+    # 1. Exact suffix-to-prefix normalized match (strongest match first)
+    for k in range(max_k, 0, -1):
+        p_slice = prev_keys[-k:]
+        n_slice = new_keys[:k]
+        if not all(p_slice) or p_slice != n_slice:
+            continue
+        if k >= 2:
+            strip_n = k
+            break
+        # Single-word boundary overlap: only strip distinctive non-stop words
+        tok = p_slice[0]
+        if (
+            len(tok) >= 5
+            and tok not in _NO_SINGLE_DEDUPE
+            and not prev_words[-1].endswith(("?", "!"))
+        ):
+            strip_n = 1
+            break
+
+    # 2. Clipped-word boundary recovery:
+    #    - k >= 2 context words (e.g. 'It's a fleet.' / 'It's a fleeting opportunity.')
+    #    - k == 1 only when prev_text ended mid-sentence without .!? (e.g. 'The poly' / 'The Polymarket app')
+    if strip_n == 0 and len(prev_keys) >= 2 and len(prev_keys[-1]) >= 3:
+        clipped = prev_keys[-1]
+        prev_ended_sentence = bool(_SENTENCE_END.search(prev_words[-1]))
+        min_ctx = 2 if prev_ended_sentence else 1
+        max_ctx = min(max_overlap_words - 1, len(prev_keys) - 1, len(new_keys) - 1)
+        for k in range(max_ctx, min_ctx - 1, -1):
+            p_ctx = prev_keys[-(k + 1) : -1]
+            if all(p_ctx) and p_ctx == new_keys[:k]:
+                cand = new_keys[k]
+                if len(cand) > len(clipped) and cand.startswith(clipped):
+                    strip_n = k
+                    break
+
+    if strip_n <= 0 or strip_n >= len(new_words):
+        return new_text.strip()
+
+    trimmed = new_words[strip_n:]
+    if _SENTENCE_END.search(prev_words[-1]):
+        trimmed[0] = _capitalize_first_alpha(trimmed[0])
+    return " ".join(trimmed)
+
+
+def parse_custom_vocab(raw: str) -> list[tuple[re.Pattern[str], str]]:
+    """Parse newline-separated 'heard => Replacement' (or 'heard -> Replacement') rules."""
+    rules: list[tuple[re.Pattern[str], str]] = []
+    if not raw:
+        return rules
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sep = "=>" if "=>" in line else ("->" if "->" in line else ("=" if "=" in line else None))
+        if not sep:
+            continue
+        src, dst = line.split(sep, 1)
+        src, dst = src.strip(), dst.strip()
+        if not src or not dst:
+            continue
+        pat = re.compile(rf"(?<!\w){re.escape(src)}(?!\w)", re.IGNORECASE)
+        rules.append((pat, dst))
+    return rules
+
+
+def apply_custom_vocab(text: str, rules: list[tuple[re.Pattern[str], str]]) -> str:
+    if not text or not rules:
+        return text
+    out = text
+    for pat, repl in rules:
+        out = pat.sub(repl, out)
+    return out
+
+
+def format_word(
+    word: str,
+    prev_word: str | None,
+    *,
+    smart_formatting: bool = True,
+    collapse_stutters: bool = True,
+    hide_fillers: bool = True,
+) -> str | None:
+    w = word.strip()
+    if not w:
+        return None
+    if hide_fillers and is_filler(w):
+        return None
+
+    if collapse_stutters and prev_word:
+        cur_k = _norm_key(w)
+        prev_k = _norm_key(prev_word)
+        if cur_k and cur_k == prev_k and len(cur_k) <= 12 and not _SENTENCE_END.search(prev_word):
+            return None
+
+    if smart_formatting:
+        m = _STANDALONE_I.match(w)
+        if m:
+            lead, core, trail = m.groups()
+            w = f"{lead}I{core[1:].lower()}{trail}"
+
+        at_start = (prev_word is None) or bool(_SENTENCE_END.search(prev_word))
+        if at_start:
+            for idx, ch in enumerate(w):
+                if ch.isalpha():
+                    if ch.islower():
+                        w = w[:idx] + ch.upper() + w[idx + 1 :]
+                    break
+
+    return w
+
+
+def format_polished_words(
+    text: str,
+    cfg: OverlayConfig,
+    prev_word: str | None = None,
+) -> list[str]:
+    """Apply format_word (hide_fillers, collapse_stutters, smart_formatting) to 2nd-pass polished text."""
+    cleaned_words: list[str] = []
+    cur_prev = prev_word
+    for raw in text.strip().split():
+        cleaned = format_word(
+            raw,
+            cur_prev,
+            smart_formatting=cfg.smart_formatting,
+            collapse_stutters=cfg.collapse_stutters,
+            hide_fillers=cfg.hide_fillers,
+        )
+        if cleaned is None:
+            continue
+        cleaned_words.append(cleaned)
+        cur_prev = cleaned
+    return cleaned_words
+
+
+@dataclass(frozen=True)
+class DisplayLine:
+    text: str
+    speaker_id: str = ""
+    speaker_prefix: str = ""
+
+    @property
+    def full_text(self) -> str:
+        return f"{self.speaker_prefix}{self.text}" if self.speaker_prefix else self.text
+
+
+class CaptionBuffer:
+    """Speaker-aware rolling/pop-on caption buffer with smart formatting, custom vocab, and span polish."""
+
+    def __init__(self) -> None:
+        self.items: list[tuple[int, str, str]] = []  # (seq_id, speaker_id, word)
+        self._next_seq: int = 1
+        self.pending_speaker: str = ""
+        self.pending: str = ""
+        self.last_activity: float = 0.0
+        self._vocab_raw: str = ""
+        self._vocab_rules: list[tuple[re.Pattern[str], str]] = []
+
+    def clear(self) -> None:
+        self.items.clear()
+        self.pending_speaker = ""
+        self.pending = ""
+
+    def current_seq(self) -> int:
+        return self._next_seq
+
+    def _get_vocab(self, cfg: OverlayConfig) -> list[tuple[re.Pattern[str], str]]:
+        if cfg.custom_vocab != self._vocab_raw:
+            self._vocab_raw = cfg.custom_vocab
+            self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
+        return self._vocab_rules
+
+    def add(
+        self,
+        committed: list[str],
+        pending: str,
+        cfg: OverlayConfig,
+        now: float,
+        speaker_id: str = "",
+    ) -> list[str]:
+        accepted: list[str] = []
+        changed = False
+        sp = speaker_id if cfg.speaker_id_enabled else ""
+
+        for raw in committed:
+            prev_word = self.items[-1][2] if self.items else None
+            prev_sp = self.items[-1][1] if self.items else ""
+            effective_prev = None if (sp and prev_sp and sp != prev_sp) else prev_word
+            cleaned = format_word(
+                raw,
+                effective_prev,
+                smart_formatting=cfg.smart_formatting,
+                collapse_stutters=cfg.collapse_stutters,
+                hide_fillers=cfg.hide_fillers,
+            )
+            if cleaned is None:
+                continue
+            self.items.append((self._next_seq, sp, cleaned))
+            self._next_seq += 1
+            accepted.append(cleaned)
+            changed = True
+
+        prev_word = self.items[-1][2] if self.items else None
+        prev_sp = self.items[-1][1] if self.items else ""
+        effective_prev = None if (sp and prev_sp and sp != prev_sp) else prev_word
+        cleaned_pending = ""
+        if pending:
+            cand = format_word(
+                pending,
+                effective_prev,
+                smart_formatting=cfg.smart_formatting,
+                collapse_stutters=False,
+                hide_fillers=cfg.hide_fillers,
+            )
+            cleaned_pending = cand or ""
+
+        if cleaned_pending != self.pending or sp != self.pending_speaker:
+            self.pending = cleaned_pending
+            self.pending_speaker = sp
+            changed = True
+
+        if len(self.items) > 240:
+            self.items = self.items[-140:]
+        if changed and (accepted or cleaned_pending):
+            self.last_activity = now
+        return accepted
+
+    def replace_span(
+        self,
+        start_seq: int,
+        end_seq: int,
+        polished_text: str,
+        speaker_id: str,
+        cfg: OverlayConfig,
+    ) -> bool:
+        """Surgically replace words with start_seq <= seq_id < end_seq in-place with polished text."""
+        if not self.items or start_seq >= end_seq:
+            return False
+        indices = [i for i, (sid, _, _) in enumerate(self.items) if start_seq <= sid < end_seq]
+        if not indices:
+            return False
+        first_i, last_i = indices[0], indices[-1]
+        sp = speaker_id if cfg.speaker_id_enabled else ""
+        prev_word: str | None = None
+        prev_tail_words: list[str] = []
+        if first_i > 0:
+            prev_sp, prev_w = self.items[first_i - 1][1], self.items[first_i - 1][2]
+            if not (sp and prev_sp and sp != prev_sp):
+                prev_word = prev_w
+                for _, item_sp, item_w in reversed(self.items[:first_i]):
+                    if sp and item_sp and item_sp != sp:
+                        break
+                    prev_tail_words.append(item_w)
+                    if len(prev_tail_words) >= 6:
+                        break
+                prev_tail_words.reverse()
+        new_words = format_polished_words(polished_text, cfg, prev_word=prev_word)
+        if not new_words:
+            return False
+        if prev_tail_words:
+            deduped = dedupe_boundary_overlap(" ".join(prev_tail_words), " ".join(new_words))
+            new_words = deduped.split() if deduped else new_words
+        if not new_words:
+            return False
+        # Reuse monotonic sentinel seq_ids anchored at start_seq so ordering stays intact
+        replacement = [(start_seq, sp, w) for w in new_words]
+        self.items = [*self.items[:first_i], *replacement, *self.items[last_i + 1 :]]
+        return True
+
+    def relabel_span(
+        self,
+        start_seq: int,
+        end_seq: int,
+        speaker_id: str,
+        cfg: OverlayConfig,
+    ) -> bool:
+        """Update speaker_id for words in [start_seq, end_seq) in-place without changing text."""
+        if not self.items or start_seq >= end_seq:
+            return False
+        sp = speaker_id if cfg.speaker_id_enabled else ""
+        changed = False
+        updated: list[tuple[int, str, str]] = []
+        for sid, cur_sp, word in self.items:
+            if start_seq <= sid < end_seq and cur_sp != sp:
+                updated.append((sid, sp, word))
+                changed = True
+            else:
+                updated.append((sid, cur_sp, word))
+        if changed:
+            self.items = updated
+        return changed
+
+    def remap_speaker(self, old_id: str, new_id: str) -> bool:
+        """Remap an auto-merged duplicate speaker_id to its canonical speaker_id across buffered words."""
+        if not old_id or old_id == new_id:
+            return False
+        changed = False
+        if self.pending_speaker == old_id:
+            self.pending_speaker = new_id
+            changed = True
+        if self.items:
+            updated: list[tuple[int, str, str]] = []
+            for sid, cur_sp, word in self.items:
+                if cur_sp == old_id:
+                    updated.append((sid, new_id, word))
+                    changed = True
+                else:
+                    updated.append((sid, cur_sp, word))
+            if changed:
+                self.items = updated
+        return changed
+
+    def display_lines(
+        self,
+        cfg: OverlayConfig,
+        fits_px: Callable[[str], bool] | None = None,
+        resolve_name: Callable[[str], str] | None = None,
+    ) -> list[DisplayLine]:
+        seq = [(sp, w) for _, sp, w in self.items]
+        if self.pending:
+            seq.append((self.pending_speaker, self.pending))
+        if not seq:
+            return []
+
+        rules = self._get_vocab(cfg)
+        # Group contiguous words by speaker and apply custom_vocab once per speaker turn
+        # so multi-word phrases match even across line wraps with zero double-expansion.
+        turns: list[tuple[str, list[str]]] = []
+        for sp, w in seq:
+            if turns and turns[-1][0] == sp:
+                turns[-1][1].append(w)
+            else:
+                turns.append((sp, [w]))
+        normalized_seq: list[tuple[str, str]] = []
+        for sp, ws in turns:
+            text_turn = apply_custom_vocab(" ".join(ws), rules)
+            for w in text_turn.split():
+                normalized_seq.append((sp, w))
+
+        show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
+        max_chars = max(12, int(cfg.max_chars))
+        wrapped: list[DisplayLine] = []
+
+        cur_words: list[str] = []
+        cur_sp: str = ""
+        cur_prefix: str = ""
+        last_seen_sp: str = ""
+
+        def flush_line() -> None:
+            nonlocal cur_words, cur_prefix
+            if cur_words:
+                wrapped.append(DisplayLine(" ".join(cur_words), speaker_id=cur_sp, speaker_prefix=cur_prefix))
+                cur_words = []
+                cur_prefix = ""
+
+        for sp, w in normalized_seq:
+            if cur_words and sp != cur_sp:
+                flush_line()
+
+            if not cur_words:
+                cur_sp = sp
+                if show_sp and sp and sp != last_seen_sp:
+                    label = resolve_name(sp) if resolve_name else sp
+                    cur_prefix = f"{label}: " if label else ""
+                else:
+                    cur_prefix = ""
+
+            cand_body = " ".join([*cur_words, w])
+            cand_full = f"{cur_prefix}{cand_body}"
+            too_wide = (len(cand_full) > max_chars) or (fits_px is not None and not fits_px(cand_full))
+            if cur_words and too_wide:
+                flush_line()
+                cur_sp = sp
+                cur_prefix = ""
+                cur_words = [w]
+            else:
+                cur_words.append(w)
+
+            if sp:
+                last_seen_sp = sp
+
+            if cfg.sentence_breaks and cur_words and _SENTENCE_END.search(w):
+                flush_line()
+
+        flush_line()
+
+        n = max(1, int(cfg.max_lines))
+        if cfg.flow_mode == "pop":
+            total = len(wrapped)
+            page_start = ((total - 1) // n) * n
+            return wrapped[page_start : page_start + n]
+        return wrapped[-n:]
+
+    def lines(
+        self,
+        cfg: OverlayConfig,
+        fits_px: Callable[[str], bool] | None = None,
+        resolve_name: Callable[[str], str] | None = None,
+    ) -> list[str]:
+        return [dl.full_text for dl in self.display_lines(cfg, fits_px=fits_px, resolve_name=resolve_name)]
+
+
+@dataclass
+class TranscriptEntry:
+    stamp: str
+    speaker: str
+    text: str
+    polished: bool = False
+    created_t: float = 0.0
+
+    def format_line(self) -> str:
+        prefix = f"{self.speaker}: " if self.speaker else ""
+        return f"[{self.stamp}] {prefix}{self.text}"
+
+
+class TranscriptLogger:
+    """Maintains timestamped speaker-labeled transcript lines, 2nd-pass updates, and UTF-8 .txt saving."""
+
+    PARAGRAPH_GAP_S = 3.0
+    MIN_SENTENCE_WORDS = 5
+    SOFT_CLAUSE_WORDS = 26
+    MAX_UTTERANCE_WORDS = 42
+    GROUP_MAX_WORDS = 65
+    GROUP_MAX_GAP_S = 10.0
+    _BAD_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+    _RESERVED_WIN_STEMS = frozenset(
+        {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    )
+
+    def __init__(self, default_dir: Path) -> None:
+        self.default_dir = Path(default_dir)
+        self._records: list[TranscriptEntry] = []
+        self._cur_words: list[str] = []
+        self._cur_stamp: str = ""
+        self._cur_speaker: str = ""
+        self._last_word_t: float = 0.0
+        self.session_file: Path | None = None
+        self._bound_file: bool = False
+        self._dirty: bool = False
+        self._has_pending_snapshot: bool = False
+        self._ephemeral_seq: int = -1
+        self._vocab_raw: str = ""
+        self._vocab_rules: list[tuple[re.Pattern[str], str]] = []
+
+    def _get_vocab(self, cfg: OverlayConfig) -> list[tuple[re.Pattern[str], str]]:
+        if cfg.custom_vocab != self._vocab_raw:
+            self._vocab_raw = cfg.custom_vocab
+            self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
+        return self._vocab_rules
+
+    @staticmethod
+    def default_filename() -> str:
+        return f"transcript-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
+
+    @classmethod
+    def sanitize_filename(cls, name: str) -> str:
+        base = Path(name.strip()).name
+        cleaned = cls._BAD_FILENAME_RE.sub("_", base).strip(" .")
+        if not cleaned:
+            return cls.default_filename()
+        if "." not in cleaned or not cleaned.lower().endswith((".txt", ".md", ".log")):
+            cleaned = f"{cleaned}.txt"
+        if Path(cleaned).stem.upper() in cls._RESERVED_WIN_STEMS:
+            cleaned = f"_{cleaned}"
+        return cleaned
+
+    def _should_write_disk(self, cfg: OverlayConfig) -> bool:
+        return bool(self._bound_file or cfg.transcript_autosave)
+
+    @classmethod
+    def _group_records(cls, records: list[TranscriptEntry]) -> list[str]:
+        """Group consecutive same-speaker sentences into readable paragraphs."""
+        if not records:
+            return []
+        out: list[str] = []
+        g_stamp = ""
+        g_speaker = ""
+        g_texts: list[str] = []
+        g_words = 0
+        g_last_t = 0.0
+
+        def emit() -> None:
+            if not g_texts:
+                return
+            prefix = f"{g_speaker}: " if g_speaker else ""
+            out.append(f"[{g_stamp}] {prefix}{' '.join(g_texts)}")
+
+        for r in records:
+            w_cnt = len(r.text.split())
+            within_gap = (
+                r.created_t <= 0.0
+                or g_last_t <= 0.0
+                or (r.created_t - g_last_t) <= cls.GROUP_MAX_GAP_S
+            )
+            can_merge = (
+                bool(g_texts)
+                and r.speaker == g_speaker
+                and within_gap
+                and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
+            )
+            if can_merge:
+                g_texts.append(r.text)
+                g_words += w_cnt
+                if r.created_t > 0.0:
+                    g_last_t = r.created_t
+            else:
+                emit()
+                g_stamp = r.stamp
+                g_speaker = r.speaker
+                g_texts = [r.text]
+                g_words = w_cnt
+                g_last_t = r.created_t
+        emit()
+        return out
+
+    @property
+    def record_count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def has_unsaved(self) -> bool:
+        return bool(self._dirty and (self._records or self._cur_words))
+
+    @property
+    def bound_filename(self) -> str:
+        if self.session_file is not None and self._bound_file:
+            return self.session_file.name
+        return ""
+
+    @property
+    def entries(self) -> list[str]:
+        return self._group_records(self._records)
+
+    def tail_entries(self, n: int) -> list[str]:
+        k = max(0, int(n))
+        if k == 0 or not self._records:
+            return []
+        window = max(k * 8, 64)
+        grouped = self._group_records(self._records[-window:])
+        return grouped[-k:]
+
+    def target_dir(self, cfg: OverlayConfig) -> Path:
+        if cfg.transcript_dir.strip():
+            return Path(cfg.transcript_dir.strip())
+        return self.default_dir
+
+    def unbind_session(self) -> None:
+        self.session_file = None
+        self._bound_file = False
+
+    def clear(self) -> None:
+        self._records.clear()
+        self._cur_words.clear()
+        self._cur_stamp = ""
+        self._cur_speaker = ""
+        self.session_file = None
+        self._bound_file = False
+        self._dirty = False
+        self._has_pending_snapshot = False
+
+    def add_words(
+        self,
+        words: list[str],
+        now: float,
+        cfg: OverlayConfig,
+        speaker_label: str = "",
+        logging_enabled: bool = True,
+    ) -> list[tuple[int, str]]:
+        """Append committed words; returns [(entry_index, formatted_line), ...] for finalized lines.
+
+        When `logging_enabled=False`, sentence boundaries still emit negative ephemeral turn IDs
+        with empty line strings so live overlay 2nd-pass polish stays active without storing logs.
+        """
+        finalized: list[tuple[int, str]] = []
+        if not words:
+            return finalized
+
+        sp = speaker_label if cfg.speaker_id_enabled else ""
+
+        if self._cur_words and (
+            (self._last_word_t and now - self._last_word_t >= self.PARAGRAPH_GAP_S)
+            or (sp and self._cur_speaker and sp != self._cur_speaker)
+        ):
+            item = self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t or now)
+            if item is not None:
+                finalized.append(item)
+
+        for w in words:
+            if not self._cur_words:
+                self._cur_stamp = datetime.now().strftime("%H:%M:%S")
+                self._cur_speaker = sp
+            self._cur_words.append(w)
+            self._last_word_t = now
+            n_cur = len(self._cur_words)
+            should_flush = (
+                (_SENTENCE_END.search(w) and n_cur >= self.MIN_SENTENCE_WORDS)
+                or (_CLAUSE_END.search(w) and n_cur >= self.SOFT_CLAUSE_WORDS)
+                or n_cur >= self.MAX_UTTERANCE_WORDS
+            )
+            if should_flush:
+                item = self._flush_current(cfg, logging_enabled=logging_enabled, now=now)
+                if item is not None:
+                    finalized.append(item)
+        return finalized
+
+    def flush_if_quiet(
+        self,
+        now: float,
+        cfg: OverlayConfig,
+        logging_enabled: bool = True,
+    ) -> tuple[int, str] | None:
+        if self._cur_words and self._last_word_t and (now - self._last_word_t >= self.PARAGRAPH_GAP_S):
+            return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
+        return None
+
+    def force_flush(self, cfg: OverlayConfig, logging_enabled: bool = True) -> tuple[int, str] | None:
+        if self._cur_words:
+            return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
+        return None
+
+    def save_to_file(
+        self,
+        path: Path,
+        cfg: OverlayConfig,
+        bind_session: bool = True,
+        include_pending: bool = True,
+    ) -> Path:
+        """Write current session transcript atomically (UTF-8, LF) and optionally bind for live updates."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines = list(self.entries)
+        wrote_pending = False
+        if include_pending and self._cur_words:
+            rules = self._get_vocab(cfg)
+            body = apply_custom_vocab(" ".join(self._cur_words), rules)
+            prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
+            stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
+            lines.append(f"[{stamp}] {prefix}{body}")
+            wrote_pending = True
+        payload = ("\n".join(lines) + "\n") if lines else ""
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        tmp.replace(target)
+        if bind_session:
+            self.session_file = target
+            self._bound_file = True
+        else:
+            self.session_file = None
+            self._bound_file = False
+        self._dirty = False
+        self._has_pending_snapshot = wrote_pending and bool(bind_session)
+        return target
+
+    def replace_entry_text(self, entry_index: int, new_text: str, cfg: OverlayConfig) -> str | None:
+        if entry_index < 0 or entry_index >= len(self._records):
+            return None
+        formatted_words = format_polished_words(new_text, cfg)
+        if not formatted_words:
+            return None
+        rules = self._get_vocab(cfg)
+        cleaned = apply_custom_vocab(" ".join(formatted_words), rules).strip()
+        if not cleaned:
+            return None
+        rec = self._records[entry_index]
+        if entry_index > 0:
+            prev_rec = self._records[entry_index - 1]
+            within_turn = (
+                rec.created_t <= 0.0
+                or prev_rec.created_t <= 0.0
+                or (rec.created_t - prev_rec.created_t) <= 25.0
+            )
+            if prev_rec.speaker == rec.speaker and within_turn:
+                cleaned = dedupe_boundary_overlap(prev_rec.text, cleaned)
+        rec.text = cleaned
+        rec.polished = True
+        if self._should_write_disk(cfg) and self.session_file is not None:
+            self._rewrite_file()
+        return rec.format_line()
+
+    def replace_entry_speaker(self, entry_index: int, speaker_label: str, cfg: OverlayConfig) -> str | None:
+        """Update a finalized transcript entry's speaker label retroactively (Pass 2 speaker polish)."""
+        if entry_index < 0 or entry_index >= len(self._records):
+            return None
+        sp = speaker_label if cfg.speaker_id_enabled else ""
+        rec = self._records[entry_index]
+        if rec.speaker == sp:
+            return None
+        rec.speaker = sp
+        if self._should_write_disk(cfg) and self.session_file is not None:
+            self._rewrite_file()
+        return rec.format_line()
+
+    def remap_speaker(self, old_label: str, new_label: str, cfg: OverlayConfig) -> bool:
+        """Relabel all entries belonging to an auto-merged duplicate speaker."""
+        if not old_label or old_label == new_label:
+            return False
+        changed = False
+        if self._cur_speaker == old_label:
+            self._cur_speaker = new_label
+            changed = True
+        for rec in self._records:
+            if rec.speaker == old_label:
+                rec.speaker = new_label
+                changed = True
+        if changed and self._should_write_disk(cfg) and self.session_file is not None:
+            self._rewrite_file()
+        return changed
+
+    def recent_text(self, n_lines: int) -> str:
+        k = max(1, int(n_lines))
+        lines = self.tail_entries(k)
+        if self._cur_words:
+            prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
+            lines.append(f"[{self._cur_stamp}] {prefix}{' '.join(self._cur_words)}")
+        if not lines:
+            return ""
+        return "\n".join(lines[-k:])
+
+    def _flush_current(
+        self,
+        cfg: OverlayConfig,
+        logging_enabled: bool = True,
+        now: float = 0.0,
+    ) -> tuple[int, str] | None:
+        if not self._cur_words:
+            return None
+        if not logging_enabled:
+            self._cur_words.clear()
+            self._cur_stamp = ""
+            self._cur_speaker = ""
+            idx = self._ephemeral_seq
+            self._ephemeral_seq -= 1
+            return idx, ""
+        rules = self._get_vocab(cfg)
+        body = apply_custom_vocab(" ".join(self._cur_words), rules)
+        prev_grouped_n = len(self.entries) if self._should_write_disk(cfg) else 0
+        rec = TranscriptEntry(
+            stamp=self._cur_stamp,
+            speaker=self._cur_speaker,
+            text=body,
+            created_t=float(now),
+        )
+        self._cur_words.clear()
+        self._cur_stamp = ""
+        self._cur_speaker = ""
+        idx = len(self._records)
+        self._records.append(rec)
+        line = rec.format_line()
+        if self._should_write_disk(cfg):
+            if self.session_file is not None and len(self.entries) == prev_grouped_n:
+                self._rewrite_file()
+            else:
+                self._append_to_file(line, cfg)
+        else:
+            self._dirty = True
+        return idx, line
+
+    def _append_to_file(self, line: str, cfg: OverlayConfig) -> None:
+        if self._has_pending_snapshot and self.session_file is not None:
+            self._has_pending_snapshot = False
+            self._rewrite_file()
+            return
+        if self.session_file is None or (not self._bound_file and self.session_file.parent != self.target_dir(cfg)):
+            out_dir = self.target_dir(cfg)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self.session_file = out_dir / self.default_filename()
+        else:
+            self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.session_file.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+
+    def _rewrite_file(self) -> None:
+        if self.session_file is None:
+            return
+        self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = ("\n".join(self.entries) + "\n") if self._records else ""
+        tmp = self.session_file.with_suffix(self.session_file.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        tmp.replace(self.session_file)

@@ -1,0 +1,1598 @@
+"""Pro Local ONNX Speaker Identification:
+  - ReDimNet2-B6 (51 MB, 192-D, fixed 6s waveform) on RTX 5080 CUDA (default)
+  - WeSpeaker ResNet293-LM (109 MB, 256-D) on CUDA & CAM++ (29 MB) on CPU
+  - Streaming Silero VAD v5 (~2 MB ONNX) on CPU to filter out music, clicks, and silence
+  - Pyannote Segmentation 3.0 (~5.7 MB ONNX) on CPU for overlap masking & instant turn slicing
+  - Quality-weighted centroid + multi-exemplar speaker memory with duplicate auto-merge
+  - 2nd-pass full-utterance speaker verification & persistent saved voiceprints (voiceprints.json)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from cuda_env import configure_cuda_dlls, cuda_ort_providers
+
+logger = logging.getLogger("parakeet_speaker")
+
+SAMPLE_RATE = 16000
+ROOT_DIR = Path(__file__).resolve().parent
+REDIMNET2_B6_MODEL = ROOT_DIR / "models" / "speaker" / "ReDimNet2B6.onnx"
+REDIMNET2_B6_WIN = 96000  # 6.0 s fixed waveform input contract for ReDimNet2B6.onnx
+RESNET293_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_resnet293_LM.onnx"
+CAMPPLUS_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_CAM++_LM.onnx"
+DEFAULT_SPEAKER_MODEL = REDIMNET2_B6_MODEL
+DEFAULT_VAD_MODEL = ROOT_DIR / "models" / "vad" / "silero_vad.onnx"
+DEFAULT_SEG_MODEL = ROOT_DIR / "models" / "speaker" / "pyannote-segmentation-3.0" / "model.onnx"
+VOICEPRINTS_FILE = ROOT_DIR / "voiceprints.json"
+
+SPEAKER_PALETTE = (
+    "#FF8ECAE6",  # Speaker 1: soft sky blue
+    "#FFFFD166",  # Speaker 2: warm amber
+    "#FFA8E6CF",  # Speaker 3: soft mint
+    "#FFFFB3C6",  # Speaker 4: soft rose
+    "#FFCDB4DB",  # Speaker 5: soft lavender
+    "#FF90E0EF",  # Speaker 6: light cyan
+    "#FFF4A261",  # Speaker 7: soft peach
+    "#FFBDE0FE",  # Speaker 8: pale azure
+)
+
+
+def _hz_to_mel(hz: np.ndarray) -> np.ndarray:
+    return 1127.0 * np.log(1.0 + hz / 700.0)
+
+
+def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
+    return 700.0 * (np.exp(mel / 1127.0) - 1.0)
+
+
+def _build_kaldi_mel_matrix(
+    sr: int = SAMPLE_RATE,
+    n_fft: int = 512,
+    n_mels: int = 80,
+    low_freq: float = 20.0,
+    high_freq: float = 7600.0,
+) -> np.ndarray:
+    n_bins = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_bins, dtype=np.float64)
+    low_mel = _hz_to_mel(np.array(low_freq))
+    high_mel = _hz_to_mel(np.array(high_freq))
+    mel_points = np.linspace(low_mel, high_mel, n_mels + 2, dtype=np.float64)
+    hz_points = _mel_to_hz(mel_points)
+
+    fb = np.zeros((n_bins, n_mels), dtype=np.float32)
+    for m in range(n_mels):
+        left, center, right = hz_points[m], hz_points[m + 1], hz_points[m + 2]
+        up = (fft_freqs - left) / max(center - left, 1e-12)
+        down = (right - fft_freqs) / max(right - center, 1e-12)
+        fb[:, m] = np.maximum(0.0, np.minimum(up, down)).astype(np.float32)
+    return fb
+
+
+_MEL_FBANK = _build_kaldi_mel_matrix()
+_POVEY_WIN = (np.hanning(400).astype(np.float32) ** 0.85).astype(np.float32)
+
+
+def _highpass_boom(x: np.ndarray, sr: int = SAMPLE_RATE, low_hz: float = 55.0, high_hz: float = 95.0) -> np.ndarray:
+    """Zero-phase FFT high-pass filter stripping <80 Hz room boom and desk resonance."""
+    n = x.size
+    if n < 64:
+        return x
+    spec = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    gain = np.ones_like(freqs, dtype=np.float32)
+    gain[freqs <= low_hz] = 0.0
+    trans = (freqs > low_hz) & (freqs < high_hz)
+    if np.any(trans):
+        phase = (freqs[trans] - low_hz) / (high_hz - low_hz)
+        gain[trans] = (0.5 - 0.5 * np.cos(np.pi * phase)).astype(np.float32)
+    spec *= gain
+    return np.fft.irfft(spec, n=n).astype(np.float32, copy=False)
+
+
+def kaldi_fbank_80(pcm_16k: np.ndarray) -> np.ndarray:
+    """Compute WeSpeaker/Kaldi 80-bin log-mel fbank with 80 Hz boom filter and global mean subtraction."""
+    x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+    if x.size < 400:
+        return np.zeros((0, 80), dtype=np.float32)
+
+    x = _highpass_boom(x) * 32768.0
+    frames = np.lib.stride_tricks.sliding_window_view(x, 400)[::160].copy()
+    frames -= frames.mean(axis=1, keepdims=True)
+    frames[:, 1:] = frames[:, 1:] - 0.97 * frames[:, :-1]
+    frames[:, 0] *= 0.03
+    frames *= _POVEY_WIN
+
+    power = np.abs(np.fft.rfft(frames, n=512, axis=1)).astype(np.float32) ** 2
+    mel_e = np.maximum(power @ _MEL_FBANK, 1e-10)
+    feats = np.log(mel_e).astype(np.float32)
+    feats -= feats.mean(axis=0, keepdims=True)
+    return feats
+
+
+def speaker_color(speaker_id: str) -> str:
+    if not speaker_id:
+        return "#FFEAEAEA"
+    digits = "".join(ch for ch in speaker_id if ch.isdigit())
+    idx = (int(digits) - 1) if digits else (abs(hash(speaker_id)) % len(SPEAKER_PALETTE))
+    return SPEAKER_PALETTE[idx % len(SPEAKER_PALETTE)]
+
+
+class SileroStreamVad:
+    """Stateful streaming Silero VAD v5 ONNX wrapper (32 ms / 512-sample frames on CPU)."""
+
+    HOP = 512
+    CONTEXT = 64
+
+    def __init__(self, model_path: Path = DEFAULT_VAD_MODEL, threshold: float = 0.45) -> None:
+        self.model_path = Path(model_path)
+        self.threshold = float(threshold)
+        self._sess = None
+        self.reset()
+
+    def is_available(self) -> bool:
+        return self.model_path.is_file()
+
+    def load(self) -> bool:
+        if self._sess is not None:
+            return True
+        if not self.model_path.is_file():
+            return False
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        self._sess = ort.InferenceSession(
+            str(self.model_path), opts, providers=["CPUExecutionProvider"]
+        )
+        self.reset()
+        return True
+
+    def reset(self) -> None:
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._ctx = np.zeros(self.CONTEXT, dtype=np.float32)
+        self._rem = np.zeros(0, dtype=np.float32)
+        self.last_prob = 0.0
+
+    def extract_speech(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, float]:
+        """Filter incoming 16 kHz audio through Silero VAD; returns (speech_pcm, max_prob)."""
+        if self._sess is None or pcm_16k.size == 0:
+            return pcm_16k, 1.0
+
+        buf = np.concatenate([self._rem, pcm_16k.astype(np.float32, copy=False)])
+        kept: list[np.ndarray] = []
+        max_prob = 0.0
+        pos = 0
+        sr_arr = np.array([SAMPLE_RATE], dtype=np.int64)
+        while pos + self.HOP <= buf.size:
+            chunk = buf[pos : pos + self.HOP]
+            inp = np.concatenate([self._ctx, chunk])[None, :]
+            out, new_state = self._sess.run(
+                ["output", "stateN"],
+                {"input": inp, "state": self._state, "sr": sr_arr},
+            )
+            self._state = new_state
+            self._ctx = chunk[-self.CONTEXT :]
+            prob = float(out[0, 0])
+            if prob > max_prob:
+                max_prob = prob
+            if prob >= self.threshold:
+                kept.append(chunk)
+            pos += self.HOP
+
+        self._rem = buf[pos:]
+        self.last_prob = max_prob
+        if not kept:
+            return np.zeros(0, dtype=np.float32), max_prob
+        return np.concatenate(kept), max_prob
+
+
+class PyannoteSegmenter:
+    """CPU ONNX runner for pyannote-segmentation-3.0 (7-class powerset: silence, 3 speakers, 3 overlaps).
+
+    Runs asynchronously on CPU (~4-6.5 ms for 3-5 s windows, 0 VRAM) to:
+      1. Mask simultaneous multi-speaker overlaps so crosstalk never pollutes voiceprints.
+      2. Slice only the active speaker's clean frames at turn boundaries without waiting for silence.
+    """
+
+    RF_SHIFT = 270      # 16.875 ms per frame at 16 kHz
+    RF_SIZE = 991       # ~61.9 ms receptive field
+    MAX_WIN_SAMPLES = 10 * SAMPLE_RATE
+    MIN_SINGLE_CONF = 0.70
+    MIN_GATED_FRAMES = 60  # ~1.01 s minimum before falling back to ungated argmax
+
+    def __init__(self, model_path: Path = DEFAULT_SEG_MODEL, min_confidence: float = MIN_SINGLE_CONF) -> None:
+        self.model_path = Path(model_path)
+        self.min_confidence = float(min_confidence)
+        self._sess = None
+        self._in_name = "x"
+        self._out_name = "y"
+
+    def is_available(self) -> bool:
+        return self.model_path.is_file()
+
+    def load(self) -> bool:
+        if self._sess is not None:
+            return True
+        if not self.model_path.is_file():
+            return False
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        sess = ort.InferenceSession(
+            str(self.model_path), opts, providers=["CPUExecutionProvider"]
+        )
+        self._in_name = sess.get_inputs()[0].name
+        self._out_name = sess.get_outputs()[0].name
+        self._sess = sess
+        return True
+
+    def unload(self) -> None:
+        self._sess = None
+
+    def _classify(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        sess = self._sess
+        if sess is None or pcm_16k.size < self.RF_SIZE + self.RF_SHIFT:
+            return None
+        wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        if wav.size > self.MAX_WIN_SAMPLES:
+            wav = wav[-self.MAX_WIN_SAMPLES :]
+        y = sess.run([self._out_name], {self._in_name: wav[None, None, :]})[0][0]
+        # pyannote-segmentation-3.0 outputs log-probabilities (sum(exp(y)) == 1.0)
+        probs = np.exp(np.clip(y, -40.0, 0.0))
+        classes = np.argmax(probs, axis=-1)
+        top_probs = np.max(probs, axis=-1)
+        return classes, top_probs
+
+    @classmethod
+    def _extract_class_audio(
+        cls,
+        wav: np.ndarray,
+        classes: np.ndarray,
+        target_cls: int,
+        top_probs: np.ndarray | None = None,
+        min_conf: float = 0.0,
+    ) -> np.ndarray:
+        """Extract contiguous sample runs matching target_cls, confidence-gated when enough speech remains."""
+        mask = classes == target_cls
+        if not np.any(mask):
+            return np.zeros(0, dtype=np.float32)
+        if top_probs is not None and min_conf > 0.0:
+            gated = mask & (top_probs >= min_conf)
+            if int(np.sum(gated)) >= cls.MIN_GATED_FRAMES:
+                mask = gated
+        padded = np.concatenate(([False], mask, [False]))
+        diff = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+        n = wav.size
+        pieces: list[np.ndarray] = []
+        for s_f, e_f in zip(starts, ends):
+            s_idx = int(s_f) * cls.RF_SHIFT
+            e_idx = min(int(e_f) * cls.RF_SHIFT + cls.RF_SHIFT, n)
+            if e_idx > s_idx:
+                pieces.append(wav[s_idx:e_idx])
+        if not pieces:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(pieces)
+
+    def analyze_tail(
+        self,
+        pcm_16k: np.ndarray,
+        tail_s: float = 2.6,
+    ) -> tuple[np.ndarray, float, bool]:
+        """Analyze rolling speech window; returns (clean_active_pcm, overlap_ratio, speaker_changed).
+
+        - `clean_active_pcm`: frames from the tail belonging solely to the current active speaker.
+        - `overlap_ratio`: fraction of tail speech frames classified as multi-speaker overlap (classes 4..6).
+        - `speaker_changed`: True if a different single-speaker class was clearly active earlier in the window.
+        """
+        wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        if self._sess is None or wav.size < SAMPLE_RATE:
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
+        if wav.size > self.MAX_WIN_SAMPLES:
+            wav = wav[-self.MAX_WIN_SAMPLES :]
+
+        classified = self._classify(wav)
+        if classified is None:
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
+        classes, top_probs = classified
+        if classes.size == 0:
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
+
+        tail_frames = max(1, int(round(tail_s * SAMPLE_RATE / self.RF_SHIFT)))
+        tail_start_f = max(0, classes.size - tail_frames)
+        tail_cls = classes[tail_start_f:]
+        tail_probs = top_probs[tail_start_f:]
+
+        speech_frames = int(np.sum(tail_cls >= 1))
+        if speech_frames == 0:
+            return np.zeros(0, dtype=np.float32), 0.0, False
+        ov_frames = int(np.sum(tail_cls >= 4))
+        ov_ratio = float(ov_frames) / float(speech_frames)
+
+        # Find the dominant single-speaker class at the most recent ~1.6 s of the tail
+        recent_frames = min(tail_cls.size, 95)
+        recent_cls = tail_cls[-recent_frames:]
+        recent_single = recent_cls[(recent_cls >= 1) & (recent_cls <= 3)]
+        if recent_single.size == 0:
+            return np.zeros(0, dtype=np.float32), ov_ratio, False
+
+        # Prefer the latest contiguous single-speaker run if >= 0.45 s (~27 frames), else recent mode
+        dom_cls = int(np.bincount(recent_single).argmax())
+        nz_single = np.flatnonzero((recent_cls >= 1) & (recent_cls <= 3))
+        if nz_single.size > 0:
+            last_cls = int(recent_cls[nz_single[-1]])
+            run_len = 0
+            for idx in range(int(nz_single[-1]), -1, -1):
+                c = int(recent_cls[idx])
+                if c == last_cls:
+                    run_len += 1
+                elif c == 0:
+                    continue
+                else:
+                    break
+            if run_len >= 27:
+                dom_cls = last_cls
+
+        # Detect whether a different single speaker had >= 0.40 s (~24 frames) earlier in the full window
+        other_single_frames = int(
+            np.sum((classes >= 1) & (classes <= 3) & (classes != dom_cls))
+        )
+        speaker_changed = other_single_frames >= 24
+
+        # Extract ONLY high-confidence frames of dom_cls inside the tail slice
+        tail_sample_offset = tail_start_f * self.RF_SHIFT
+        tail_wav = wav[tail_sample_offset:]
+        clean_pcm = self._extract_class_audio(
+            tail_wav,
+            tail_cls,
+            dom_cls,
+            top_probs=tail_probs,
+            min_conf=self.min_confidence,
+        )
+        return clean_pcm, ov_ratio, speaker_changed
+
+    def extract_dominant_utterance(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, float]:
+        """Filter a finalized utterance to its dominant clean non-overlapping speaker."""
+        wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        if self._sess is None or wav.size < SAMPLE_RATE:
+            return wav, 0.0
+        if wav.size > self.MAX_WIN_SAMPLES:
+            wav = wav[-self.MAX_WIN_SAMPLES :]
+
+        classified = self._classify(wav)
+        if classified is None:
+            return wav, 0.0
+        classes, top_probs = classified
+        if classes.size == 0:
+            return wav, 0.0
+
+        speech_frames = int(np.sum(classes >= 1))
+        if speech_frames == 0:
+            return np.zeros(0, dtype=np.float32), 0.0
+        ov_frames = int(np.sum(classes >= 4))
+        ov_ratio = float(ov_frames) / float(speech_frames)
+
+        single = classes[(classes >= 1) & (classes <= 3)]
+        if single.size == 0:
+            return np.zeros(0, dtype=np.float32), ov_ratio
+        dom_cls = int(np.bincount(single).argmax())
+        clean_pcm = self._extract_class_audio(
+            wav,
+            classes,
+            dom_cls,
+            top_probs=top_probs,
+            min_conf=self.min_confidence,
+        )
+        return clean_pcm, ov_ratio
+
+
+@dataclass
+class SpeakerProfile:
+    speaker_id: str
+    exemplars: list[np.ndarray] = field(default_factory=list)
+    qualities: list[float] = field(default_factory=list)
+    centroid: np.ndarray | None = None
+    centroid_weight: float = 0.0
+    saved: bool = False
+    seen_in_session: bool = True
+    count: int = 1
+
+    def __post_init__(self) -> None:
+        if self.exemplars:
+            if len(self.qualities) != len(self.exemplars):
+                default_q = 1.0 if self.saved else 0.7
+                self.qualities = [default_q for _ in self.exemplars]
+            if self.centroid is None:
+                self._recompute_centroid()
+
+    def _recompute_centroid(self) -> None:
+        if not self.exemplars:
+            self.centroid = None
+            self.centroid_weight = 0.0
+            return
+        weights = np.array([max(0.2, float(q)) for q in self.qualities], dtype=np.float32)
+        stacked = np.stack(self.exemplars, axis=0)
+        mean_v = (stacked * weights[:, None]).sum(axis=0)
+        norm = float(np.linalg.norm(mean_v))
+        if norm > 1e-8:
+            self.centroid = (mean_v / norm).astype(np.float32, copy=False)
+            self.centroid_weight = float(weights.sum())
+        else:
+            self.centroid = self.exemplars[0].copy()
+            self.centroid_weight = float(weights[0])
+
+    def similarity(self, emb: np.ndarray) -> float:
+        if not self.exemplars:
+            return -1.0
+        sims = [float(np.dot(emb, ex)) for ex in self.exemplars]
+        sims.sort()
+        top_sim = 0.5 * (sims[-1] + sims[-2]) if len(sims) >= 2 else sims[-1]
+        if self.centroid is not None:
+            c_sim = float(np.dot(emb, self.centroid))
+            return 0.5 * c_sim + 0.5 * top_sim
+        return top_sim
+
+    def maybe_add_exemplar(self, emb: np.ndarray, max_exemplars: int = 6, quality: float = 0.7) -> None:
+        self.count += 1
+        if self.saved:
+            return
+        q = float(max(0.2, min(1.0, quality)))
+        if not self.exemplars:
+            self.exemplars.append(emb.copy())
+            self.qualities.append(q)
+            self._recompute_centroid()
+            return
+
+        # Smoothly update running centroid for unsaved session profiles
+        if self.centroid is not None:
+            w = min(self.centroid_weight, 12.0)
+            blended = self.centroid * w + emb * q
+            norm = float(np.linalg.norm(blended))
+            if norm > 1e-8:
+                self.centroid = (blended / norm).astype(np.float32, copy=False)
+                self.centroid_weight = min(self.centroid_weight + q, 20.0)
+
+        # Allow replacing a low-quality initial anchor once clean speech arrives
+        if self.qualities[0] < 0.75 and q >= self.qualities[0] + 0.15:
+            self.exemplars[0] = emb.copy()
+            self.qualities[0] = q
+            self._recompute_centroid()
+            return
+
+        max_sim = max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        # Only add if distinct enough to capture vocal variety (not an identical frame)
+        if max_sim < 0.93:
+            self.exemplars.append(emb.copy())
+            self.qualities.append(q)
+            if len(self.exemplars) > max_exemplars:
+                # Keep the highest-quality anchor plus the most recent diverse exemplars
+                best_q_idx = int(np.argmax(self.qualities))
+                anchor_emb = self.exemplars[best_q_idx]
+                anchor_q = self.qualities[best_q_idx]
+                rest_embs = [e for i, e in enumerate(self.exemplars) if i != best_q_idx]
+                rest_qs = [qv for i, qv in enumerate(self.qualities) if i != best_q_idx]
+                keep_n = max_exemplars - 1
+                self.exemplars = [anchor_emb, *rest_embs[-keep_n:]]
+                self.qualities = [anchor_q, *rest_qs[-keep_n:]]
+
+    def absorb_manual_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.85) -> bool:
+        """Explicit human-verified exemplar merge (enriches even saved voiceprints cleanly)."""
+        q = float(max(0.5, min(1.0, quality)))
+        if not self.exemplars:
+            self.exemplars.append(emb.copy())
+            self.qualities.append(q)
+            self._recompute_centroid()
+            return True
+        max_sim = max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        if max_sim >= 0.96:
+            return False
+        self.exemplars.append(emb.copy())
+        self.qualities.append(q)
+        if len(self.exemplars) > max_exemplars:
+            # Diversity-preserving farthest-first selection anchored on the strongest exemplar
+            anchor_idx = int(np.argmax(self.qualities))
+            chosen = [anchor_idx]
+            remaining = [i for i in range(len(self.exemplars)) if i != anchor_idx]
+            while len(chosen) < max_exemplars and remaining:
+                best_cand = min(
+                    remaining,
+                    key=lambda idx: max(float(np.dot(self.exemplars[idx], self.exemplars[c])) for c in chosen),
+                )
+                chosen.append(best_cand)
+                remaining.remove(best_cand)
+            self.exemplars = [self.exemplars[i] for i in chosen]
+            self.qualities = [self.qualities[i] for i in chosen]
+        self._recompute_centroid()
+        return True
+
+
+class SpeakerDiarizer:
+    """Online voice-embedding speaker tracker with ResNet293-LM GPU, Silero VAD,
+    pyannote-segmentation-3.0 CPU overlap/turn slicing, duplicate auto-merge, and Pass 2 polish.
+    """
+
+    SPEECH_RMS_THRESH = 0.008
+    MIN_EVAL_S = 1.5
+    MIN_SEG_CLEAN_S = 1.0
+    MAX_BUF_S = 2.6
+    MAX_SEG_BUF_S = 5.0
+    EVAL_INTERVAL_S = 0.45
+    PAUSE_RESET_S = 0.55
+    MAX_EXEMPLARS = 8
+    SWITCH_MARGIN = 0.06
+    CLEARLY_NEW_DROP = 0.20
+    OVERLAP_SKIP_RATIO = 0.25
+    MERGE_CENTROID_MARGIN = 0.08
+    MERGE_EXEMPLAR_MARGIN = 0.10
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        threshold: float = 0.52,
+        max_speakers: int = 8,
+        model_choice: str = "redimnet2_b6",
+        provider: str = "cuda",
+        use_vad: bool = True,
+        use_segmentation: bool = True,
+        voiceprints_path: Path = VOICEPRINTS_FILE,
+        on_utterance_speaker: Callable[[int, str], None] | None = None,
+        on_speaker_merged: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.model_choice = model_choice
+        self.requested_provider = provider
+        self.use_vad = bool(use_vad)
+        self.use_segmentation = bool(use_segmentation)
+        self.voiceprints_path = Path(voiceprints_path)
+        self.model_path = Path(model_path) if model_path is not None else self._resolve_model_path(model_choice)
+        self.threshold = float(threshold)
+        self.max_speakers = max(2, int(max_speakers))
+        self.on_utterance_speaker = on_utterance_speaker
+        self.on_speaker_merged = on_speaker_merged
+
+        self._lock = threading.Lock()
+        self._sess = None
+        self.active_provider = ""
+        self.active_model_name = ""
+        self.emb_dim = 0
+        self._input_mode = "fbank_80"
+        self._profiles_model = ""
+        self._in_name = "feats"
+        self._out_name = "embs"
+
+        self.vad = SileroStreamVad(DEFAULT_VAD_MODEL)
+        self._vad_ready = False
+
+        self.segmenter = PyannoteSegmenter(DEFAULT_SEG_MODEL)
+        self._seg_ready = False
+
+        self._profiles: list[SpeakerProfile] = []
+        self._custom_names: dict[str, str] = {}
+        self._active_id: str = ""
+        self._pending_id: str = ""
+        self._pending_hits: int = 0
+
+        self._speech_chunks: deque[np.ndarray] = deque()
+        self._speech_len: int = 0
+        self._seg_chunks: deque[np.ndarray] = deque()
+        self._seg_len: int = 0
+        self._last_speech_t: float = 0.0
+        self._last_eval_t: float = 0.0
+        self._after_pause: bool = True
+
+        # Dedicated background thread handling both live speaker eval and Pass 2 utterance polish
+        self._sess_lock = threading.Lock()
+        self._vad_lock = threading.Lock()
+        self._eval_lock = threading.Lock()
+        self._eval_evt = threading.Event()
+        self._eval_stop = threading.Event()
+        self._eval_pending: tuple[np.ndarray, np.ndarray, bool, int] | None = None
+        self._utt_q: deque[tuple[int, np.ndarray, int]] = deque(maxlen=8)
+        self._eval_gen: int = 0
+        self._eval_thread: threading.Thread | None = None
+
+    @staticmethod
+    def short_model_tag(model_name_or_choice: str) -> str:
+        low = (model_name_or_choice or "").lower()
+        if "redimnet2" in low:
+            return "ReDimNet2-B6"
+        if "resnet293" in low:
+            return "ResNet293"
+        return "CAM++"
+
+    @staticmethod
+    def expected_model_token(choice: str) -> str:
+        c = (choice or "").strip().lower()
+        if c == "redimnet2_b6":
+            return "redimnet2b6"
+        if c == "resnet293":
+            return "resnet293"
+        return "cam++"
+
+    @staticmethod
+    def _resolve_model_path(choice: str) -> Path:
+        c = (choice or "").strip().lower()
+        if c == "redimnet2_b6" and REDIMNET2_B6_MODEL.is_file():
+            return REDIMNET2_B6_MODEL
+        if c == "resnet293" and RESNET293_MODEL.is_file():
+            return RESNET293_MODEL
+        if c == "campplus" and CAMPPLUS_MODEL.is_file():
+            return CAMPPLUS_MODEL
+        for fallback in (REDIMNET2_B6_MODEL, RESNET293_MODEL, CAMPPLUS_MODEL):
+            if fallback.is_file():
+                return fallback
+        return REDIMNET2_B6_MODEL
+
+    def is_available(self) -> bool:
+        return self._resolve_model_path(self.model_choice).is_file() or self.model_path.is_file()
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._sess_lock:
+            return self._sess is not None
+
+    def _ensure_aux_models(self) -> None:
+        """Lazily load Silero VAD and PyannoteSegmenter if toggled on after initial load."""
+        with self._lock:
+            want_vad = self.use_vad
+            want_seg = self.use_segmentation and self.use_vad
+        if want_seg and not self._seg_ready and self.segmenter.is_available():
+            try:
+                seg_ok = self.segmenter.load()
+            except Exception as exc:
+                logger.warning("Could not load pyannote-segmentation-3.0; falling back to Silero VAD: %s", exc)
+                seg_ok = False
+            with self._sess_lock:
+                if self._sess is not None:
+                    self._seg_ready = seg_ok
+        if want_vad and not self._vad_ready and self.vad.is_available():
+            with self._vad_lock:
+                if self._sess is not None:
+                    self._vad_ready = self.vad.load()
+
+    def load(self) -> float:
+        target_path = self._resolve_model_path(self.model_choice)
+        if not target_path.is_file():
+            target_path = self.model_path
+        if not target_path.is_file():
+            raise FileNotFoundError(
+                f"Speaker embedding model missing: {target_path}. "
+                "Run download_pro_models.py to download it."
+            )
+
+        name_low = target_path.name.lower()
+        is_redimnet = "redimnet2b6" in name_low
+        want_gpu = (self.requested_provider == "cuda") and (is_redimnet or ("resnet293" in name_low))
+        want_ep = "CUDAExecutionProvider" if want_gpu else "CPUExecutionProvider"
+
+        if (
+            self._sess is not None
+            and self.active_model_name == target_path.name
+            and self.active_provider == want_ep
+        ):
+            self._ensure_aux_models()
+            return 0.0
+
+        configure_cuda_dlls()
+        import onnxruntime as ort
+
+        t0 = time.perf_counter()
+        if want_gpu:
+            ort.preload_dlls()
+        ort.set_default_logger_severity(3)
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+
+        providers = cuda_ort_providers() if want_gpu else ["CPUExecutionProvider"]
+        sess = ort.InferenceSession(str(target_path), opts, providers=providers)
+        active_prov = sess.get_providers()[0]
+        inp_meta = sess.get_inputs()[0]
+        in_name = inp_meta.name
+        out_name = sess.get_outputs()[0].name
+        is_waveform_96k = is_redimnet or (
+            len(inp_meta.shape) == 2 and inp_meta.shape[-1] == REDIMNET2_B6_WIN
+        )
+        input_mode = "waveform_96k" if is_waveform_96k else "fbank_80"
+
+        if is_waveform_96k:
+            dummy = np.zeros((1, REDIMNET2_B6_WIN), dtype=np.float32)
+        else:
+            dummy = np.zeros((1, 100, 80), dtype=np.float32)
+        out = sess.run([out_name], {in_name: dummy})[0]
+        emb_dim = int(out.shape[-1])
+
+        seg_ok = False
+        if self.use_segmentation and self.use_vad and self.segmenter.is_available():
+            try:
+                seg_ok = self.segmenter.load()
+            except Exception as exc:
+                logger.warning("Could not load pyannote-segmentation-3.0; falling back to Silero VAD: %s", exc)
+                seg_ok = False
+
+        with self._sess_lock:
+            self._sess = sess
+            self.active_provider = active_prov
+            self.active_model_name = target_path.name
+            self._in_name = in_name
+            self._out_name = out_name
+            self._input_mode = input_mode
+            self.emb_dim = emb_dim
+            self._seg_ready = seg_ok
+
+        # Reset active session profiles if switching to a different embedding architecture/dimension
+        with self._lock:
+            if self._profiles and self._profiles_model != target_path.name:
+                self._profiles.clear()
+                self._custom_names.clear()
+                self._active_id = ""
+                self._pending_id = ""
+                self._pending_hits = 0
+            self._profiles_model = target_path.name
+
+        with self._vad_lock:
+            if self.use_vad and self.vad.is_available():
+                self._vad_ready = self.vad.load()
+            else:
+                self._vad_ready = False
+
+        self.load_saved_voiceprints()
+        self._start_eval_worker()
+
+        dt = time.perf_counter() - t0
+        logger.info(
+            "Loaded speaker model %s (dim=%d, ep=%s, vad=%s, seg=%s) in %.2fs",
+            self.active_model_name,
+            self.emb_dim,
+            self.active_provider,
+            self._vad_ready,
+            self._seg_ready,
+            dt,
+        )
+        return dt
+
+    def _start_eval_worker(self) -> None:
+        with self._eval_lock:
+            if self._eval_thread is not None and self._eval_thread.is_alive():
+                return
+            self._eval_stop.clear()
+            self._eval_thread = threading.Thread(
+                target=self._eval_loop, daemon=True, name="parakeet-speaker-eval"
+            )
+            self._eval_thread.start()
+
+    def _stop_eval_worker(self) -> None:
+        with self._eval_lock:
+            self._eval_stop.set()
+            self._eval_pending = None
+            self._utt_q.clear()
+            t = self._eval_thread
+            self._eval_thread = None
+            self._eval_evt.set()
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+    def _run_live_eval(self, speech_buf: np.ndarray, seg_buf: np.ndarray, was_post_pause: bool, job_gen: int) -> str:
+        eval_pcm = speech_buf
+        ov_ratio = 0.0
+        post_pause = was_post_pause
+
+        if self._seg_ready and self.use_vad and seg_buf.size >= SAMPLE_RATE:
+            clean_pcm, ov_ratio, seg_changed = self.segmenter.analyze_tail(seg_buf, tail_s=self.MAX_BUF_S)
+            if ov_ratio > self.OVERLAP_SKIP_RATIO:
+                return self.current_speaker_id
+            if clean_pcm.size >= int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE):
+                rms = float(np.sqrt(np.mean(clean_pcm * clean_pcm)))
+                if rms < self.SPEECH_RMS_THRESH * 0.75:
+                    return self.current_speaker_id
+                eval_pcm = clean_pcm
+                if seg_changed:
+                    post_pause = True
+            elif seg_changed:
+                # A turn switch just started (< 1.0 s accumulated); wait rather than blending old + new
+                return self.current_speaker_id
+
+        dur_s = float(eval_pcm.size) / float(SAMPLE_RATE)
+        quality = min(1.0, (dur_s / 3.0) * max(0.0, 1.0 - ov_ratio))
+        emb = self.extract_embedding(eval_pcm)
+        if emb is None:
+            return self.current_speaker_id
+        sp_id, merges = self._assign(
+            emb,
+            post_pause=post_pause,
+            quality=quality,
+            allow_instant_new=False,
+            expected_gen=job_gen,
+        )
+        self._emit_merges(merges)
+        return sp_id or self.current_speaker_id
+
+    def _eval_loop(self) -> None:
+        while not self._eval_stop.is_set():
+            utt_job: tuple[int, np.ndarray, int] | None = None
+            live_job: tuple[np.ndarray, np.ndarray, bool, int] | None = None
+            with self._eval_lock:
+                if self._utt_q:
+                    utt_job = self._utt_q.popleft()
+                elif self._eval_pending is not None:
+                    live_job = self._eval_pending
+                    self._eval_pending = None
+                else:
+                    self._eval_evt.clear()
+
+            if utt_job is None and live_job is None:
+                self._eval_evt.wait(timeout=0.5)
+                continue
+            if self._eval_stop.is_set():
+                break
+
+            if utt_job is not None:
+                entry_idx, utt_pcm, job_gen = utt_job
+                try:
+                    sp_id = self.identify_utterance(utt_pcm, expected_gen=job_gen)
+                    if sp_id and self.on_utterance_speaker is not None:
+                        self.on_utterance_speaker(entry_idx, sp_id)
+                except Exception as exc:
+                    logger.debug("Async Pass 2 speaker polish skipped for entry %d: %s", entry_idx, exc)
+                continue
+
+            if live_job is not None:
+                speech_buf, seg_buf, was_post_pause, job_gen = live_job
+                try:
+                    self._run_live_eval(speech_buf, seg_buf, was_post_pause, job_gen)
+                except Exception as exc:
+                    logger.debug("Async speaker eval skipped: %s", exc)
+
+    def unload(self) -> None:
+        """Stop async eval worker and explicitly release speaker, VAD & segmentation ONNX sessions."""
+        with self._lock:
+            self._eval_gen += 1
+        self._stop_eval_worker()
+        with self._sess_lock:
+            with self._vad_lock:
+                with self._lock:
+                    prev_name = self.active_model_name
+                    self._sess = None
+                    self.active_provider = ""
+                    self.active_model_name = ""
+                    self.vad._sess = None
+                    self._vad_ready = False
+                    self.segmenter.unload()
+                    self._seg_ready = False
+                    self._speech_chunks.clear()
+                    self._speech_len = 0
+                    self._seg_chunks.clear()
+                    self._seg_len = 0
+        if prev_name:
+            logger.info("Unloaded speaker model %s", prev_name)
+
+    def configure(
+        self,
+        threshold: float,
+        max_speakers: int,
+        model_choice: str | None = None,
+        provider: str | None = None,
+        use_vad: bool | None = None,
+        use_segmentation: bool | None = None,
+    ) -> None:
+        with self._lock:
+            self.threshold = float(threshold)
+            self.max_speakers = max(2, int(max_speakers))
+            if model_choice is not None:
+                self.model_choice = model_choice
+            if provider is not None:
+                self.requested_provider = provider
+            if use_vad is not None:
+                self.use_vad = bool(use_vad)
+            if use_segmentation is not None:
+                self.use_segmentation = bool(use_segmentation)
+        if self.is_loaded and (use_vad or use_segmentation):
+            self._ensure_aux_models()
+
+    def reset(self, keep_saved: bool = True) -> None:
+        with self._eval_lock:
+            self._eval_pending = None
+            self._utt_q.clear()
+        with self._vad_lock:
+            with self._lock:
+                self._eval_gen += 1
+                self._profiles.clear()
+                self._custom_names.clear()
+                self._active_id = ""
+                self._pending_id = ""
+                self._pending_hits = 0
+                self._speech_chunks.clear()
+                self._speech_len = 0
+                self._seg_chunks.clear()
+                self._seg_len = 0
+                self._last_speech_t = 0.0
+                self._last_eval_t = 0.0
+                self._after_pause = True
+                self.vad.reset()
+        if keep_saved:
+            self.load_saved_voiceprints()
+
+    def _write_voiceprints_json(self, data: dict) -> None:
+        """Write compact UTF-8/LF JSON (~4x smaller than indented float-per-line JSON)."""
+        parts: list[str] = ["{"]
+        items = list(data.items())
+        for idx, (k, entry) in enumerate(items):
+            comma = "," if idx < len(items) - 1 else ""
+            if isinstance(entry, dict) and isinstance(entry.get("exemplars"), list):
+                rounded = [
+                    [round(float(x), 6) for x in vec] if isinstance(vec, list) else vec
+                    for vec in entry["exemplars"]
+                ]
+                compact_entry = {**entry, "exemplars": rounded}
+            else:
+                compact_entry = entry
+            val_json = json.dumps(compact_entry, separators=(",", ":"))
+            parts.append(f"  {json.dumps(k)}: {val_json}{comma}")
+        parts.append("}")
+        payload = "\n".join(parts) + "\n"
+        tmp = self.voiceprints_path.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        tmp.replace(self.voiceprints_path)
+
+    # -- persistent saved voiceprints --------------------------------------------------
+    def load_saved_voiceprints(self) -> int:
+        if not self.voiceprints_path.is_file() or self.emb_dim <= 0:
+            return 0
+        try:
+            data = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read voiceprints.json: %s", exc)
+            return 0
+        if not isinstance(data, dict):
+            return 0
+
+        loaded = 0
+        with self._lock:
+            existing_names = {self._custom_names.get(p.speaker_id, p.speaker_id) for p in self._profiles}
+            existing_ids = {p.speaker_id for p in self._profiles}
+            for name, entry in data.items():
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("model") != self.active_model_name or int(entry.get("dim", 0)) != self.emb_dim:
+                    continue
+                clean_name = str(name).strip()
+                if not clean_name or clean_name in existing_names or clean_name in existing_ids:
+                    continue
+                vecs = [np.array(v, dtype=np.float32) for v in entry.get("exemplars", []) if len(v) == self.emb_dim]
+                if not vecs:
+                    continue
+                sp_id = clean_name
+                self._profiles.append(
+                    SpeakerProfile(
+                        sp_id,
+                        exemplars=vecs[: self.MAX_EXEMPLARS],
+                        qualities=[1.0 for _ in vecs[: self.MAX_EXEMPLARS]],
+                        saved=True,
+                        seen_in_session=False,
+                        count=len(vecs),
+                    )
+                )
+                self._custom_names[sp_id] = clean_name
+                existing_names.add(clean_name)
+                existing_ids.add(sp_id)
+                loaded += 1
+        return loaded
+
+    def save_voiceprint(self, speaker_id: str) -> str:
+        with self._lock:
+            prof = next((p for p in self._profiles if p.speaker_id == speaker_id), None)
+            if prof is None or not prof.exemplars:
+                raise ValueError(f"Speaker {speaker_id!r} has no voiceprint yet.")
+            name = self._custom_names.get(speaker_id, speaker_id).strip()
+            prof.saved = True
+            prof.seen_in_session = True
+            vecs = [[round(float(x), 6) for x in ex] for ex in prof.exemplars[: self.MAX_EXEMPLARS]]
+
+        data: dict = {}
+        if self.voiceprints_path.is_file():
+            try:
+                raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = raw
+            except Exception:
+                data = {}
+        data[name] = {
+            "model": self.active_model_name,
+            "dim": self.emb_dim,
+            "exemplars": vecs,
+        }
+        self._write_voiceprints_json(data)
+        return name
+
+    def list_saved_voiceprints(self) -> list[str]:
+        if not self.voiceprints_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return sorted(raw.keys())
+        except Exception:
+            pass
+        return []
+
+    def delete_voiceprint(self, name: str) -> bool:
+        if not self.voiceprints_path.is_file():
+            return False
+        try:
+            raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or name not in raw:
+                return False
+            del raw[name]
+            self._write_voiceprints_json(raw)
+        except Exception:
+            return False
+        with self._lock:
+            for idx, p in enumerate(list(self._profiles)):
+                lbl = self._custom_names.get(p.speaker_id, p.speaker_id)
+                if p.saved and lbl == name:
+                    if not p.seen_in_session:
+                        self._profiles.remove(p)
+                        self._custom_names.pop(p.speaker_id, None)
+                    else:
+                        p.saved = False
+                    break
+        return True
+
+    # -- speaker naming & queries ------------------------------------------------------
+    def rename(self, speaker_id: str, new_name: str) -> None:
+        clean = new_name.strip()
+        with self._lock:
+            if clean:
+                self._custom_names[speaker_id] = clean
+            else:
+                self._custom_names.pop(speaker_id, None)
+
+    def find_speaker_by_name(self, name: str, exclude_id: str = "") -> str | None:
+        """Find another active speaker whose display name matches `name` (case-insensitive)."""
+        needle = name.strip().lower()
+        if not needle:
+            return None
+        with self._lock:
+            for p in self._profiles:
+                if p.speaker_id == exclude_id:
+                    continue
+                label = self._custom_names.get(p.speaker_id, p.speaker_id).strip().lower()
+                if label == needle:
+                    return p.speaker_id
+        return None
+
+    def merge_speakers(
+        self,
+        source_id: str,
+        target_id: str,
+        persist_saved: bool = True,
+    ) -> tuple[str, str, str, str, bool]:
+        """Manually merge `source_id` into `target_id`, absorbing diverse vocal exemplars.
+
+        Returns `(source_id, source_label, target_id, target_label, voiceprint_persisted)`.
+        """
+        if not source_id or not target_id or source_id == target_id:
+            raise ValueError("Choose two distinct speakers to merge.")
+
+        should_persist = False
+        with self._lock:
+            src_idx = next((i for i, p in enumerate(self._profiles) if p.speaker_id == source_id), None)
+            tgt_idx = next((i for i, p in enumerate(self._profiles) if p.speaker_id == target_id), None)
+            if src_idx is None or tgt_idx is None:
+                raise ValueError(f"Speaker not found (source={source_id!r}, target={target_id!r}).")
+
+            src = self._profiles[src_idx]
+            tgt = self._profiles[tgt_idx]
+            src_label = self._custom_names.get(source_id, source_id)
+            tgt_label = self._custom_names.get(target_id, target_id)
+
+            absorbed = 0
+            for ex, qv in zip(src.exemplars, src.qualities):
+                if tgt.absorb_manual_exemplar(ex, max_exemplars=self.MAX_EXEMPLARS, quality=max(0.80, float(qv))):
+                    absorbed += 1
+            tgt.count += src.count
+            tgt.seen_in_session = True
+            should_persist = bool(persist_saved and tgt.saved and absorbed > 0)
+
+            self._profiles.pop(src_idx)
+            self._custom_names.pop(source_id, None)
+            if self._active_id == source_id:
+                self._active_id = target_id
+            if self._pending_id == source_id:
+                self._pending_id = target_id
+                self._pending_hits = 0
+
+        persisted = False
+        if should_persist:
+            try:
+                self.save_voiceprint(target_id)
+                persisted = True
+            except Exception as exc:
+                logger.warning("Could not persist enriched voiceprint for %s: %s", target_id, exc)
+
+        logger.info(
+            "Manually merged %s (%s) -> %s (%s) [absorbed=%d, saved_updated=%s]",
+            source_id,
+            src_label,
+            target_id,
+            tgt_label,
+            absorbed,
+            persisted,
+        )
+        return source_id, src_label, target_id, tgt_label, persisted
+
+    def display_name(self, speaker_id: str) -> str:
+        if not speaker_id:
+            return ""
+        with self._lock:
+            return self._custom_names.get(speaker_id, speaker_id)
+
+    def list_speakers(self, include_unseen_saved: bool = False) -> list[tuple[str, str]]:
+        with self._lock:
+            return [
+                (p.speaker_id, self._custom_names.get(p.speaker_id, p.speaker_id))
+                for p in self._profiles
+                if include_unseen_saved or p.seen_in_session
+            ]
+
+    def rank_merge_targets(self, source_id: str) -> list[tuple[str, str, float, bool]]:
+        """Return candidate merge targets sorted by live voice similarity descending.
+
+        Returns `[(target_id, target_label, similarity_0_to_1, is_unseen_saved), ...]`.
+        Includes all active session speakers plus any unseen saved voiceprint scoring
+        at or above `max(threshold - 0.14, 0.35)` so split regulars are 1 click away.
+        """
+        if not source_id:
+            return []
+        with self._lock:
+            src = next((p for p in self._profiles if p.speaker_id == source_id), None)
+            if src is None:
+                return []
+            unseen_floor = max(self.threshold - 0.14, 0.35)
+            ranked: list[tuple[str, str, float, bool]] = []
+            for p in self._profiles:
+                if p.speaker_id == source_id:
+                    continue
+                sim = 0.0
+                if src.centroid is not None and p.centroid is not None:
+                    s_a = p.similarity(src.centroid)
+                    s_b = src.similarity(p.centroid)
+                    sim = max(0.0, min(1.0, float(max(s_a, s_b))))
+                is_unseen_saved = bool(p.saved and not p.seen_in_session)
+                if is_unseen_saved and sim < unseen_floor:
+                    continue
+                label = self._custom_names.get(p.speaker_id, p.speaker_id)
+                ranked.append((p.speaker_id, label, sim, is_unseen_saved))
+            ranked.sort(key=lambda item: (-item[2], item[3], item[1].lower()))
+            return ranked
+
+    @property
+    def current_speaker_id(self) -> str:
+        with self._lock:
+            return self._active_id
+
+    def extract_embedding(self, pcm_16k: np.ndarray) -> np.ndarray | None:
+        with self._sess_lock:
+            sess = self._sess
+            if sess is None:
+                return None
+            mode = self._input_mode
+            in_name = self._in_name
+            out_name = self._out_name
+
+        if mode == "waveform_96k":
+            x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+            if x.size < 3200:
+                raise ValueError("Audio window too short for speaker embedding")
+            if x.size < REDIMNET2_B6_WIN:
+                reps = int(np.ceil(REDIMNET2_B6_WIN / x.size))
+                inp = np.tile(x, reps)[:REDIMNET2_B6_WIN][None, :].astype(np.float32, copy=False)
+            elif x.size > REDIMNET2_B6_WIN:
+                start = (x.size - REDIMNET2_B6_WIN) // 2
+                inp = x[start : start + REDIMNET2_B6_WIN][None, :].astype(np.float32, copy=False)
+            else:
+                inp = x[None, :]
+        else:
+            feats = kaldi_fbank_80(pcm_16k)
+            if feats.shape[0] < 20:
+                raise ValueError("Audio window too short for speaker embedding")
+            inp = feats[None, :, :]
+
+        with self._sess_lock:
+            if self._sess is None or self._sess is not sess:
+                return None
+            emb = sess.run([out_name], {in_name: inp})[0][0]
+        norm = float(np.linalg.norm(emb))
+        if norm > 1e-8:
+            emb = emb / norm
+        return emb.astype(np.float32, copy=False)
+
+    def submit_utterance(self, entry_index: int, pcm_16k: np.ndarray) -> bool:
+        """Queue a finalized utterance for asynchronous 2nd-pass full-utterance speaker verification."""
+        if pcm_16k.size < SAMPLE_RATE:
+            return False
+        with self._lock:
+            gen = self._eval_gen
+        with self._eval_lock:
+            if self._eval_stop.is_set() or self._eval_thread is None or self._sess is None:
+                return False
+            self._utt_q.append((int(entry_index), pcm_16k.astype(np.float32, copy=True), gen))
+            self._eval_evt.set()
+            return True
+
+    def identify_utterance(self, pcm_16k: np.ndarray, expected_gen: int | None = None) -> str:
+        """2nd-pass full-utterance speaker verification (runs on clean dominant speaker audio)."""
+        if pcm_16k.size < SAMPLE_RATE:
+            return ""
+        wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        ov_ratio = 0.0
+        clean_pcm = wav
+
+        if self._seg_ready and self.use_vad:
+            clean_pcm, ov_ratio = self.segmenter.extract_dominant_utterance(wav)
+            if ov_ratio > 0.35 or clean_pcm.size < int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE):
+                return ""
+        else:
+            rms = float(np.sqrt(np.mean(wav * wav)))
+            if rms < self.SPEECH_RMS_THRESH:
+                return ""
+
+        rms = float(np.sqrt(np.mean(clean_pcm * clean_pcm)))
+        if rms < self.SPEECH_RMS_THRESH * 0.75:
+            return ""
+
+        emb = self.extract_embedding(clean_pcm)
+        if emb is None:
+            return ""
+
+        clean_s = float(clean_pcm.size) / float(SAMPLE_RATE)
+        quality = min(1.0, 0.75 + 0.25 * min(1.0, clean_s / 5.0)) * max(0.0, 1.0 - ov_ratio)
+        sp_id, merges = self._assign(
+            emb,
+            post_pause=True,
+            quality=quality,
+            allow_instant_new=(clean_s >= 3.5 and ov_ratio < 0.10),
+            expected_gen=expected_gen,
+        )
+        self._emit_merges(merges)
+        return sp_id
+
+    def feed_audio(self, pcm_16k: np.ndarray, now: float, sync: bool = False) -> str:
+        """Feed 16 kHz mono audio; returns active speaker_id immediately (<0.2 ms non-blocking)."""
+        if pcm_16k.size == 0:
+            return self.current_speaker_id
+
+        chunk = pcm_16k.astype(np.float32, copy=False)
+        with self._vad_lock:
+            if self._sess is None:
+                return self.current_speaker_id
+            if self.use_vad and self._vad_ready:
+                speech_chunk, _prob = self.vad.extract_speech(chunk)
+                has_speech = speech_chunk.size > 0
+            else:
+                rms = float(np.sqrt(np.mean(chunk * chunk)))
+                has_speech = rms >= self.SPEECH_RMS_THRESH
+                speech_chunk = chunk if has_speech else np.zeros(0, dtype=np.float32)
+
+            if not has_speech:
+                if self._last_speech_t and (now - self._last_speech_t >= self.PAUSE_RESET_S):
+                    self._after_pause = True
+                    self._speech_chunks.clear()
+                    self._speech_len = 0
+                    self._seg_chunks.clear()
+                    self._seg_len = 0
+                elif self._seg_len > 0:
+                    # Keep short intra-speech pauses intact in the segmentation timeline
+                    self._seg_chunks.append(chunk)
+                    self._seg_len += chunk.size
+                    max_seg = int(self.MAX_SEG_BUF_S * SAMPLE_RATE)
+                    while self._seg_len > max_seg and len(self._seg_chunks) > 1:
+                        if self._seg_len - self._seg_chunks[0].size < max_seg:
+                            break
+                        self._seg_len -= self._seg_chunks.popleft().size
+                return self.current_speaker_id
+
+            self._last_speech_t = now
+            self._speech_chunks.append(speech_chunk)
+            self._speech_len += speech_chunk.size
+            max_samples = int(self.MAX_BUF_S * SAMPLE_RATE)
+            while self._speech_len > max_samples and len(self._speech_chunks) > 1:
+                if self._speech_len - self._speech_chunks[0].size < max_samples:
+                    break
+                dropped = self._speech_chunks.popleft()
+                self._speech_len -= dropped.size
+
+            self._seg_chunks.append(chunk)
+            self._seg_len += chunk.size
+            max_seg = int(self.MAX_SEG_BUF_S * SAMPLE_RATE)
+            while self._seg_len > max_seg and len(self._seg_chunks) > 1:
+                if self._seg_len - self._seg_chunks[0].size < max_seg:
+                    break
+                self._seg_len -= self._seg_chunks.popleft().size
+
+            min_samples = int(
+                (self.MIN_SEG_CLEAN_S if (self._seg_ready and self.use_vad) else self.MIN_EVAL_S)
+                * SAMPLE_RATE
+            )
+            if self._speech_len < min_samples:
+                return self.current_speaker_id
+            if not self._after_pause and (now - self._last_eval_t < self.EVAL_INTERVAL_S):
+                return self.current_speaker_id
+
+            self._last_eval_t = now
+            was_post_pause = self._after_pause
+            self._after_pause = False
+
+            eval_buf = np.concatenate(list(self._speech_chunks))
+            if eval_buf.size > max_samples:
+                eval_buf = eval_buf[-max_samples:].copy()
+                self._speech_chunks.clear()
+                self._speech_chunks.append(eval_buf)
+                self._speech_len = eval_buf.size
+
+            seg_buf = np.concatenate(list(self._seg_chunks)) if self._seg_chunks else eval_buf
+            if seg_buf.size > max_seg:
+                seg_buf = seg_buf[-max_seg:].copy()
+                self._seg_chunks.clear()
+                self._seg_chunks.append(seg_buf)
+                self._seg_len = seg_buf.size
+
+            with self._lock:
+                gen = self._eval_gen
+
+        if sync:
+            return self._run_live_eval(eval_buf, seg_buf, was_post_pause, gen)
+
+        # Never resurrect worker after unload(); preserve any pending post_pause=True flag
+        with self._eval_lock:
+            if self._eval_stop.is_set() or self._eval_thread is None or self._sess is None:
+                return self.current_speaker_id
+            prev_pp = (
+                self._eval_pending[2]
+                if (self._eval_pending is not None and self._eval_pending[3] == gen)
+                else False
+            )
+            self._eval_pending = (eval_buf.copy(), seg_buf.copy(), was_post_pause or prev_pp, gen)
+            self._eval_evt.set()
+        return self.current_speaker_id
+
+    def _emit_merges(self, merges: list[tuple[str, str]]) -> None:
+        cb = self.on_speaker_merged
+        if cb is None or not merges:
+            return
+        for old_id, keep_id in merges:
+            try:
+                cb(old_id, keep_id)
+            except Exception as exc:
+                logger.debug("on_speaker_merged callback failed (%s -> %s): %s", old_id, keep_id, exc)
+
+    def _maybe_merge_duplicates_locked(self) -> list[tuple[str, str]]:
+        """Merge unsaved unnamed duplicate session speakers whose centroids & exemplars converged.
+
+        Caller MUST hold `self._lock`. Returns list of `(dropped_id, canonical_id)` pairs.
+        """
+        merges: list[tuple[str, str]] = []
+        if len(self._profiles) < 2:
+            return merges
+
+        c_thresh = max(self.threshold + self.MERGE_CENTROID_MARGIN, 0.62)
+        e_thresh = max(self.threshold + self.MERGE_EXEMPLAR_MARGIN, 0.66)
+
+        merged_any = True
+        while merged_any and len(self._profiles) >= 2:
+            merged_any = False
+            for i in range(len(self._profiles)):
+                for j in range(i + 1, len(self._profiles)):
+                    pi = self._profiles[i]
+                    pj = self._profiles[j]
+                    if pi.centroid is None or pj.centroid is None:
+                        continue
+                    # Never merge two saved/user-named speakers; prefer keeping saved/named/older
+                    i_protected = pi.saved or (pi.speaker_id in self._custom_names)
+                    j_protected = pj.saved or (pj.speaker_id in self._custom_names)
+                    if i_protected and j_protected:
+                        continue
+
+                    if j_protected and not i_protected:
+                        keep, drop, drop_idx = pj, pi, i
+                    elif i_protected and not j_protected:
+                        keep, drop, drop_idx = pi, pj, j
+                    elif pj.count > pi.count and len(pi.exemplars) <= 2:
+                        keep, drop, drop_idx = pj, pi, i
+                    else:
+                        keep, drop, drop_idx = pi, pj, j
+
+                    c_sim = float(np.dot(keep.centroid, drop.centroid))
+                    max_ex_sim = max(
+                        float(np.dot(ex_a, ex_b)) for ex_a in keep.exemplars for ex_b in drop.exemplars
+                    )
+                    # Standard convergence OR orphan 1-2 utterance split with strong symmetric match
+                    orphan_thresh = max(self.threshold + 0.10, 0.65)
+                    is_orphan = (drop.count <= 2 and len(drop.exemplars) <= 2 and not drop.saved)
+                    sym_sim = max(keep.similarity(drop.centroid), drop.similarity(keep.centroid)) if is_orphan else 0.0
+                    if not ((c_sim >= c_thresh and max_ex_sim >= e_thresh) or (is_orphan and sym_sim >= orphan_thresh)):
+                        continue
+
+                    if not keep.saved:
+                        for ex, qv in zip(drop.exemplars, drop.qualities):
+                            keep.maybe_add_exemplar(ex, max_exemplars=self.MAX_EXEMPLARS, quality=qv)
+                    keep.seen_in_session = keep.seen_in_session or drop.seen_in_session
+                    old_id = drop.speaker_id
+                    keep_id = keep.speaker_id
+                    self._profiles.pop(drop_idx)
+                    if self._active_id == old_id:
+                        self._active_id = keep_id
+                    if self._pending_id == old_id:
+                        self._pending_id = keep_id
+                    merges.append((old_id, keep_id))
+                    logger.info(
+                        "Auto-merged duplicate speaker %s -> %s (centroid=%.3f, exemplar=%.3f, sym=%.3f)",
+                        old_id,
+                        keep_id,
+                        c_sim,
+                        max_ex_sim,
+                        sym_sim,
+                    )
+                    merged_any = True
+                    break
+                if merged_any:
+                    break
+        return merges
+
+    def _assign(
+        self,
+        emb: np.ndarray,
+        post_pause: bool,
+        quality: float = 0.7,
+        allow_instant_new: bool = False,
+        expected_gen: int | None = None,
+    ) -> tuple[str, list[tuple[str, str]]]:
+        with self._lock:
+            if expected_gen is not None and expected_gen != self._eval_gen:
+                return "", []
+            if not self._profiles:
+                sp = SpeakerProfile(
+                    "Speaker 1",
+                    exemplars=[emb.copy()],
+                    qualities=[max(0.2, min(1.0, float(quality)))],
+                    saved=False,
+                    count=1,
+                )
+                self._profiles.append(sp)
+                self._active_id = sp.speaker_id
+                self._pending_id = ""
+                self._pending_hits = 0
+                return self._active_id, []
+
+            sims = [p.similarity(emb) for p in self._profiles]
+            best_idx = int(np.argmax(sims))
+            best_sim = sims[best_idx]
+            best_prof = self._profiles[best_idx]
+
+            active_sim = -1.0
+            for idx_p, prof in enumerate(self._profiles):
+                if prof.speaker_id == self._active_id:
+                    active_sim = sims[idx_p]
+                    break
+
+            if best_sim >= self.threshold:
+                cand_id = best_prof.speaker_id
+                if cand_id == self._active_id:
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                    if best_sim >= self.threshold + 0.02 and quality >= 0.45 and not best_prof.saved:
+                        best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                        merges = self._maybe_merge_duplicates_locked()
+                        return self._active_id, merges
+                    return self._active_id, []
+
+                # Hysteresis: ignore near-tie flips caused by room echo / tone shifts
+                margin = best_sim - active_sim
+                if self._active_id and active_sim >= (self.threshold - 0.05) and margin < self.SWITCH_MARGIN:
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                    return self._active_id, []
+
+                if (post_pause and margin >= self.SWITCH_MARGIN) or (
+                    best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN
+                ):
+                    best_prof.seen_in_session = True
+                    self._active_id = cand_id
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                    if best_sim >= self.threshold + 0.04 and quality >= 0.55 and not best_prof.saved:
+                        best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                        merges = self._maybe_merge_duplicates_locked()
+                        return self._active_id, merges
+                    return self._active_id, []
+
+                if self._pending_id == cand_id:
+                    self._pending_hits += 1
+                else:
+                    self._pending_id = cand_id
+                    self._pending_hits = 1
+                if self._pending_hits >= 2:
+                    best_prof.seen_in_session = True
+                    self._active_id = cand_id
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                return self._active_id, []
+
+            session_guest_count = sum(1 for p in self._profiles if not p.saved)
+            if session_guest_count < self.max_speakers:
+                # Phantom-speaker guard: require 2 consecutive hits in live Pass 1,
+                # or a long strongly-dissimilar Pass 2 utterance (best_sim < threshold - 0.12),
+                # or allow immediate Speaker 1 when no speaker has been seen yet this session.
+                first_in_session = not any(p.seen_in_session for p in self._profiles)
+                strong_new = allow_instant_new and (best_sim < (self.threshold - 0.12))
+                if strong_new or first_in_session:
+                    new_id = self._next_speaker_id_locked()
+                    self._profiles.append(
+                        SpeakerProfile(
+                            new_id,
+                            exemplars=[emb.copy()],
+                            qualities=[max(0.2, min(1.0, float(quality)))],
+                            saved=False,
+                            seen_in_session=True,
+                            count=1,
+                        )
+                    )
+                    self._active_id = new_id
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                    return self._active_id, []
+
+                if self._pending_id == "__new__":
+                    self._pending_hits += 1
+                    if self._pending_hits >= 2:
+                        new_id = self._next_speaker_id_locked()
+                        self._profiles.append(
+                            SpeakerProfile(
+                                new_id,
+                                exemplars=[emb.copy()],
+                                qualities=[max(0.2, min(1.0, float(quality)))],
+                                saved=False,
+                                seen_in_session=True,
+                                count=1,
+                            )
+                        )
+                        self._active_id = new_id
+                        self._pending_id = ""
+                        self._pending_hits = 0
+                    return self._active_id, []
+                self._pending_id = "__new__"
+                self._pending_hits = 1
+                return self._active_id, []
+
+            if not self._active_id or (best_sim - active_sim) >= self.SWITCH_MARGIN:
+                best_prof.seen_in_session = True
+                self._active_id = best_prof.speaker_id
+            return self._active_id, []
+
+    def _next_speaker_id_locked(self) -> str:
+        used = {p.speaker_id for p in self._profiles}
+        idx = 1
+        while f"Speaker {idx}" in used:
+            idx += 1
+        return f"Speaker {idx}"

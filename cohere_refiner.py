@@ -1,0 +1,528 @@
+"""Pure-ONNX Runtime runner for Cohere Transcribe 2 (2B and 450M Nano).
+
+Zero PyTorch / Transformers dependencies:
+  - Exact Slaney 128-mel log filterbank + pre-emphasis + ddof=1 z-score normalization
+    matching Hugging Face's official `CohereAsrFeatureExtractor`.
+  - Energy-based chunking for audio > 30 s (matching `max_audio_clip_s=35`, `overlap=5`).
+  - Dynamic-shape KV-cached greedy decoding on `encoder_model` + `decoder_model_merged`
+    (auto-detects fp16 / fp32 tensor dtypes and 4-layer Nano vs. 8-layer 2B decoders).
+  - Pure-Python BPE `tokenizer.json` decoder with `<|clean|>` filler-free English prompt
+    and UTF-8 `<0xHH>` byte-fallback decoding.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from cuda_env import configure_cuda_dlls, cuda_ort_providers
+
+SAMPLE_RATE = 16000
+N_FFT = 512
+WIN_LENGTH = 400
+HOP_LENGTH = 160
+N_MELS = 128
+PREEMPHASIS = 0.97
+DITHER = 1e-5
+LOG_ZERO_GUARD = float(2**-24)
+NORM_EPS = 1e-5
+MAX_AUDIO_CLIP_S = 35.0
+OVERLAP_SEARCH_S = 5.0
+MIN_ENERGY_WIN = 1600
+
+_BYTE_TOKEN_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
+
+
+def _hz_to_mel_slaney(freqs: np.ndarray) -> np.ndarray:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = np.log(6.4) / 27.0
+    mels = freqs / f_sp
+    log_mask = freqs >= min_log_hz
+    mels = np.where(log_mask, min_log_mel + np.log(np.maximum(freqs, min_log_hz) / min_log_hz) / logstep, mels)
+    return mels
+
+
+def _mel_to_hz_slaney(mels: np.ndarray) -> np.ndarray:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = np.log(6.4) / 27.0
+    freqs = mels * f_sp
+    log_mask = mels >= min_log_mel
+    freqs = np.where(log_mask, min_log_hz * np.exp(logstep * (mels - min_log_mel)), freqs)
+    return freqs
+
+
+def _build_slaney_mel_filters(
+    n_fft: int = N_FFT,
+    n_mels: int = N_MELS,
+    sr: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Build exact Slaney-scaled, Slaney-normalized (n_bins, n_mels) float32 filterbank."""
+    n_bins = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_bins, dtype=np.float64)
+    mel_min = float(_hz_to_mel_slaney(np.array(0.0)))
+    mel_max = float(_hz_to_mel_slaney(np.array(sr / 2.0)))
+    mel_pts = np.linspace(mel_min, mel_max, n_mels + 2, dtype=np.float64)
+    hz_pts = _mel_to_hz_slaney(mel_pts)
+    fdiff = np.diff(hz_pts)
+
+    fb = np.zeros((n_bins, n_mels), dtype=np.float64)
+    for m in range(n_mels):
+        lower = (fft_freqs - hz_pts[m]) / max(fdiff[m], 1e-12)
+        upper = (hz_pts[m + 2] - fft_freqs) / max(fdiff[m + 1], 1e-12)
+        fb[:, m] = np.maximum(0.0, np.minimum(lower, upper))
+
+    enorm = 2.0 / np.maximum(hz_pts[2 : n_mels + 2] - hz_pts[:n_mels], 1e-12)
+    fb *= enorm[None, :]
+    return fb.astype(np.float32)
+
+
+_SLANEY_FBANK = _build_slaney_mel_filters()
+_HANN_WIN_512 = np.pad(np.hanning(WIN_LENGTH), (56, 56)).astype(np.float32)
+
+
+def extract_cohere_features(pcm_16k: np.ndarray) -> np.ndarray:
+    """Compute (1, frames, 128) float32 features matching CohereAsrFeatureExtractor."""
+    x = pcm_16k.astype(np.float32, copy=True).reshape(-1)
+    n_samples = x.size
+    if n_samples == 0:
+        return np.zeros((1, 0, N_MELS), dtype=np.float32)
+
+    # Deterministic length-seeded dither matching CohereAsrFeatureExtractor._apply_dither
+    if DITHER > 0.0:
+        rng = np.random.default_rng(n_samples)
+        x += (DITHER * rng.standard_normal(n_samples)).astype(np.float32)
+
+    # Pre-emphasis: x[0] unchanged, x[1:] = x[1:] - 0.97 * x[:-1]
+    if n_samples > 1:
+        emph = np.empty_like(x)
+        emph[0] = x[0]
+        emph[1:] = x[1:] - PREEMPHASIS * x[:-1]
+    else:
+        emph = x
+
+    # Centered constant-padded STFT (pad by n_fft // 2 on both sides)
+    pad = N_FFT // 2
+    padded = np.pad(emph, (pad, pad), mode="constant")
+    n_stft_frames = (padded.size - N_FFT) // HOP_LENGTH + 1
+    frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP_LENGTH][:n_stft_frames] * _HANN_WIN_512
+    spec_power = np.abs(np.fft.rfft(frames, N_FFT)).astype(np.float32) ** 2
+    mel = np.log(spec_power @ _SLANEY_FBANK + LOG_ZERO_GUARD).astype(np.float32)
+
+    # Match features_lengths = floor_divide(audio_len + n_fft - n_fft, hop_length)
+    valid_frames = max(1, min(mel.shape[0], n_samples // HOP_LENGTH))
+    valid_mel = mel[:valid_frames]
+    mean = valid_mel.mean(axis=0, keepdims=True)
+    if valid_frames > 1:
+        var = ((valid_mel - mean) ** 2).sum(axis=0, keepdims=True) / float(valid_frames - 1)
+        std = np.sqrt(var)
+    else:
+        std = np.zeros_like(mean)
+    normed = (valid_mel - mean) / (std + NORM_EPS)
+    if valid_frames < mel.shape[0]:
+        out = np.zeros_like(mel)
+        out[:valid_frames] = normed
+    else:
+        out = normed
+    return np.ascontiguousarray(out[None, :, :], dtype=np.float32)
+
+
+def _split_long_audio(pcm_16k: np.ndarray) -> list[np.ndarray]:
+    """Split clips > 30 s at quiet energy valleys within the 5 s search window."""
+    fast_limit = int(round((MAX_AUDIO_CLIP_S - OVERLAP_SEARCH_S) * SAMPLE_RATE))
+    if pcm_16k.size <= fast_limit:
+        return [pcm_16k]
+
+    chunk_size = int(round(MAX_AUDIO_CLIP_S * SAMPLE_RATE))
+    search_ctx = int(round(OVERLAP_SEARCH_S * SAMPLE_RATE))
+    total = pcm_16k.size
+    chunks: list[np.ndarray] = []
+    idx = 0
+    while idx < total:
+        if idx + chunk_size >= total:
+            chunks.append(pcm_16k[idx:total])
+            break
+        search_start = max(idx, idx + chunk_size - search_ctx)
+        search_end = min(idx + chunk_size, total)
+        best = search_start
+        best_e = float("inf")
+        for pos in range(search_start, max(search_start + 1, search_end - MIN_ENERGY_WIN), MIN_ENERGY_WIN):
+            seg = pcm_16k[pos : pos + MIN_ENERGY_WIN]
+            e = float(np.sqrt(np.mean(seg * seg)))
+            if e < best_e:
+                best_e = e
+                best = pos
+        split_pt = max(idx + 1, min(best, total))
+        chunks.append(pcm_16k[idx:split_pt])
+        idx = split_pt
+    return [c for c in chunks if c.size > 0]
+
+
+class _CohereTokenizer:
+    """Minimal pure-Python decoder for Cohere Transcribe 2 tokenizer.json."""
+
+    def __init__(self, tokenizer_path: Path) -> None:
+        raw = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+        vocab = raw.get("model", {}).get("vocab", {})
+        self.tok_to_id: dict[str, int] = {}
+        self.id_to_tok: dict[int, str] = {}
+        if isinstance(vocab, dict):
+            for tok, idx in vocab.items():
+                i = int(idx)
+                self.tok_to_id[tok] = i
+                self.id_to_tok[i] = tok
+        elif isinstance(vocab, list):
+            for idx, item in enumerate(vocab):
+                tok = item[0] if isinstance(item, list) else str(item)
+                self.tok_to_id[tok] = idx
+                self.id_to_tok[idx] = tok
+
+        self.special_ids: set[int] = set()
+        for entry in raw.get("added_tokens", []):
+            cid = int(entry["id"])
+            content = str(entry["content"])
+            self.tok_to_id[content] = cid
+            self.id_to_tok[cid] = content
+            if entry.get("special", False):
+                self.special_ids.add(cid)
+
+        self.eos_id = self.tok_to_id.get("<|endoftext|>", 3)
+        self.nospeech_id = self.tok_to_id.get("<|nospeech|>", 1)
+
+    def build_prompt_ids(self, language: str = "en", mode: str = "clean", pnc: bool = True) -> list[int]:
+        tokens = [
+            "\u2581",
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|pnc|>" if pnc else "<|nopnc|>",
+            f"<|{mode}|>",
+            f"<|{language}|>" if language else "<|unklang|>",
+        ]
+        ids: list[int] = []
+        for t in tokens:
+            if t not in self.tok_to_id:
+                raise KeyError(f"Required Cohere prompt token missing from tokenizer.json: {t!r}")
+            ids.append(self.tok_to_id[t])
+        return ids
+
+    def decode(self, token_ids: list[int]) -> str:
+        out_parts: list[str] = []
+        byte_buf = bytearray()
+
+        def flush_bytes() -> None:
+            if byte_buf:
+                out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+                byte_buf.clear()
+
+        for tid in token_ids:
+            if tid in self.special_ids or tid == self.eos_id or tid == self.nospeech_id:
+                continue
+            tok = self.id_to_tok.get(tid, "")
+            if not tok:
+                continue
+            m = _BYTE_TOKEN_RE.match(tok)
+            if m:
+                byte_buf.append(int(m.group(1), 16))
+            else:
+                flush_bytes()
+                out_parts.append(tok.replace("\u2581", " "))
+        flush_bytes()
+        text = "".join(out_parts)
+        if text.startswith(" "):
+            text = text[1:]
+        return text.strip()
+
+
+def _ort_type_to_numpy(ort_type: str) -> Any:
+    return np.float16 if "float16" in ort_type else np.float32
+
+
+class CohereTranscribeOnnx:
+    """ONNX Runtime GPU/CPU runner for Cohere Transcribe 2 (2B or 450M Nano)."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        precision: str = "q4f16",
+        provider: str = "cuda",
+        language: str = "en",
+        transcript_mode: str = "clean",
+    ) -> None:
+        self.model_dir = Path(model_dir)
+        self.precision = precision
+        self.requested_provider = provider
+        self.language = language
+        self.transcript_mode = transcript_mode
+        self.active_provider = ""
+        self._enc = None
+        self._dec = None
+        self._tok: _CohereTokenizer | None = None
+        self._prompt_ids: list[int] = []
+        self._kv_specs: list[tuple[str, str, int, int, Any]] = []  # (in_name, out_name, heads, head_dim, np_dtype)
+        self._dec_kv_specs: list[tuple[str, str, int, int, Any]] = []
+        self._enc_kv_specs: list[tuple[str, str, int, int, Any]] = []
+        self._enc_out_dtype: Any = np.float32
+        self._dec_enc_dtype: Any = np.float16
+        self._enc_out_name: str = "last_hidden_state"
+        self._ort: Any = None
+
+    @staticmethod
+    def resolve_onnx_paths(model_dir: Path, precision: str) -> tuple[Path, Path] | None:
+        if precision not in ("fp32", "q4f16", "q4"):
+            return None
+        onnx_dir = Path(model_dir) / "onnx"
+        suffix = "" if precision == "fp32" else f"_{precision}"
+        enc = onnx_dir / f"encoder_model{suffix}.onnx"
+        enc_data = onnx_dir / f"encoder_model{suffix}.onnx_data"
+        dec = onnx_dir / f"decoder_model_merged{suffix}.onnx"
+        dec_data = onnx_dir / f"decoder_model_merged{suffix}.onnx_data"
+        if (
+            enc.is_file()
+            and enc_data.is_file()
+            and dec.is_file()
+            and dec_data.is_file()
+            and (Path(model_dir) / "tokenizer.json").is_file()
+        ):
+            return (enc, dec)
+        return None
+
+    def load(self) -> None:
+        paths = self.resolve_onnx_paths(self.model_dir, self.precision)
+        if paths is None:
+            raise FileNotFoundError(
+                f"Cohere Transcribe ONNX files missing in {self.model_dir} (precision={self.precision})."
+            )
+        enc_path, dec_path = paths
+        configure_cuda_dlls()
+        import onnxruntime as ort
+
+        if self.requested_provider == "cuda":
+            ort.preload_dlls()
+        ort.set_default_logger_severity(3)
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+
+        providers = cuda_ort_providers() if self.requested_provider == "cuda" else ["CPUExecutionProvider"]
+        enc_sess = ort.InferenceSession(str(enc_path), opts, providers=providers)
+        dec_sess = ort.InferenceSession(str(dec_path), opts, providers=providers)
+
+        tok = _CohereTokenizer(self.model_dir / "tokenizer.json")
+        prompt_ids = tok.build_prompt_ids(language=self.language, mode=self.transcript_mode, pnc=True)
+
+        enc_out = enc_sess.get_outputs()[0]
+        enc_out_name = enc_out.name
+        enc_out_dtype = _ort_type_to_numpy(enc_out.type)
+        dec_ins = dec_sess.get_inputs()
+        dec_outs = [o.name for o in dec_sess.get_outputs()]
+        kv_specs: list[tuple[str, str, int, int, Any]] = []
+        dec_kv_specs: list[tuple[str, str, int, int, Any]] = []
+        enc_kv_specs: list[tuple[str, str, int, int, Any]] = []
+        dec_enc_dtype: Any = np.float16
+        for inp in dec_ins:
+            if inp.name == "encoder_hidden_states":
+                dec_enc_dtype = _ort_type_to_numpy(inp.type)
+            elif inp.name.startswith("past_key_values."):
+                out_name = inp.name.replace("past_key_values.", "present.", 1)
+                if out_name in dec_outs:
+                    heads = int(inp.shape[1]) if isinstance(inp.shape[1], int) else 4
+                    hdim = int(inp.shape[3]) if isinstance(inp.shape[3], int) else 128
+                    spec = (inp.name, out_name, heads, hdim, _ort_type_to_numpy(inp.type))
+                    kv_specs.append(spec)
+                    if ".encoder." in inp.name:
+                        enc_kv_specs.append(spec)
+                    else:
+                        dec_kv_specs.append(spec)
+
+        self._enc = enc_sess
+        self._dec = dec_sess
+        self._tok = tok
+        self._prompt_ids = prompt_ids
+        self._enc_out_name = enc_out_name
+        self._enc_out_dtype = enc_out_dtype
+        self._dec_enc_dtype = dec_enc_dtype
+        self._kv_specs = kv_specs
+        self._dec_kv_specs = dec_kv_specs
+        self._enc_kv_specs = enc_kv_specs
+        self._ort = ort
+        self.active_provider = enc_sess.get_providers()[0]
+
+    def unload(self) -> None:
+        self._enc = None
+        self._dec = None
+        self._tok = None
+        self._kv_specs = []
+        self._dec_kv_specs = []
+        self._enc_kv_specs = []
+        self._ort = None
+        self.active_provider = ""
+
+    def _recognize_chunk_cpu(self, feats: np.ndarray, max_new_tokens: int) -> str:
+        assert self._enc is not None and self._dec is not None and self._tok is not None
+        enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats})[0]
+        if enc_hidden.dtype != self._dec_enc_dtype:
+            enc_hidden = enc_hidden.astype(self._dec_enc_dtype, copy=False)
+
+        dec_out_names = ["logits", *[spec[1] for spec in self._kv_specs]]
+        kv_state: dict[str, np.ndarray] = {
+            in_name: np.zeros((1, heads, 0, hdim), dtype=dt)
+            for in_name, _out_name, heads, hdim, dt in self._kv_specs
+        }
+
+        generated: list[int] = []
+        input_ids = np.array([self._prompt_ids], dtype=np.int64)
+        eos_id = self._tok.eos_id
+        nospeech_id = self._tok.nospeech_id
+
+        for _ in range(max_new_tokens):
+            feeds: dict[str, Any] = {
+                "input_ids": input_ids,
+                "encoder_hidden_states": enc_hidden,
+            }
+            feeds.update(kv_state)
+            outputs = self._dec.run(dec_out_names, feeds)
+            logits = outputs[0]
+            next_id = int(np.argmax(logits[0, -1]))
+            if next_id == eos_id or next_id == nospeech_id:
+                break
+            generated.append(next_id)
+            for idx, (in_name, _out_name, _h, _d, _dt) in enumerate(self._kv_specs, start=1):
+                kv_state[in_name] = outputs[idx]
+            input_ids = np.array([[next_id]], dtype=np.int64)
+
+        return self._tok.decode(generated)
+
+    def _recognize_chunk_cuda_iobinding(self, feats: np.ndarray, max_new_tokens: int) -> str:
+        """Keep encoder_hidden_states and KV caches GPU-resident across all decode tokens.
+
+        Uses dedicated prefill + ping-pong decode IOBindings so no IOBinding's outputs
+        are ever overwritten or cleared while still bound as inputs to an active step.
+        """
+        assert self._enc is not None and self._dec is not None and self._tok is not None and self._ort is not None
+        ort = self._ort
+
+        dec_specs = self._dec_kv_specs
+        enc_specs = self._enc_kv_specs
+        n_dec = len(dec_specs)
+        eos_id = self._tok.eos_id
+        nospeech_id = self._tok.nospeech_id
+        generated: list[int] = []
+
+        enc_io = None
+        io_prefill = None
+        io_ping = None
+        io_pong = None
+        try:
+            # 1. Run encoder once and keep hidden states resident on CUDA
+            feats_c = np.ascontiguousarray(feats)
+            if self._enc_out_dtype == self._dec_enc_dtype:
+                enc_io = self._enc.io_binding()
+                enc_io.bind_cpu_input("input_features", feats_c)
+                enc_io.bind_output(self._enc_out_name, "cuda", 0)
+                self._enc.run_with_iobinding(enc_io)
+                enc_hidden_ov = enc_io.get_outputs()[0]
+            else:
+                enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats_c})[0]
+                enc_hidden = np.ascontiguousarray(enc_hidden.astype(self._dec_enc_dtype, copy=False))
+                enc_hidden_ov = ort.OrtValue.ortvalue_from_numpy(enc_hidden, "cuda", 0)
+
+            # 2. Step 0 (prefill): compute initial logits + decoder KV + constant encoder KV on CUDA
+            io_prefill = self._dec.io_binding()
+            prompt_arr = np.ascontiguousarray(np.array([self._prompt_ids], dtype=np.int64))
+            io_prefill.bind_cpu_input("input_ids", prompt_arr)
+            io_prefill.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
+
+            empty_kv_ovs = []
+            for in_name, _out_name, heads, hdim, dt in (*dec_specs, *enc_specs):
+                ov_z = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0)
+                empty_kv_ovs.append(ov_z)
+                io_prefill.bind_ortvalue_input(in_name, ov_z)
+
+            io_prefill.bind_output("logits", "cpu")
+            for _in_name, out_name, _h, _d, _dt in (*dec_specs, *enc_specs):
+                io_prefill.bind_output(out_name, "cuda", 0)
+
+            self._dec.run_with_iobinding(io_prefill)
+            prefill_outs = io_prefill.get_outputs()
+            logits = prefill_outs[0].numpy()
+            next_id = int(np.argmax(logits[0, -1]))
+            if next_id == eos_id or next_id == nospeech_id:
+                return ""
+            generated.append(next_id)
+
+            dec_kv_ovs = list(prefill_outs[1 : 1 + n_dec])
+            enc_kv_ovs = list(prefill_outs[1 + n_dec :])
+
+            # 3. Prepare ping-pong decode IOBindings with static encoder_hidden_states & encoder KV
+            io_ping = self._dec.io_binding()
+            io_pong = self._dec.io_binding()
+            for io_b in (io_ping, io_pong):
+                io_b.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
+                for k, (in_name, _out_name, _h, _d, _dt) in enumerate(enc_specs):
+                    io_b.bind_ortvalue_input(in_name, enc_kv_ovs[k])
+
+            # 4. Decode steps 1..N: ping-pong GPU decoder KV caches, copying only 1-token ID & logits
+            token_bufs = (np.empty((1, 1), dtype=np.int64), np.empty((1, 1), dtype=np.int64))
+            for step in range(max_new_tokens - 1):
+                slot = step & 1
+                io_cur = io_ping if slot == 0 else io_pong
+                tok_buf = token_bufs[slot]
+                tok_buf[0, 0] = next_id
+                io_cur.bind_cpu_input("input_ids", tok_buf)
+                for k, (in_name, _out_name, _h, _d, _dt) in enumerate(dec_specs):
+                    io_cur.bind_ortvalue_input(in_name, dec_kv_ovs[k])
+
+                # Reset dynamic output allocation on io_cur (dec_kv_ovs live in the other slot)
+                io_cur.clear_binding_outputs()
+                io_cur.bind_output("logits", "cpu")
+                for _in_name, out_name, _h, _d, _dt in dec_specs:
+                    io_cur.bind_output(out_name, "cuda", 0)
+
+                self._dec.run_with_iobinding(io_cur)
+                step_outs = io_cur.get_outputs()
+                logits = step_outs[0].numpy()
+                next_id = int(np.argmax(logits[0, -1]))
+                if next_id == eos_id or next_id == nospeech_id:
+                    break
+                generated.append(next_id)
+                dec_kv_ovs = list(step_outs[1:])
+        finally:
+            for io_b in (io_pong, io_ping, io_prefill, enc_io):
+                if io_b is not None:
+                    io_b.clear_binding_inputs()
+                    io_b.clear_binding_outputs()
+
+        return self._tok.decode(generated)
+
+    def _recognize_chunk(self, pcm_16k: np.ndarray) -> str:
+        assert self._enc is not None and self._dec is not None and self._tok is not None
+        feats = extract_cohere_features(pcm_16k)
+        if feats.shape[1] == 0:
+            return ""
+
+        dur_s = pcm_16k.size / float(SAMPLE_RATE)
+        max_new_tokens = min(448, max(64, int(dur_s * 12) + 32))
+
+        if self.active_provider == "CUDAExecutionProvider" and self._ort is not None:
+            return self._recognize_chunk_cuda_iobinding(feats, max_new_tokens)
+        return self._recognize_chunk_cpu(feats, max_new_tokens)
+
+    def recognize(self, pcm_16k: np.ndarray, sample_rate: int = SAMPLE_RATE) -> str:
+        if self._enc is None:
+            self.load()
+        audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        if audio.size == 0:
+            return ""
+        chunks = _split_long_audio(audio)
+        parts = [self._recognize_chunk(c) for c in chunks]
+        return " ".join(p for p in parts if p).strip()

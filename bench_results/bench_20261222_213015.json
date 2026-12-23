@@ -1,0 +1,785 @@
+{
+  "run_id": "20261222_213015",
+  "timestamp": "2026-12-22T21:40:24",
+  "modes": "both",
+  "trials": 3,
+  "simulate_48k": true,
+  "multi_utterance_repeats": 6,
+  "live_app_detected": false,
+  "live_app_pids": [],
+  "preflight_warning": "",
+  "variants": [
+    {
+      "variant_name": "preset: Max Accuracy (Cohere-2B)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Max Accuracy (Cohere-2B)",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.55,
+        "refiner_enabled": true,
+        "refiner_model": "cohere-2b",
+        "refiner_precision": "q4f16",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "cohere-2b",
+        "refiner_precision": "q4f16"
+      },
+      "load_times_s": {
+        "encoder": 4.079,
+        "speaker": 0.401,
+        "refiner": 5.095,
+        "total": 9.575
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2598.0,
+        "peak_vram_mib": 8483.0,
+        "vram_delta_mib": 5885.0,
+        "vram_total_mib": 16303.0,
+        "samples": 1407,
+        "avg_vram_mib": 7957.8,
+        "peak_gpu_util_pct": 56.0,
+        "avg_gpu_util_pct": 20.7,
+        "peak_power_w": 147.8,
+        "avg_power_w": 81.3
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 20.0,
+          "wall_time_s": 4.8007,
+          "rtf": 0.24,
+          "rtfx": 4.17,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 249,
+            "mean": 18.647,
+            "p50": 17.258,
+            "p95": 26.027,
+            "p99": 28.601,
+            "max": 36.41
+          },
+          "step_encoder_ms": {
+            "count": 249,
+            "mean": 17.99,
+            "p50": 16.686,
+            "p95": 25.226,
+            "p99": 27.676,
+            "max": 34.572
+          },
+          "step_decode_ms": {
+            "count": 249,
+            "mean": 0.657,
+            "p50": 0.33,
+            "p95": 1.915,
+            "p99": 2.505,
+            "max": 3.063
+          },
+          "block_feed_ms": {
+            "count": 2000,
+            "mean": 2.381,
+            "p50": 0.009,
+            "p95": 17.839,
+            "p99": 25.486,
+            "max": 35.103
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+          "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more.",
+          "name": "youtube_capture",
+          "trials": 3,
+          "trial_rtfx_values": [
+            4.17,
+            4.17,
+            4.19
+          ],
+          "median_rtfx": 4.17,
+          "pass2_sync_ms": 879.04,
+          "pass1_vs_pass2": {
+            "wer": 0.0,
+            "cer": 0.0,
+            "word_edits": 0,
+            "ref_words": 53,
+            "hyp_words": 53
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 126.0,
+        "wall_time_s": 126.0444,
+        "rtf": 1.0004,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 1574,
+          "mean": 19.825,
+          "p50": 18.894,
+          "p95": 28.578,
+          "p99": 35.466,
+          "max": 43.582
+        },
+        "step_encoder_ms": {
+          "count": 1574,
+          "mean": 19.093,
+          "p50": 18.162,
+          "p95": 27.711,
+          "p99": 34.992,
+          "max": 41.199
+        },
+        "step_decode_ms": {
+          "count": 1574,
+          "mean": 0.731,
+          "p50": 0.403,
+          "p95": 2.032,
+          "p99": 2.7,
+          "max": 3.448
+        },
+        "block_feed_ms": {
+          "count": 12600,
+          "mean": 2.655,
+          "p50": 0.034,
+          "p95": 19.747,
+          "p99": 26.068,
+          "max": 38.347
+        },
+        "refiner_submitted": 7,
+        "refiner_completed": 7,
+        "refiner_nonempty": 6,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 7,
+          "mean": 823.831,
+          "p50": 799.511,
+          "p95": 1082.86,
+          "p99": 1085.263,
+          "max": 1085.864
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+        "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more.",
+        "repeats": 6
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Fast - Clean (Cohere-Nano)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Fast - Clean (Cohere-Nano)",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.55,
+        "refiner_enabled": true,
+        "refiner_model": "cohere-nano",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "cohere-nano",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.741,
+        "speaker": 0.412,
+        "refiner": 1.89,
+        "total": 5.043
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2859.0,
+        "peak_vram_mib": 8924.0,
+        "vram_delta_mib": 6065.0,
+        "vram_total_mib": 16303.0,
+        "samples": 1367,
+        "avg_vram_mib": 8362.9,
+        "peak_gpu_util_pct": 51.0,
+        "avg_gpu_util_pct": 21.0,
+        "peak_power_w": 147.0,
+        "avg_power_w": 83.5
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 20.0,
+          "wall_time_s": 5.1834,
+          "rtf": 0.2592,
+          "rtfx": 3.86,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 249,
+            "mean": 20.095,
+            "p50": 18.267,
+            "p95": 29.211,
+            "p99": 32.79,
+            "max": 50.771
+          },
+          "step_encoder_ms": {
+            "count": 249,
+            "mean": 19.358,
+            "p50": 17.417,
+            "p95": 28.526,
+            "p99": 30.996,
+            "max": 50.334
+          },
+          "step_decode_ms": {
+            "count": 249,
+            "mean": 0.737,
+            "p50": 0.385,
+            "p95": 2.264,
+            "p99": 2.982,
+            "max": 4.09
+          },
+          "block_feed_ms": {
+            "count": 2000,
+            "mean": 2.568,
+            "p50": 0.012,
+            "p95": 19.118,
+            "p99": 28.072,
+            "max": 50.886
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+          "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more.",
+          "name": "youtube_capture",
+          "trials": 3,
+          "trial_rtfx_values": [
+            3.82,
+            3.89,
+            3.86
+          ],
+          "median_rtfx": 3.86,
+          "pass2_sync_ms": 398.34,
+          "pass1_vs_pass2": {
+            "wer": 0.0,
+            "cer": 0.0,
+            "word_edits": 0,
+            "ref_words": 53,
+            "hyp_words": 53
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 126.0,
+        "wall_time_s": 126.0376,
+        "rtf": 1.0003,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 1574,
+          "mean": 20.234,
+          "p50": 19.216,
+          "p95": 30.058,
+          "p99": 38.061,
+          "max": 53.731
+        },
+        "step_encoder_ms": {
+          "count": 1574,
+          "mean": 19.487,
+          "p50": 18.476,
+          "p95": 29.28,
+          "p99": 37.614,
+          "max": 53.034
+        },
+        "step_decode_ms": {
+          "count": 1574,
+          "mean": 0.747,
+          "p50": 0.418,
+          "p95": 2.17,
+          "p99": 2.746,
+          "max": 4.103
+        },
+        "block_feed_ms": {
+          "count": 12600,
+          "mean": 2.716,
+          "p50": 0.038,
+          "p95": 20.127,
+          "p99": 25.0,
+          "max": 54.218
+        },
+        "refiner_submitted": 7,
+        "refiner_completed": 7,
+        "refiner_nonempty": 6,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 7,
+          "mean": 405.485,
+          "p50": 467.617,
+          "p95": 515.807,
+          "p99": 519.513,
+          "max": 520.44
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+        "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more.",
+        "repeats": 6
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Max Accuracy (Canary-1B-v2)",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Max Accuracy (Canary-1B-v2)",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.55,
+        "refiner_enabled": true,
+        "refiner_model": "canary-1b",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "canary-1b",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.718,
+        "speaker": 0.383,
+        "refiner": 4.499,
+        "total": 7.6
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2701.0,
+        "peak_vram_mib": 12808.0,
+        "vram_delta_mib": 10107.0,
+        "vram_total_mib": 16303.0,
+        "samples": 1395,
+        "avg_vram_mib": 11495.6,
+        "peak_gpu_util_pct": 60.0,
+        "avg_gpu_util_pct": 21.4,
+        "peak_power_w": 145.7,
+        "avg_power_w": 82.9
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 20.0,
+          "wall_time_s": 5.1972,
+          "rtf": 0.2599,
+          "rtfx": 3.85,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 249,
+            "mean": 20.144,
+            "p50": 18.06,
+            "p95": 30.223,
+            "p99": 33.821,
+            "max": 39.313
+          },
+          "step_encoder_ms": {
+            "count": 249,
+            "mean": 19.408,
+            "p50": 17.422,
+            "p95": 28.66,
+            "p99": 32.404,
+            "max": 37.086
+          },
+          "step_decode_ms": {
+            "count": 249,
+            "mean": 0.736,
+            "p50": 0.394,
+            "p95": 2.282,
+            "p99": 3.236,
+            "max": 5.097
+          },
+          "block_feed_ms": {
+            "count": 2000,
+            "mean": 2.578,
+            "p50": 0.013,
+            "p95": 19.063,
+            "p99": 28.686,
+            "max": 36.902
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+          "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more...",
+          "name": "youtube_capture",
+          "trials": 3,
+          "trial_rtfx_values": [
+            3.95,
+            3.76,
+            3.85
+          ],
+          "median_rtfx": 3.85,
+          "pass2_sync_ms": 607.23,
+          "pass1_vs_pass2": {
+            "wer": 0.0,
+            "cer": 0.0,
+            "word_edits": 0,
+            "ref_words": 53,
+            "hyp_words": 53
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 126.0,
+        "wall_time_s": 126.0392,
+        "rtf": 1.0003,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 1574,
+          "mean": 20.46,
+          "p50": 19.497,
+          "p95": 29.658,
+          "p99": 36.412,
+          "max": 54.157
+        },
+        "step_encoder_ms": {
+          "count": 1574,
+          "mean": 19.712,
+          "p50": 18.769,
+          "p95": 28.746,
+          "p99": 35.926,
+          "max": 53.814
+        },
+        "step_decode_ms": {
+          "count": 1574,
+          "mean": 0.748,
+          "p50": 0.419,
+          "p95": 2.172,
+          "p99": 2.726,
+          "max": 4.396
+        },
+        "block_feed_ms": {
+          "count": 12600,
+          "mean": 2.747,
+          "p50": 0.039,
+          "p95": 20.426,
+          "p99": 26.587,
+          "max": 54.585
+        },
+        "refiner_submitted": 7,
+        "refiner_completed": 7,
+        "refiner_nonempty": 7,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 7,
+          "mean": 511.142,
+          "p50": 570.467,
+          "p95": 627.133,
+          "p99": 631.186,
+          "max": 632.2
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+        "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, just before he went to Turkey. So that is now going to put more. Thank you. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind, the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more. In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the President and Secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey. So that is now going to put more pressure on them.",
+        "repeats": 6
+      },
+      "ort_profile_files": []
+    },
+    {
+      "variant_name": "preset: Fast - High Accuracy",
+      "status": "ok",
+      "config_summary": {
+        "model_preset": "Fast - High Accuracy",
+        "provider": "cuda",
+        "step_chunks": 1,
+        "right_frames": 8,
+        "capture_block_ms": 10,
+        "use_agc": true,
+        "speaker_id_enabled": true,
+        "speaker_model": "resnet293",
+        "speaker_use_vad": true,
+        "speaker_threshold": 0.55,
+        "refiner_enabled": true,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": true
+      },
+      "active_runtime": {
+        "encoder_ep": "CUDAExecutionProvider",
+        "speaker_ep": "CUDAExecutionProvider",
+        "speaker_model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+        "refiner_ep": "CUDAExecutionProvider",
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "fp32"
+      },
+      "load_times_s": {
+        "encoder": 2.652,
+        "speaker": 0.473,
+        "refiner": 3.011,
+        "total": 6.136
+      },
+      "gpu_telemetry": {
+        "gpu_name": "NVIDIA GeForce RTX 5080",
+        "baseline_vram_mib": 2638.0,
+        "peak_vram_mib": 9195.0,
+        "vram_delta_mib": 6557.0,
+        "vram_total_mib": 16303.0,
+        "samples": 1376,
+        "avg_vram_mib": 8697.0,
+        "peak_gpu_util_pct": 51.0,
+        "avg_gpu_util_pct": 20.8,
+        "peak_power_w": 146.4,
+        "avg_power_w": 83.0
+      },
+      "silence_gate": {
+        "duration_s": 5.0,
+        "words_emitted": 0,
+        "text": "",
+        "passed": true
+      },
+      "burst_results": [
+        {
+          "audio_duration_s": 20.0,
+          "wall_time_s": 5.2424,
+          "rtf": 0.2621,
+          "rtfx": 3.82,
+          "step_budget_ms": 80.0,
+          "step_overruns": 0,
+          "step_overrun_pct": 0.0,
+          "step_total_ms": {
+            "count": 249,
+            "mean": 20.318,
+            "p50": 18.365,
+            "p95": 29.474,
+            "p99": 34.227,
+            "max": 40.745
+          },
+          "step_encoder_ms": {
+            "count": 249,
+            "mean": 19.584,
+            "p50": 17.643,
+            "p95": 28.493,
+            "p99": 31.418,
+            "max": 38.302
+          },
+          "step_decode_ms": {
+            "count": 249,
+            "mean": 0.734,
+            "p50": 0.401,
+            "p95": 2.183,
+            "p99": 2.944,
+            "max": 3.602
+          },
+          "block_feed_ms": {
+            "count": 2000,
+            "mean": 2.6,
+            "p50": 0.012,
+            "p95": 18.962,
+            "p99": 28.771,
+            "max": 37.401
+          },
+          "refiner_submitted": 0,
+          "refiner_completed": 0,
+          "refiner_nonempty": 0,
+          "refiner_errors": 0,
+          "refiner_drops": 0,
+          "refiner_drain_timed_out": false,
+          "refiner_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0
+          },
+          "speakers_detected": [
+            "Speaker 1"
+          ],
+          "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+          "pass2_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the President and Secretary Bessant re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more than the first time.",
+          "name": "youtube_capture",
+          "trials": 3,
+          "trial_rtfx_values": [
+            3.82,
+            3.73,
+            3.87
+          ],
+          "median_rtfx": 3.82,
+          "pass2_sync_ms": 127.18,
+          "pass1_vs_pass2": {
+            "wer": 0.1833,
+            "cer": 0.1173,
+            "word_edits": 11,
+            "ref_words": 60,
+            "hyp_words": 53
+          }
+        }
+      ],
+      "realtime_contention": {
+        "audio_duration_s": 126.0,
+        "wall_time_s": 126.0432,
+        "rtf": 1.0003,
+        "rtfx": 1.0,
+        "step_budget_ms": 80.0,
+        "step_overruns": 0,
+        "step_overrun_pct": 0.0,
+        "step_total_ms": {
+          "count": 1574,
+          "mean": 20.114,
+          "p50": 19.457,
+          "p95": 28.412,
+          "p99": 32.414,
+          "max": 42.459
+        },
+        "step_encoder_ms": {
+          "count": 1574,
+          "mean": 19.36,
+          "p50": 18.781,
+          "p95": 27.895,
+          "p99": 31.287,
+          "max": 39.491
+        },
+        "step_decode_ms": {
+          "count": 1574,
+          "mean": 0.754,
+          "p50": 0.425,
+          "p95": 2.226,
+          "p99": 2.902,
+          "max": 3.686
+        },
+        "block_feed_ms": {
+          "count": 12600,
+          "mean": 2.695,
+          "p50": 0.035,
+          "p95": 20.378,
+          "p99": 24.486,
+          "max": 39.405
+        },
+        "refiner_submitted": 7,
+        "refiner_completed": 7,
+        "refiner_nonempty": 7,
+        "refiner_errors": 0,
+        "refiner_drops": 0,
+        "refiner_drain_timed_out": false,
+        "refiner_ms": {
+          "count": 7,
+          "mean": 109.368,
+          "p50": 109.445,
+          "p95": 139.003,
+          "p99": 140.635,
+          "max": 141.043
+        },
+        "speakers_detected": [
+          "Speaker 1"
+        ],
+        "pass1_text": "In terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more in terms of the Iran conflict, I think what we're going to see is increasing economic pressure on them. Bear in mind the president and secretary Besant revoked that waiver that they had to sell oil earlier this week, right before he went to Turkey, so that is now going to put more",
+        "pass2_text": "In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the president and secretary bescent re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the president and secretary bescent re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more Mm-hmm. In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the president and secretary bescent re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the president and secretary bescent re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the president and secretary bescent re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more In terms of of the Iran conflict, I think what we're gonna see is increasing economic pressure on them. Bear in mind the President and Secretary Bessant re uh revoked that waiver that they had to uh to sell oil earlier this week, right before he went to Turkey. So that is now gonna put more",
+        "repeats": 6
+      },
+      "ort_profile_files": []
+    }
+  ]
+}

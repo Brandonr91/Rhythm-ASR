@@ -1,0 +1,352 @@
+"""Persistent JSON configuration and visual presets for Parakeet ASR OLED Overlay."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+
+
+@dataclass
+class OverlayConfig:
+    # Appearance (5K2K OLED defaults: transparent background, soft off-white, pure black outline)
+    font_family: str = "Segoe UI"
+    font_size: int = 36
+    bold: bool = True
+    italic: bool = False
+    uppercase: bool = False
+    text_color: str = "#FFEAEAEA"
+    text_opacity: int = 100           # 30..100 percent
+    outline_color: str = "#FF000000"
+    outline_width: float = 2.0
+    shadow_color: str = "#B4000000"
+    shadow_offset: float = 1.5
+    shadow_softness: float = 3.0
+    background: str = "none"          # none | line | block
+    background_color: str = "#FF0E0E12"
+    bg_opacity: int = 60              # 0..100 percent (used when background != none)
+    padding_x: int = 14
+    padding_y: int = 4
+    corner_radius: int = 8
+    line_spacing: float = 1.15
+    align: str = "center"             # left | center | right
+
+    # Layout, flow & formatting
+    max_lines: int = 3
+    max_chars: int = 56
+    width: int = 960
+    flow_mode: str = "rollup"         # rollup | pop
+    animate_rollup: bool = True
+    fade_ms: int = 180                # 0..600 ms fade-out when clearing
+    clear_after_s: float = 5.0
+    sentence_breaks: bool = True
+    hide_fillers: bool = True
+    smart_formatting: bool = True
+    collapse_stutters: bool = True
+    x: int | None = None
+    y: int | None = None
+    locked: bool = False
+    visible: bool = True
+
+    # Transcript utilities
+    transcript_logging_enabled: bool = True
+    transcript_autosave: bool = False
+    transcript_dir: str = ""          # "" = <project>/transcripts
+    copy_lines_count: int = 10
+
+    # Speaker identification (ReDimNet2-B6 / WeSpeaker ResNet293-LM / CAM++ ONNX + Silero VAD)
+    speaker_id_enabled: bool = True
+    speaker_show_on_overlay: bool = True
+    speaker_colors_enabled: bool = True
+    speaker_threshold: float = 0.52   # cosine similarity threshold (0.35..0.80)
+    speaker_max_count: int = 8        # 2..12
+    speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | resnet293 (GPU) | campplus (CPU)
+    speaker_use_vad: bool = True
+
+    # Accuracy & low-latency Pro options
+    model_preset: str = "Best · Cohere 2B (Multi)"
+    step_chunks: int = 1              # 1=80ms Ultra-Fast | 2=160ms Fast | 3=240ms Balanced
+    right_frames: int = 8             # 8=80ms Fast | 16=160ms Standard (aligned multiple of 8)
+    capture_block_ms: int = 10        # 5 | 10 | 25 ms WASAPI capture block size
+    use_agc: bool = True              # smooth RMS audio leveler
+    custom_vocab: str = ""            # newline-separated "heard => Replacement" rules
+    refiner_enabled: bool = True      # 2nd-pass offline GPU polish
+    refiner_model: str = "tdt-v3"     # cohere-2b | cohere-nano | tdt-v2 | tdt-v3 | canary-1b
+    refiner_precision: str = "fp32"   # fp32 | q4f16 | int8
+    overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
+
+    # Engine & audio
+    ui_theme: str = "Dark"            # Dark | OLED | Light (iOS 27.3 stylized menu)
+    provider: str = "cuda"            # cuda | cpu
+    device: str = ""                  # "" = Windows default output loopback
+    autostart_live: bool = True
+
+
+LOOK_PRESETS: dict[str, dict] = {
+    "OLED Soft White": {
+        "font_family": "Segoe UI",
+        "font_size": 36,
+        "bold": True,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFEAEAEA",
+        "text_opacity": 100,
+        "outline_color": "#FF000000",
+        "outline_width": 2.0,
+        "shadow_color": "#B4000000",
+        "shadow_offset": 1.5,
+        "shadow_softness": 3.0,
+        "background": "none",
+        "line_spacing": 1.15,
+    },
+    "Pure White": {
+        "font_family": "Segoe UI",
+        "font_size": 38,
+        "bold": True,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFFFFFFF",
+        "text_opacity": 100,
+        "outline_color": "#FF000000",
+        "outline_width": 2.5,
+        "shadow_color": "#B4000000",
+        "shadow_offset": 2.0,
+        "shadow_softness": 3.5,
+        "background": "none",
+    },
+    "Classic Yellow": {
+        "font_family": "Segoe UI",
+        "font_size": 38,
+        "bold": True,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFFFE14D",
+        "text_opacity": 100,
+        "outline_color": "#FF000000",
+        "outline_width": 2.5,
+        "shadow_color": "#B4000000",
+        "shadow_offset": 1.5,
+        "shadow_softness": 2.5,
+        "background": "none",
+    },
+    "Soft Box": {
+        "font_family": "Segoe UI",
+        "font_size": 36,
+        "bold": False,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFEAEAEA",
+        "text_opacity": 100,
+        "outline_width": 0.0,
+        "shadow_offset": 1.0,
+        "shadow_softness": 2.5,
+        "background": "block",
+        "background_color": "#FF0E0E12",
+        "bg_opacity": 55,
+        "corner_radius": 12,
+    },
+    "Cinema Serif": {
+        "font_family": "Georgia",
+        "font_size": 40,
+        "bold": False,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFF5F1E6",
+        "text_opacity": 100,
+        "outline_color": "#FF000000",
+        "outline_width": 1.8,
+        "shadow_color": "#B4000000",
+        "shadow_offset": 2.5,
+        "shadow_softness": 5.0,
+        "background": "none",
+    },
+    "High Contrast": {
+        "font_family": "Segoe UI",
+        "font_size": 42,
+        "bold": True,
+        "italic": False,
+        "uppercase": False,
+        "text_color": "#FFFFFF00",
+        "text_opacity": 100,
+        "outline_width": 0.0,
+        "shadow_offset": 0.0,
+        "shadow_softness": 0.0,
+        "background": "line",
+        "background_color": "#FF000000",
+        "bg_opacity": 95,
+        "corner_radius": 4,
+    },
+}
+
+
+def apply_look_preset(cfg: OverlayConfig, preset_name: str) -> bool:
+    preset = LOOK_PRESETS.get(preset_name)
+    if not preset:
+        return False
+    for k, v in preset.items():
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
+    return True
+
+
+MODEL_PRESETS: dict[str, dict] = {
+    "Best · Cohere 2B (Multi)": {
+        "model_preset": "Best · Cohere 2B (Multi)",
+        "provider": "cuda",
+        "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
+        "right_frames": 8,              # 80 ms Fast lookahead
+        "capture_block_ms": 10,         # 10 ms native WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_use_vad": True,
+        "refiner_enabled": True,
+        "refiner_model": "cohere-2b",   # Cohere Transcribe 2 (2B Q4F16, Clean Mode)
+        "refiner_precision": "q4f16",
+        "overlay_polish_enabled": True,
+    },
+    "Fast · Cohere Nano (Multi)": {
+        "model_preset": "Fast · Cohere Nano (Multi)",
+        "provider": "cuda",
+        "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
+        "right_frames": 8,              # 80 ms Fast lookahead
+        "capture_block_ms": 10,         # 10 ms native WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_use_vad": True,
+        "refiner_enabled": True,
+        "refiner_model": "cohere-nano", # Cohere Transcribe 2 Nano (450M FP32, Clean Mode)
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": True,
+    },
+    "Verbatim · TDT v3 FP32 (Multi)": {
+        "model_preset": "Verbatim · TDT v3 FP32 (Multi)",
+        "provider": "cuda",
+        "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
+        "right_frames": 8,              # 80 ms Fast lookahead
+        "capture_block_ms": 10,         # 10 ms native WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_use_vad": True,
+        "refiner_enabled": True,
+        "refiner_model": "tdt-v3",      # Full FP32 Parakeet TDT 0.6B v3 on CUDA (~43 ms)
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": True,
+    },
+    "Balanced · TDT v3 INT8 (Multi)": {
+        "model_preset": "Balanced · TDT v3 INT8 (Multi)",
+        "provider": "cuda",
+        "step_chunks": 2,               # 160 ms Fast GPU step
+        "right_frames": 16,             # 160 ms Standard lookahead
+        "capture_block_ms": 25,         # 25 ms relaxed WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_use_vad": True,
+        "refiner_enabled": True,
+        "refiner_model": "tdt-v3",      # Compact int8 Parakeet TDT 0.6B v3
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": True,
+    },
+    "Alt · Canary 1B v2 (Multi)": {
+        "model_preset": "Alt · Canary 1B v2 (Multi)",
+        "provider": "cuda",
+        "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
+        "right_frames": 8,              # 80 ms Fast lookahead
+        "capture_block_ms": 10,         # 10 ms native WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_use_vad": True,
+        "refiner_enabled": True,
+        "refiner_model": "canary-1b",   # NVIDIA Canary-1B-v2 (1.0B FP32 on CUDA)
+        "refiner_precision": "fp32",
+        "overlay_polish_enabled": True,
+    },
+    "Instant · Live Only (EN)": {
+        "model_preset": "Instant · Live Only (EN)",
+        "provider": "cuda",
+        "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
+        "right_frames": 8,              # 80 ms Fast lookahead
+        "capture_block_ms": 5,          # 5 ms minimum WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "redimnet2_b6",
+        "speaker_use_vad": True,
+        "refiner_enabled": False,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": False,
+    },
+    "Eco · Low VRAM (EN)": {
+        "model_preset": "Eco · Low VRAM (EN)",
+        "provider": "cuda",
+        "step_chunks": 3,               # 240 ms Balanced GPU step
+        "right_frames": 16,             # 160 ms Standard lookahead
+        "capture_block_ms": 25,         # 25 ms relaxed WASAPI block
+        "use_agc": True,
+        "speaker_id_enabled": True,
+        "speaker_model": "campplus",    # CAM++ on CPU (0 extra VRAM)
+        "speaker_use_vad": True,
+        "refiner_enabled": False,
+        "refiner_model": "tdt-v3",
+        "refiner_precision": "int8",
+        "overlay_polish_enabled": False,
+    },
+}
+
+
+LEGACY_PRESET_ALIASES: dict[str, str] = {
+    "Max Accuracy (Cohere-2B)": "Best · Cohere 2B (Multi)",
+    "Max Accuracy (Cohere-2B, Multi)": "Best · Cohere 2B (Multi)",
+    "Fast - Clean (Cohere-Nano)": "Fast · Cohere Nano (Multi)",
+    "Fast - Clean (Cohere-Nano, Multi)": "Fast · Cohere Nano (Multi)",
+    "Fast - High Accuracy": "Verbatim · TDT v3 FP32 (Multi)",
+    "Fast - High Accuracy (Multi)": "Verbatim · TDT v3 FP32 (Multi)",
+    "Fast - Accurate": "Balanced · TDT v3 INT8 (Multi)",
+    "Fast - Accurate (Multi)": "Balanced · TDT v3 INT8 (Multi)",
+    "Max Accuracy (Canary-1B-v2)": "Alt · Canary 1B v2 (Multi)",
+    "Max Accuracy (Canary-1B-v2, Multi)": "Alt · Canary 1B v2 (Multi)",
+    "Ultra-Low Latency (No Refiner)": "Instant · Live Only (EN)",
+    "Light (Low VRAM)": "Eco · Low VRAM (EN)",
+}
+
+
+def normalize_model_preset(name: str) -> str:
+    return LEGACY_PRESET_ALIASES.get(name, name)
+
+
+def apply_model_preset(cfg: OverlayConfig, preset_name: str) -> bool:
+    preset = MODEL_PRESETS.get(normalize_model_preset(preset_name))
+    if not preset:
+        return False
+    for k, v in preset.items():
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
+    return True
+
+
+def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
+    if not path.is_file():
+        return OverlayConfig()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return OverlayConfig()
+        valid = {f.name for f in fields(OverlayConfig)}
+        filtered = {k: v for k, v in raw.items() if k in valid}
+        if isinstance(filtered.get("model_preset"), str):
+            filtered["model_preset"] = normalize_model_preset(filtered["model_preset"])
+        return OverlayConfig(**filtered)
+    except Exception:
+        return OverlayConfig()
+
+
+def save_config(cfg: OverlayConfig, path: Path = CONFIG_PATH) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(asdict(cfg), indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)

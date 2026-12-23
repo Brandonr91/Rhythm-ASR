@@ -1,0 +1,11 @@
+# Standalone Parakeet-unified 0.6B streaming ASR on NVIDIA CUDA (onnxruntime-gpu)
+# Target: Windows x64, Python 3.13, NVIDIA RTX 5080 (Blackwell) / CUDA 12 + cuDNN 9
+onnxruntime-gpu[cuda,cudnn]==1.23.2
+nvidia-cudnn-cu12==9.10.2.21
+onnx-asr==0.12.0
+soxr==1.1.0
+numpy
+soundfile
+PySide6-Essentials==6.12.0
+PyAudioWPatch
+huggingface-hub
