@@ -178,6 +178,39 @@ def format_word(
     return w
 
 
+def _collapse_phrase_stutters(words: list[str]) -> list[str]:
+    """Collapse immediate 2-to-3 word phrase stutters (e.g. "I don't think I don't think")."""
+    if len(words) < 4:
+        return words
+    out: list[str] = []
+    i = 0
+    n = len(words)
+    while i < n:
+        collapsed = False
+        for k in (3, 2):
+            if i + 2 * k <= n:
+                a = words[i : i + k]
+                b = words[i + k : i + 2 * k]
+                if any(_SENTENCE_END.search(w) for w in a):
+                    continue
+                ka = [_norm_key(w) for w in a]
+                kb = [_norm_key(w) for w in b]
+                if all(ka) and ka == kb:
+                    # Keep the second occurrence (preserves trailing punctuation on b[-1]),
+                    # restoring leading capitalization if a[0] started a sentence.
+                    kept = list(b)
+                    if a[0] and a[0][0].isupper():
+                        kept[0] = _capitalize_first_alpha(kept[0])
+                    out.extend(kept)
+                    i += 2 * k
+                    collapsed = True
+                    break
+        if not collapsed:
+            out.append(words[i])
+            i += 1
+    return out
+
+
 def format_polished_words(
     text: str,
     cfg: OverlayConfig,
@@ -198,6 +231,8 @@ def format_polished_words(
             continue
         cleaned_words.append(cleaned)
         cur_prev = cleaned
+    if cfg.collapse_stutters and len(cleaned_words) >= 4:
+        cleaned_words = _collapse_phrase_stutters(cleaned_words)
     return cleaned_words
 
 

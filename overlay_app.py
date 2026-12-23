@@ -315,7 +315,7 @@ class CaptureWorker(QObject):
     state_changed = Signal(str, str)         # off | loading | live | error, detail
 
     MAX_UTTERANCE_SAMPLES = 18 * SAMPLE_RATE
-    PRE_ROLL_S = 0.35
+    PRE_ROLL_S = 0.22
 
     @staticmethod
     def trim_refiner_silence(

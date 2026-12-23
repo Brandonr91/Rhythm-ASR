@@ -1645,6 +1645,20 @@ class SpeakerDiarizer:
 
             session_guest_count = sum(1 for p in self._profiles if not p.saved)
             if session_guest_count < self.max_speakers:
+                # Deadband guard: scores within 0.05 below threshold (e.g. 0.47..0.52 at 0.52)
+                # are almost always expressive-voice dips of an existing speaker, not a new person.
+                new_deadband = self.threshold - 0.05
+                if best_sim >= new_deadband:
+                    if not self._active_id:
+                        best_prof.seen_in_session = True
+                        self._active_id = best_prof.speaker_id
+                        self._pending_id = ""
+                        self._pending_hits = 0
+                        _record("match")
+                    else:
+                        _record("hold")
+                    return self._active_id, []
+
                 # Phantom-speaker guard: require 2 consecutive hits in live Pass 1,
                 # or a long strongly-dissimilar Pass 2 utterance (best_sim < threshold - 0.12),
                 # or allow immediate Speaker 1 when no speaker has been seen yet this session.
@@ -1666,12 +1680,6 @@ class SpeakerDiarizer:
                     self._pending_id = ""
                     self._pending_hits = 0
                     _record("new")
-                    return self._active_id, []
-
-                # Guard against spawning a ghost speaker on a short (<1.6s) borderline-similarity
-                # live window (e.g. 0.495 vs 0.52 threshold on a 1.27s breathy clip).
-                if (not allow_instant_new) and speech_s < 1.6 and best_sim >= (self.threshold - 0.035):
-                    _record("hold")
                     return self._active_id, []
 
                 if self._pending_id == "__new__":

@@ -150,8 +150,15 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
         else:
             hist[">=0.65"] += 1
 
-    # Resource drift
+    # Resource drift (steady-state starts at t >= 45 s so initial background model load doesn't skew drift)
     rss_vals = [v for r in resources if (v := _safe_float(r.get("rss_mb"))) is not None]
+    rss_steady = [
+        v for r in resources
+        if (ts := _safe_float(r.get("t_s"))) is not None and ts >= 45.0
+        and (v := _safe_float(r.get("rss_mb"))) is not None
+    ]
+    if not rss_steady and len(rss_vals) >= 2:
+        rss_steady = rss_vals[1:]
     vram_vals = [v for r in resources if (v := _safe_float(r.get("vram_used_mb"))) is not None]
     gpu_utils = [v for r in resources if (v := _safe_float(r.get("gpu_util_pct"))) is not None]
     gc_objs = [_safe_int(r.get("gc_objects"), -1) for r in resources if r.get("gc_objects") is not None]
@@ -198,6 +205,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
         "resources": {
             "samples": len(resources),
             "rss_start_mb": rss_vals[0] if rss_vals else None,
+            "rss_steady_start_mb": rss_steady[0] if rss_steady else (rss_vals[0] if rss_vals else None),
             "rss_end_mb": rss_vals[-1] if rss_vals else None,
             "rss_peak_mb": max(rss_vals) if rss_vals else None,
             "vram_start_mb": vram_vals[0] if vram_vals else None,
@@ -258,8 +266,15 @@ def format_scorecard(report: dict[str, Any]) -> str:
     res = report["resources"]
     lines.append("\n4. SYSTEM & GPU DRIFT")
     if res["samples"] > 0:
+        steady_s = res.get("rss_steady_start_mb")
+        steady_part = (
+            f" | steady={steady_s} -> {res['rss_end_mb']} MB"
+            if steady_s is not None and steady_s != res["rss_start_mb"]
+            else ""
+        )
         lines.append(
-            f"   RSS RAM: start={res['rss_start_mb']} MB -> end={res['rss_end_mb']} MB (peak={res['rss_peak_mb']} MB)"
+            f"   RSS RAM: start={res['rss_start_mb']} MB -> end={res['rss_end_mb']} MB "
+            f"(peak={res['rss_peak_mb']} MB{steady_part})"
         )
         lines.append(
             f"   GPU VRAM: start={res['vram_start_mb']} MB -> end={res['vram_end_mb']} MB "
@@ -281,8 +296,9 @@ def format_scorecard(report: dict[str, Any]) -> str:
     new_cnt = s["decisions"].get("new", 0)
     if s["merges"] >= 3 or (s["evals"] >= 20 and new_cnt > 0 and s["merges"] / max(1, new_cnt) >= 0.4):
         hints.append("High speaker split + auto-merge rate: consider lowering speaker_threshold by 0.02-0.04 or raising min new-speaker duration.")
-    if res["rss_start_mb"] and res["rss_end_mb"] and (res["rss_end_mb"] - res["rss_start_mb"]) > 300:
-        hints.append(f"RSS RAM grew by {res['rss_end_mb'] - res['rss_start_mb']:.0f} MB during session: inspect buffer retention.")
+    rss_base = res.get("rss_steady_start_mb") or res["rss_start_mb"]
+    if rss_base and res["rss_end_mb"] and (res["rss_end_mb"] - rss_base) > 300:
+        hints.append(f"Steady-state RSS RAM grew by {res['rss_end_mb'] - rss_base:.0f} MB during session: inspect buffer retention.")
     if hints:
         lines.append("\n5. DATA-DRIVEN TUNING HINTS")
         for h in hints:
