@@ -606,6 +606,7 @@ class SpeakerDiarizer:
         self._eval_pending: tuple[np.ndarray, np.ndarray, bool, int] | None = None
         self._utt_q: deque[tuple[int, np.ndarray, int]] = deque(maxlen=8)
         self._eval_gen: int = 0
+        self._load_gen: int = 0
         self._eval_thread: threading.Thread | None = None
         self.on_telemetry: Callable[[str, dict], None] | None = None
         self._pending_merge_telemetry: list[dict] = []
@@ -695,6 +696,8 @@ class SpeakerDiarizer:
         configure_cuda_dlls()
         import onnxruntime as ort
 
+        with self._lock:
+            load_gen = self._load_gen
         t0 = time.perf_counter()
         if want_gpu:
             ort.preload_dlls()
@@ -733,6 +736,13 @@ class SpeakerDiarizer:
                 seg_ok = False
 
         with self._sess_lock:
+            with self._lock:
+                stale = load_gen != self._load_gen
+            if stale:
+                if seg_ok:
+                    self.segmenter.unload()
+                logger.info("Discarded stale speaker model load (%s)", target_path.name)
+                return 0.0
             self._sess = sess
             self.active_provider = active_prov
             self.active_model_name = target_path.name
@@ -883,6 +893,7 @@ class SpeakerDiarizer:
         """Stop async eval worker and explicitly release speaker, VAD & segmentation ONNX sessions."""
         with self._lock:
             self._eval_gen += 1
+            self._load_gen += 1
         self._stop_eval_worker()
         with self._sess_lock:
             with self._vad_lock:

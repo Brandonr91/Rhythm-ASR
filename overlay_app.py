@@ -22,7 +22,6 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -490,17 +489,41 @@ class CaptureWorker(QObject):
             if self.cfg.provider == "cuda":
                 import onnxruntime as ort
                 ort.preload_dlls()
+            sp_ready = False
+            sp_load_failed = False
+            sp_load_done = threading.Event()
+            sp_load_ok: list[bool] = [False]
+            sp_load_thread: threading.Thread | None = None
             if self.cfg.speaker_id_enabled:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_eng = pool.submit(self._ensure_engine)
-                    fut_sp = pool.submit(self._ensure_diarizer)
-                    engine = fut_eng.result()
-                    sp_ready = fut_sp.result()
+                if self.diarizer.is_loaded:
+                    sp_ready = self._ensure_diarizer()
+                    sp_load_ok[0] = sp_ready
+                    sp_load_failed = not sp_ready
+                    sp_load_done.set()
+                else:
+                    def _bg_load_sp() -> None:
+                        try:
+                            if not self._stop_evt.is_set():
+                                sp_load_ok[0] = self._ensure_diarizer()
+                        finally:
+                            sp_load_done.set()
+
+                    sp_load_thread = threading.Thread(
+                        target=_bg_load_sp,
+                        daemon=True,
+                        name="parakeet-speaker-loader",
+                    )
+                    sp_load_thread.start()
             else:
-                engine = self._ensure_engine()
-                sp_ready = False
+                sp_load_done.set()
+
+            engine = self._ensure_engine()
             if self._stop_evt.is_set():
                 return
+            if sp_load_thread is not None and sp_load_done.is_set():
+                sp_ready = sp_load_ok[0]
+                sp_load_failed = not sp_ready
+                sp_load_thread = None
 
             with pyaudio.PyAudio() as p:
                 wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
@@ -605,14 +628,31 @@ class CaptureWorker(QObject):
 
                         speaker_id = ""
                         if self.cfg.speaker_id_enabled:
-                            if not sp_ready:
-                                sp_ready = self._ensure_diarizer()
+                            if not sp_ready and not sp_load_failed:
+                                if sp_load_thread is not None:
+                                    if sp_load_done.is_set():
+                                        sp_ready = sp_load_ok[0]
+                                        sp_load_failed = not sp_ready
+                                        sp_load_thread = None
+                                        if sp_ready:
+                                            sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
+                                            self._active_sp_tag = f" + {sp_short}"
+                                            self.speakers_changed.emit()
+                                            self.state_changed.emit(
+                                                "live",
+                                                f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{self._active_sp_tag})",
+                                            )
+                                else:
+                                    sp_ready = self._ensure_diarizer()
+                                    sp_load_failed = not sp_ready
                             if sp_ready:
                                 speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
                                 cur_count = len(self.diarizer.list_speakers())
                                 if cur_count != last_sp_count:
                                     last_sp_count = cur_count
                                     self.speakers_changed.emit()
+                        else:
+                            sp_load_failed = False
 
                         if action == "skip":
                             if telem_on:

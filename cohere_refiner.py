@@ -323,7 +323,10 @@ class CohereTranscribeOnnx:
         enc_sess = ort.InferenceSession(str(enc_path), opts, providers=providers)
         dec_sess = ort.InferenceSession(str(dec_path), opts, providers=providers)
         shrink_opts = None
-        if enc_sess.get_providers()[0] == "CUDAExecutionProvider":
+        if (
+            enc_sess.get_providers()[0] == "CUDAExecutionProvider"
+            and dec_sess.get_providers()[0] == "CUDAExecutionProvider"
+        ):
             try:
                 ro = ort.RunOptions()
                 ro.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
@@ -481,7 +484,10 @@ class CohereTranscribeOnnx:
             for _in_name, out_name, _h, _d, _dt in (*dec_specs, *enc_specs):
                 io_prefill.bind_output(out_name, "cuda", 0)
 
-            self._dec.run_with_iobinding(io_prefill)
+            if enc_run_opts is not None:
+                self._dec.run_with_iobinding(io_prefill, run_options=enc_run_opts)
+            else:
+                self._dec.run_with_iobinding(io_prefill)
             prefill_outs = io_prefill.get_outputs()
             logits = prefill_outs[0].numpy()
             next_id = int(np.argmax(logits[0, -1]))

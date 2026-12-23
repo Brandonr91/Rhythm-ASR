@@ -47,6 +47,7 @@ def dedupe_boundary_overlap(
     prev_text: str,
     new_text: str,
     max_overlap_words: int = 6,
+    allow_single_word: bool = True,
 ) -> str:
     """Strip overlapping prefix words repeated across a Pass 2 audio pre-roll boundary.
 
@@ -73,7 +74,9 @@ def dedupe_boundary_overlap(
         if k >= 2:
             strip_n = k
             break
-        # Single-word boundary overlap: only strip distinctive non-stop words
+        # Single-word boundary overlap: only strip distinctive non-stop words on same-speaker boundaries
+        if not allow_single_word:
+            continue
         tok = p_slice[0]
         if (
             len(tok) >= 5
@@ -89,7 +92,7 @@ def dedupe_boundary_overlap(
     if strip_n == 0 and len(prev_keys) >= 2 and len(prev_keys[-1]) >= 3:
         clipped = prev_keys[-1]
         prev_ended_sentence = bool(_SENTENCE_END.search(prev_words[-1]))
-        min_ctx = 2 if prev_ended_sentence else 1
+        min_ctx = 2 if (prev_ended_sentence or not allow_single_word) else 1
         max_ctx = min(max_overlap_words - 1, len(prev_keys) - 1, len(new_keys) - 1)
         for k in range(max_ctx, min_ctx - 1, -1):
             p_ctx = prev_keys[-(k + 1) : -1]
@@ -735,8 +738,12 @@ class TranscriptLogger:
                 or prev_rec.created_t <= 0.0
                 or (rec.created_t - prev_rec.created_t) <= 25.0
             )
-            if prev_rec.speaker == rec.speaker and within_turn:
-                cleaned = dedupe_boundary_overlap(prev_rec.text, cleaned)
+            if within_turn:
+                cleaned = dedupe_boundary_overlap(
+                    prev_rec.text,
+                    cleaned,
+                    allow_single_word=(prev_rec.speaker == rec.speaker),
+                )
         rec.text = cleaned
         rec.polished = True
         if self._should_write_disk(cfg) and self.session_file is not None:

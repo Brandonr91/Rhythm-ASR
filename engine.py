@@ -175,6 +175,19 @@ class ParakeetUnifiedEngine:
         warm_len = self.left + self.min_chunks * SUB + self.right_frames
         warm = np.zeros((1, 128, warm_len), dtype=np.float32)
         self.enc.run(None, {"audio_signal": warm, "length": np.array([warm_len], dtype=np.int64)})
+        # Warm full feed -> STFT -> encoder -> decoder -> joiner path to eliminate cold-start spike
+        self.reset()
+        prev_agc = self.use_agc
+        self.use_agc = False
+        try:
+            warm_samples = max(
+                int(SAMPLE_RATE * 0.25),
+                (self.min_chunks * SUB + self.right_frames + 1) * HOP + 512,
+            )
+            self.feed(np.zeros(warm_samples, dtype=np.float32), SAMPLE_RATE)
+        finally:
+            self.use_agc = prev_agc
+        self.reset()
 
         self._loaded = True
         return time.perf_counter() - t0
