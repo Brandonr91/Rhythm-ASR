@@ -59,6 +59,10 @@ class TranscriptRefiner:
         self._q: queue.Queue = queue.Queue(maxsize=8)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._gen: int = 0
+        self._prewarm_pending: bool = False
+        self.on_telemetry: Callable[[str, dict], None] | None = None
 
     def configure(
         self,
@@ -81,6 +85,9 @@ class TranscriptRefiner:
 
     def unload(self) -> None:
         """Stop worker thread, drain pending jobs, and release the ONNX refiner session."""
+        with self._lock:
+            self._gen += 1
+            self._prewarm_pending = False
         self.stop()
         while True:
             try:
@@ -88,15 +95,17 @@ class TranscriptRefiner:
             except queue.Empty:
                 break
         prev = f"{self.active_model}/{self.active_precision}" if self.active_model else ""
-        if self._model is not None and hasattr(self._model, "unload"):
+        with self._lock:
+            model = self._model
+            self._model = None
+            self.active_provider = ""
+            self.active_model = ""
+            self.active_precision = ""
+        if model is not None and hasattr(model, "unload"):
             try:
-                self._model.unload()  # type: ignore[union-attr]
+                model.unload()  # type: ignore[union-attr]
             except Exception:
                 pass
-        self._model = None
-        self.active_provider = ""
-        self.active_model = ""
-        self.active_precision = ""
         if prev:
             logger.info("Unloaded 2nd-pass refiner (%s)", prev)
 
@@ -164,9 +173,11 @@ class TranscriptRefiner:
     def is_available(self) -> bool:
         return self._resolve_target() is not None
 
-    def load(self) -> float:
-        if self._model is not None:
-            return 0.0
+    def load(self, expected_gen: int | None = None) -> float:
+        with self._lock:
+            if self._model is not None:
+                return 0.0
+            gen = self._gen if expected_gen is None else expected_gen
         target = self._resolve_target()
         if target is None:
             raise FileNotFoundError(
@@ -185,12 +196,36 @@ class TranscriptRefiner:
                 transcript_mode="clean",
             )
             runner.load()
+            with self._lock:
+                if self._stop_evt.is_set() or gen != self._gen:
+                    stale = True
+                else:
+                    stale = False
+            if stale:
+                try:
+                    runner.unload()
+                except Exception:
+                    pass
+                logger.info("Discarded stale 2nd-pass refiner load (%s/%s)", kind, prec)
+                return 0.0
             # Warm up GPU kernels on 1s dummy audio
             runner.recognize(np.zeros(16000, dtype=np.float32), sample_rate=16000)
-            self._model = runner
-            self.active_provider = runner.active_provider
-            self.active_model = kind
-            self.active_precision = prec
+            with self._lock:
+                if self._stop_evt.is_set() or gen != self._gen:
+                    stale = True
+                else:
+                    self._model = runner
+                    self.active_provider = runner.active_provider
+                    self.active_model = kind
+                    self.active_precision = prec
+                    stale = False
+            if stale:
+                try:
+                    runner.unload()
+                except Exception:
+                    pass
+                logger.info("Discarded stale 2nd-pass refiner after warmup (%s/%s)", kind, prec)
+                return 0.0
             dt = time.perf_counter() - t0
             logger.info("Loaded 2nd-pass refiner %s (%s, %s) in %.2fs", kind, prec, self.active_provider, dt)
             return dt
@@ -220,7 +255,7 @@ class TranscriptRefiner:
             "tdt-v3": "nemo-parakeet-tdt-0.6b-v3",
         }[kind]
         quant_arg = None if prec == "fp32" else prec
-        self._model = onnx_asr.load_model(
+        loaded_model = onnx_asr.load_model(
             onnx_name,
             path=target_dir,
             quantization=quant_arg,
@@ -228,16 +263,27 @@ class TranscriptRefiner:
             providers=providers,
         )
         first_ep = providers[0]
-        self.active_provider = first_ep[0] if isinstance(first_ep, tuple) else first_ep
-        self.active_model = kind
-        self.active_precision = prec
+        active_prov = first_ep[0] if isinstance(first_ep, tuple) else first_ep
 
         # Warm up GPU kernels on 1s dummy audio
         dummy = np.zeros(16000, dtype=np.float32)
         if kind == "canary-1b":
-            self._model.recognize(dummy, sample_rate=16000, language="en")
+            loaded_model.recognize(dummy, sample_rate=16000, language="en")
         else:
-            self._model.recognize(dummy, sample_rate=16000)
+            loaded_model.recognize(dummy, sample_rate=16000)
+
+        with self._lock:
+            if self._stop_evt.is_set() or gen != self._gen:
+                stale = True
+            else:
+                self._model = loaded_model
+                self.active_provider = active_prov
+                self.active_model = kind
+                self.active_precision = prec
+                stale = False
+        if stale:
+            logger.info("Discarded stale 2nd-pass refiner load (%s/%s)", kind, prec)
+            return 0.0
 
         dt = time.perf_counter() - t0
         logger.info("Loaded 2nd-pass refiner %s (%s, %s) in %.2fs", kind, prec, self.active_provider, dt)
@@ -268,17 +314,59 @@ class TranscriptRefiner:
             pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
-        self._thread = None
+        if self._thread and not self._thread.is_alive():
+            self._thread = None
 
-    def submit(self, entry_index: int, pcm_16k: np.ndarray) -> bool:
+    def prewarm_async(self) -> bool:
+        """Queue an asynchronous background load/warmup on the refiner thread so sentence #1 is instant."""
+        with self._lock:
+            if self._model is not None or self._prewarm_pending:
+                return False
+        if not self.is_available():
+            return False
+        if not (self._thread and self._thread.is_alive()):
+            self.start()
+        with self._lock:
+            if self._model is not None or self._prewarm_pending:
+                return False
+            self._prewarm_pending = True
+        try:
+            self._q.put_nowait((-1, None, 0.0, ""))
+            return True
+        except queue.Full:
+            with self._lock:
+                self._prewarm_pending = False
+            return False
+
+    def submit(
+        self,
+        entry_index: int,
+        pcm_16k: np.ndarray,
+        raw_s: float = 0.0,
+        pass1_text: str = "",
+    ) -> bool:
         if pcm_16k.size < 16000:
             return False
         if not (self._thread and self._thread.is_alive()):
             self.start()
         try:
-            self._q.put_nowait((entry_index, pcm_16k.copy()))
+            self._q.put_nowait((entry_index, pcm_16k.copy(), float(raw_s), str(pass1_text)))
             return True
         except queue.Full:
+            if self.on_telemetry is not None:
+                try:
+                    self.on_telemetry(
+                        "refiner_job",
+                        {
+                            "entry_idx": int(entry_index),
+                            "raw_s": round(float(raw_s), 2),
+                            "trimmed_s": round(float(pcm_16k.size) / 16000.0, 2),
+                            "queue_depth": self._q.qsize(),
+                            "dropped": True,
+                        },
+                    )
+                except Exception:
+                    pass
             return False
 
     def _loop(self) -> None:
@@ -289,10 +377,45 @@ class TranscriptRefiner:
                 continue
             if item is None:
                 break
-            entry_idx, pcm_16k = item
+            entry_idx, pcm_16k, raw_s, pass1_text = item
+            if pcm_16k is None:
+                try:
+                    with self._lock:
+                        gen = self._gen
+                        already = self._model is not None
+                    if not already and not self._stop_evt.is_set():
+                        self.load(expected_gen=gen)
+                except Exception as exc:
+                    logger.warning("2nd-pass background pre-warm skipped: %s", exc)
+                finally:
+                    with self._lock:
+                        self._prewarm_pending = False
+                continue
             try:
+                t0 = time.perf_counter()
                 polished = self.refine_audio(pcm_16k)
+                infer_ms = (time.perf_counter() - t0) * 1000.0
                 if polished and self.on_refined:
                     self.on_refined(entry_idx, polished)
+                if self.on_telemetry is not None:
+                    trimmed_s = float(pcm_16k.size) / 16000.0
+                    try:
+                        self.on_telemetry(
+                            "refiner_job",
+                            {
+                                "entry_idx": int(entry_idx),
+                                "raw_s": round(raw_s if raw_s > 0 else trimmed_s, 2),
+                                "trimmed_s": round(trimmed_s, 2),
+                                "infer_ms": round(infer_ms, 1),
+                                "rtf": round((infer_ms / 1000.0) / max(0.01, trimmed_s), 4),
+                                "queue_depth": self._q.qsize(),
+                                "dropped": False,
+                                "pass1_text": pass1_text,
+                                "pass2_text": polished,
+                                "changed": bool(polished and polished != pass1_text),
+                            },
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, exc)

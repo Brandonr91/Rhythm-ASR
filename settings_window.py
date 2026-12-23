@@ -61,9 +61,12 @@ from transcript_analyzer import (
     AnalysisOptions,
     TranscriptTurn,
     derive_summary_path,
+    extract_vocab_suggestions,
     list_backend_models,
+    list_recent_transcripts,
     list_transcript_speakers,
     load_transcript_file,
+    merge_custom_vocab,
     normalize_summary_modules,
     parse_transcript_lines,
     run_analysis,
@@ -75,7 +78,7 @@ from ui_theme import UI_THEMES, build_stylesheet, get_palette
 if TYPE_CHECKING:
     from overlay_app import OverlayApp
 
-_LINE_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s*(.*)$")
+_LINE_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s+(.*)$")
 _TS_ONLY_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+(.*)$")
 
 _DOT_COLORS = {
@@ -276,6 +279,13 @@ class TranscriptAnalyzerDialog(QDialog):
         self.btn_use_active.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_use_active.setToolTip("Reload active session transcript")
         self.btn_use_active.clicked.connect(lambda: self.reload_active_session(force=True))
+        self.recent_combo = QComboBox()
+        self.recent_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.recent_combo.setMinimumContentsLength(8)
+        self.recent_combo.setMinimumWidth(104)
+        self.recent_combo.setMaximumWidth(155)
+        self.recent_combo.setToolTip("Open a recently saved transcript (✓ = summary already exists)")
+        self.recent_combo.activated.connect(self._on_recent_selected)
         self.btn_load_file = QPushButton("Load .txt...")
         self.btn_load_file.setObjectName("compactPillBtn")
         self.btn_load_file.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -283,6 +293,7 @@ class TranscriptAnalyzerDialog(QDialog):
         hdr_row.addWidget(title)
         hdr_row.addWidget(self.btn_use_active)
         hdr_row.addStretch(1)
+        hdr_row.addWidget(self.recent_combo)
         hdr_row.addWidget(self.btn_load_file)
         hdr_col.addLayout(hdr_row)
 
@@ -505,9 +516,32 @@ class TranscriptAnalyzerDialog(QDialog):
         self.output_view.setPlaceholderText("Generated summary, chapter breakdown, speaker analysis, agreements, and disagreements will stream here...")
         root.addWidget(self.output_view, 1)
 
-        # Bottom Copy / Save / Close row (Stitch: solid blue Copy Markdown)
+        # Contextual utility row (+ Vocab Hints / Resume Captions) - collapses cleanly when hidden
+        self._extra_bot_row = QWidget()
+        extra_lay = QHBoxLayout(self._extra_bot_row)
+        extra_lay.setContentsMargins(0, 0, 0, 0)
+        extra_lay.setSpacing(6)
+        self.btn_add_vocab = QPushButton("+ Vocab Hints")
+        self.btn_add_vocab.setObjectName("tintActionBtn")
+        self.btn_add_vocab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_vocab.setToolTip("Append suggested 'heard => Replacement' rules from this analysis into Custom Vocab")
+        self.btn_add_vocab.setVisible(False)
+        self.btn_add_vocab.clicked.connect(self._apply_vocab_hints)
+        self.btn_resume_captions = QPushButton("Resume Captions")
+        self.btn_resume_captions.setObjectName("tintActionBtn")
+        self.btn_resume_captions.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_resume_captions.setToolTip("Reload GPU models and resume live captions")
+        self.btn_resume_captions.setVisible(False)
+        self.btn_resume_captions.clicked.connect(self._resume_captions)
+        extra_lay.addWidget(self.btn_add_vocab)
+        extra_lay.addStretch(1)
+        extra_lay.addWidget(self.btn_resume_captions)
+        self._extra_bot_row.setVisible(False)
+        root.addWidget(self._extra_bot_row)
+
+        # Bottom Copy / Save / Close row (3 buttons - fits 520 px at 100% and 125% DPI)
         bot_row = QHBoxLayout()
-        bot_row.setSpacing(8)
+        bot_row.setSpacing(6)
         self.btn_copy_md = QPushButton("Copy Markdown")
         self.btn_copy_md.setObjectName("compactPrimaryBtn")
         self.btn_copy_md.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -528,6 +562,8 @@ class TranscriptAnalyzerDialog(QDialog):
 
         self._load_preferences()
         self.reload_active_session(fallback_path=source_path, force=True)
+        self._refresh_recent_transcripts()
+        self.refresh_resume_state()
         self._refresh_models_async(manual=False)
 
     def apply_theme(self, theme_name: str) -> None:
@@ -620,6 +656,10 @@ class TranscriptAnalyzerDialog(QDialog):
             if self._source_path is not None
             else "Active Session"
         )
+        if hasattr(self, "recent_combo"):
+            self.recent_combo.blockSignals(True)
+            self.recent_combo.setCurrentIndex(0)
+            self.recent_combo.blockSignals(False)
         self._populate_turns(parse_transcript_lines(lines))
 
     def _load_external_file(self) -> None:
@@ -643,6 +683,10 @@ class TranscriptAnalyzerDialog(QDialog):
         self._source_path = p
         self._is_external_file = True
         self._source_label = p.name
+        if hasattr(self, "recent_combo"):
+            self.recent_combo.blockSignals(True)
+            self.recent_combo.setCurrentIndex(0)
+            self.recent_combo.blockSignals(False)
         self._populate_turns(turns)
 
     def _update_time_span_label(self) -> None:
@@ -748,12 +792,85 @@ class TranscriptAnalyzerDialog(QDialog):
     def _set_status(self, text: str) -> None:
         self.status_lbl.setText(text)
 
+    def _refresh_recent_transcripts(self) -> None:
+        folder = self.ctrl.transcript.target_dir(self.ctrl.cfg)
+        items = list_recent_transcripts(folder, limit=10)
+        self.recent_combo.blockSignals(True)
+        try:
+            self.recent_combo.clear()
+            self.recent_combo.addItem("Recent...", "")
+            for p, has_sum in items:
+                prefix = "✓ " if has_sum else ""
+                short = p.name if len(p.name) <= 26 else f"{p.name[:23]}..."
+                self.recent_combo.addItem(f"{prefix}{short}", str(p))
+            self.recent_combo.setCurrentIndex(0)
+            self.recent_combo.setEnabled(bool(items) and not self._running)
+        finally:
+            self.recent_combo.blockSignals(False)
+
+    def _on_recent_selected(self, idx: int) -> None:
+        if self._running or idx <= 0:
+            return
+        raw_p = str(self.recent_combo.itemData(idx) or "")
+        if not raw_p:
+            return
+        p = Path(raw_p)
+        try:
+            turns = load_transcript_file(p)
+        except Exception as exc:
+            self._set_status(f"Could not read file: {exc}")
+            self._refresh_recent_transcripts()
+            return
+        self._source_path = p
+        self._is_external_file = True
+        self._source_label = p.name
+        self._populate_turns(turns)
+
+    def _sync_extra_bot_row(self) -> None:
+        show_any = (not self.btn_add_vocab.isHidden()) or (not self.btn_resume_captions.isHidden())
+        self._extra_bot_row.setVisible(show_any)
+
+    def refresh_resume_state(self) -> None:
+        running = bool(getattr(self.ctrl.worker, "running", False))
+        self.btn_resume_captions.setVisible(not running)
+        self._sync_extra_bot_row()
+
+    def _resume_captions(self) -> None:
+        if not getattr(self.ctrl.worker, "running", False):
+            self.ctrl.toggle_live()
+        self.refresh_resume_state()
+
+    def _update_vocab_hints_button(self) -> None:
+        suggestions = extract_vocab_suggestions(self._raw_markdown)
+        if suggestions:
+            self.btn_add_vocab.setText(f"+ Vocab ({len(suggestions)})")
+            self.btn_add_vocab.setVisible(True)
+        else:
+            self.btn_add_vocab.setVisible(False)
+        self._sync_extra_bot_row()
+
+    def _apply_vocab_hints(self) -> None:
+        suggestions = extract_vocab_suggestions(self._raw_markdown)
+        if not suggestions:
+            self._set_status("No 'heard => Replacement' suggestions found.")
+            return
+        updated, added = merge_custom_vocab(self.ctrl.cfg.custom_vocab, suggestions)
+        if added <= 0:
+            self._set_status(f"All {len(suggestions)} vocab hint(s) already in Custom Vocab.")
+            return
+        self.ctrl.cfg.custom_vocab = updated
+        self.ctrl.apply_overlay_settings()
+        if getattr(self.ctrl, "settings_win", None) is not None:
+            self.ctrl.settings_win.refresh()
+        self._set_status(f"Added {added} new Custom Vocab rule(s).")
+
     def _set_running(self, active: bool) -> None:
         self._running = bool(active)
         self.btn_run.setEnabled(not active)
         self.btn_cancel.setEnabled(active)
         self.btn_use_active.setEnabled(not active)
         self.btn_load_file.setEnabled(not active)
+        self.recent_combo.setEnabled((not active) and self.recent_combo.count() > 1)
 
     def _build_options(self) -> AnalysisOptions:
         prov = str(self.provider_combo.currentData() or "ollama")
@@ -811,8 +928,11 @@ class TranscriptAnalyzerDialog(QDialog):
         self._cancel_evt.clear()
         self._raw_markdown = ""
         self._stream_buf.clear()
+        self.btn_add_vocab.setVisible(False)
+        self._sync_extra_bot_row()
         self.output_view.clear()
         self._set_running(True)
+        self.refresh_resume_state()
         self._set_status("Running analysis...")
 
         turns_snapshot = list(self._turns)
@@ -860,6 +980,9 @@ class TranscriptAnalyzerDialog(QDialog):
         self._raw_markdown = md
         self._set_running(False)
         self._refresh_output_view()
+        self._update_vocab_hints_button()
+        self._refresh_recent_transcripts()
+        self.refresh_resume_state()
         if saved_path:
             self._set_status(f"Done · Auto-saved to {Path(saved_path).name}")
         else:
@@ -868,11 +991,15 @@ class TranscriptAnalyzerDialog(QDialog):
     def _on_run_error(self, err: str) -> None:
         self._raw_markdown = "".join(self._stream_buf)
         self._set_running(False)
+        self._update_vocab_hints_button()
+        self.refresh_resume_state()
         self._set_status(f"Error: {err}")
 
     def _on_run_cancelled(self) -> None:
         self._raw_markdown = "".join(self._stream_buf)
         self._set_running(False)
+        self._update_vocab_hints_button()
+        self.refresh_resume_state()
         self._set_status("Cancelled.")
 
     def _refresh_output_view(self) -> None:
@@ -1508,6 +1635,12 @@ class SettingsWindow(QWidget):
 
         self.autostart_switch = self._new_switch(self._on_captions_changed)
         as_card.add_row("Auto-start live captions on launch", self.autostart_switch)
+        self.telemetry_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Diagnostic Telemetry (.jsonl)",
+            self.telemetry_switch,
+            subtitle="Logs speaker scores, Pass 2 diffs & latency to telemetry/",
+        )
         self.audio_sys_disc.body_lay.addWidget(as_card)
         sys_card.add_widget_row(self.audio_sys_disc, pad_x=0, pad_y=0)
         col.addWidget(sys_card)
@@ -1764,6 +1897,27 @@ class SettingsWindow(QWidget):
         log_hdr.addWidget(btn_copy)
         log_hdr.addWidget(btn_clear)
         col.addLayout(log_hdr)
+
+        # Compact Live Log search & speaker filter bar
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 2)
+        filter_row.setSpacing(6)
+        self._pre_filter_follow_log: bool | None = None
+        self._log_search_timer = QTimer(self)
+        self._log_search_timer.setSingleShot(True)
+        self._log_search_timer.setInterval(120)
+        self._log_search_timer.timeout.connect(self.sync_transcript_view)
+        self.log_search_edit = QLineEdit()
+        self.log_search_edit.setPlaceholderText("Filter log text...")
+        self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.textChanged.connect(lambda _t: self._log_search_timer.start())
+        self.log_speaker_filter = QComboBox()
+        self.log_speaker_filter.addItem("All Speakers", "")
+        self._compact_combo(self.log_speaker_filter, 165)
+        self.log_speaker_filter.currentIndexChanged.connect(self.sync_transcript_view)
+        filter_row.addWidget(self.log_search_edit, 1)
+        filter_row.addWidget(self.log_speaker_filter)
+        col.addLayout(filter_row)
 
         self.transcript_view = QTextEdit()
         self.transcript_view.setObjectName("iosLiveLog")
@@ -2046,10 +2200,38 @@ class SettingsWindow(QWidget):
             self.log_file_lbl.setText("")
             self.log_file_lbl.setToolTip("")
 
+    def _is_log_filtered(self) -> bool:
+        return bool(self.log_search_edit.text().strip() or self.log_speaker_filter.currentData())
+
+    def _refresh_log_speaker_filter(self, lines: list[str]) -> None:
+        speakers: list[str] = []
+        seen: set[str] = set()
+        for ln in lines:
+            m = _LINE_RE.match(ln)
+            if m:
+                sp = m.group(2).rstrip(":").strip()
+                if sp and sp not in seen:
+                    seen.add(sp)
+                    speakers.append(sp)
+        prev = str(self.log_speaker_filter.currentData() or "")
+        cur_items = [str(self.log_speaker_filter.itemData(i) or "") for i in range(1, self.log_speaker_filter.count())]
+        if cur_items == speakers:
+            return
+        self.log_speaker_filter.blockSignals(True)
+        try:
+            self.log_speaker_filter.clear()
+            self.log_speaker_filter.addItem("All Speakers", "")
+            for sp in speakers:
+                self.log_speaker_filter.addItem(sp, sp)
+            idx = self.log_speaker_filter.findData(prev)
+            self.log_speaker_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.log_speaker_filter.blockSignals(False)
+
     def append_transcript_lines(self, lines: list[str]) -> None:
         if not lines:
             return
-        if self._rendered_log_count + len(lines) > self._max_log_lines + 50:
+        if self._is_log_filtered() or self._rendered_log_count + len(lines) > self._max_log_lines + 50:
             self.sync_transcript_view()
             return
         sb = self.transcript_view.verticalScrollBar()
@@ -2071,18 +2253,49 @@ class SettingsWindow(QWidget):
             self._programmatic_scroll = False
         if self._follow_log:
             self._scroll_timer.start()
+        # Keep speaker filter dropdown current when a new speaker arrives live
+        known_sp = {str(self.log_speaker_filter.itemData(i) or "") for i in range(1, self.log_speaker_filter.count())}
+        for ln in lines:
+            m = _LINE_RE.match(ln)
+            if m and m.group(2).rstrip(":").strip() not in known_sp:
+                self._refresh_log_speaker_filter(self.ctrl.transcript.tail_entries(self._max_log_lines))
+                break
         self.refresh_recording_status()
 
     def sync_transcript_view(self) -> None:
         sb = self.transcript_view.verticalScrollBar()
         saved_val = sb.value()
-        visible = self.ctrl.transcript.tail_entries(self._max_log_lines)
+        all_visible = self.ctrl.transcript.tail_entries(self._max_log_lines)
+        self._refresh_log_speaker_filter(all_visible)
+
+        query = self.log_search_edit.text().strip().lower()
+        sp_filter = str(self.log_speaker_filter.currentData() or "").strip().lower()
+        is_filtered = bool(query or sp_filter)
+        if is_filtered:
+            if self._pre_filter_follow_log is None:
+                self._pre_filter_follow_log = self._follow_log
+            visible: list[str] = []
+            for ln in all_visible:
+                if sp_filter:
+                    m = _LINE_RE.match(ln)
+                    if not m or m.group(2).rstrip(":").strip().lower() != sp_filter:
+                        continue
+                if query and query not in ln.lower():
+                    continue
+                visible.append(ln)
+        else:
+            if self._pre_filter_follow_log is not None:
+                self._follow_log = self._pre_filter_follow_log
+                self._pre_filter_follow_log = None
+            visible = all_visible
+
         self._programmatic_scroll = True
         try:
             if not visible:
                 self.transcript_view.clear()
                 self._rendered_log_count = 0
-                self._follow_log = True
+                if not is_filtered:
+                    self._follow_log = True
                 self.btn_jump_latest.setVisible(False)
             else:
                 body = "".join(self._format_log_line_html(ln) for ln in visible)
@@ -2092,6 +2305,7 @@ class SettingsWindow(QWidget):
                     sb.setValue(sb.maximum())
                 else:
                     sb.setValue(min(saved_val, sb.maximum()))
+                self.btn_jump_latest.setVisible(not self._follow_log and sb.maximum() > 0)
         finally:
             self._programmatic_scroll = False
         if self._follow_log and self._rendered_log_count > 0:
@@ -2206,6 +2420,7 @@ class SettingsWindow(QWidget):
 
         self.visible_switch.set_checked_instant(bool(cfg.visible))
         self.autostart_switch.set_checked_instant(bool(cfg.autostart_live))
+        self.telemetry_switch.set_checked_instant(bool(cfg.telemetry_enabled))
         idx_prov = self.provider_combo.findData(cfg.provider)
         if idx_prov >= 0:
             self.provider_combo.setCurrentIndex(idx_prov)
@@ -2351,6 +2566,7 @@ class SettingsWindow(QWidget):
         cfg.collapse_stutters = self.stutter_switch.isChecked()
         cfg.visible = self.visible_switch.isChecked()
         cfg.autostart_live = self.autostart_switch.isChecked()
+        cfg.telemetry_enabled = self.telemetry_switch.isChecked()
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
         prov_short = "RTX 5080 CUDA" if cfg.provider == "cuda" else "CPU"
         auto_short = " · Auto-start" if cfg.autostart_live else ""

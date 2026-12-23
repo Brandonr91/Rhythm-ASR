@@ -12,8 +12,9 @@ models/
 *.onnx_data
 *.onnx.data
 
-# Local backups, logs, and temp files
+# Local backups, logs, telemetry, and temp files
 backups/
+telemetry/
 *.log
 *.log.*
 *.tmp

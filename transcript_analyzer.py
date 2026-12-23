@@ -808,3 +808,119 @@ def save_summary_markdown(path: Path, markdown_text: str) -> Path:
         f.write(markdown_text.rstrip() + "\n")
     tmp.replace(target)
     return target
+
+
+_HEADING_H2_RE = re.compile(r"^\s*##\s+(.*)$")
+_VOCAB_RULE_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])?\s*(?:\[\d{2}:\d{2}:\d{2}\]\s*)?"
+    r"([^=>|\r\n]{2,70}?)\s*=>\s*([^=>|\r\n]{2,100}?)\s*$"
+)
+_TRAILING_GLOSS_RE = re.compile(r"\s+\([^()]{2,80}\)\s*$")
+
+
+def _clean_vocab_token(tok: str) -> str:
+    s = tok.strip()
+    while s and s[0] in "`*\"'":
+        s = s[1:].strip()
+    while s and s[-1] in "`*\"'":
+        s = s[:-1].strip()
+    # Strip balanced markdown italic/bold underscores on the outer edge only (preserve internal underscores)
+    while len(s) >= 2 and s[0] == "_" and s[-1] == "_":
+        s = s[1:-1].strip()
+    return s
+
+
+def extract_vocab_suggestions(markdown_text: str) -> list[tuple[str, str]]:
+    """Extract deduplicated `(misheard, replacement)` pairs formatted with `=>` from Analyzer Markdown.
+
+    When the report contains `## ` section headings, scanning is scoped to headings mentioning
+    "vocab" so narrative arrows in Summary/Disagreements never pollute Custom Vocab.
+    """
+    lines = (markdown_text or "").splitlines()
+    has_h2 = any(_HEADING_H2_RE.match(ln) for ln in lines)
+
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    in_vocab_section = not has_h2
+
+    for raw in lines:
+        hm = _HEADING_H2_RE.match(raw)
+        if hm:
+            in_vocab_section = "vocab" in hm.group(1).lower()
+            continue
+        if not in_vocab_section or "|" in raw:
+            continue
+        m = _VOCAB_RULE_RE.match(raw)
+        if not m:
+            continue
+        src = _clean_vocab_token(m.group(1))
+        dst = _clean_vocab_token(m.group(2)).rstrip(".,;")
+        if "(" not in src:
+            dst = _TRAILING_GLOSS_RE.sub("", dst).strip().rstrip(".,;")
+        if not src or not dst or src == dst:
+            continue
+        if len(src) > 50 or len(dst) > 60:
+            continue
+        key = src.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((src, dst))
+    return out
+
+
+def merge_custom_vocab(existing_raw: str, suggestions: list[tuple[str, str]]) -> tuple[str, int]:
+    """Append non-duplicate `src => dst` rules into an existing `custom_vocab` string."""
+    existing_keys: set[str] = set()
+    for line in (existing_raw or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        for sep in ("=>", "->", "="):
+            if sep in s:
+                src = s.split(sep, 1)[0].strip().lower()
+                if src:
+                    existing_keys.add(src)
+                break
+
+    new_lines: list[str] = []
+    for src, dst in suggestions:
+        k = src.strip().lower()
+        if not k or k in existing_keys:
+            continue
+        existing_keys.add(k)
+        new_lines.append(f"{src.strip()} => {dst.strip()}")
+
+    if not new_lines:
+        return existing_raw, 0
+
+    base = (existing_raw or "").rstrip()
+    header = "# Analyzer Vocab Hints"
+    if base:
+        if header in base:
+            merged = base + "\n" + "\n".join(new_lines)
+        else:
+            merged = base + f"\n\n{header}\n" + "\n".join(new_lines)
+    else:
+        merged = f"{header}\n" + "\n".join(new_lines)
+    return merged, len(new_lines)
+
+
+def list_recent_transcripts(folder: Path, limit: int = 10) -> list[tuple[Path, bool]]:
+    """Return up to `limit` newest `.txt` transcripts in `folder` as `(path, has_summary_md)`."""
+    root = Path(folder)
+    if not root.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    for p in root.iterdir():
+        if not p.is_file():
+            continue
+        low = p.name.lower()
+        if not low.endswith(".txt") or low.endswith((".tmp", ".partial")):
+            continue
+        try:
+            candidates.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [(p, derive_summary_path(p).is_file()) for _, p in candidates[: max(1, int(limit))]]

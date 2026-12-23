@@ -74,6 +74,7 @@ from gui_config import (
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
 from settings_window import SaveTranscriptDialog, SettingsWindow, TranscriptAnalyzerDialog
 from speaker_id import SpeakerDiarizer, speaker_color
+from telemetry import TelemetryLogger
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
 from ui_theme import UI_THEMES, build_stylesheet
 
@@ -565,6 +566,15 @@ class CaptureWorker(QObject):
                     frames_per_buffer=frames,
                 )
                 silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
+                telem = getattr(self, "telemetry", None)
+                rollup_t0 = time.monotonic()
+                r_step_ms: list[float] = []
+                r_active_s = 0.0
+                r_silent_s = 0.0
+                r_rms_sum = 0.0
+                r_rms_cnt = 0
+                r_rms_peak = -96.0
+                r_clips = 0
                 try:
                     while not self._stop_evt.is_set():
                         raw = stream.read(frames, exception_on_overflow=False)
@@ -577,6 +587,19 @@ class CaptureWorker(QObject):
                             pcm_16k = pcm.astype(np.float32, copy=False)
                         if pcm_16k.size == 0:
                             continue
+
+                        telem_on = telem is not None and telem.enabled
+                        chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
+                        if telem_on:
+                            peak_amp = float(np.max(np.abs(pcm_16k)))
+                            if peak_amp >= 0.995:
+                                r_clips += 1
+                            rms_val = float(np.sqrt(np.mean(pcm_16k * pcm_16k)))
+                            rms_db = 20.0 * math.log10(max(rms_val, 1e-5))
+                            r_rms_sum += rms_db
+                            r_rms_cnt += 1
+                            if rms_db > r_rms_peak:
+                                r_rms_peak = rms_db
 
                         action, feed_pcm = silence_gate.process(pcm_16k)
 
@@ -592,23 +615,59 @@ class CaptureWorker(QObject):
                                     self.speakers_changed.emit()
 
                         if action == "skip":
+                            if telem_on:
+                                r_silent_s += chunk_s
                             # Clear any lingering pre-roll once prolonged silence exceeds PARAGRAPH_GAP_S (3.0 s)
                             if silence_gate.silent_s >= 3.5 and self._utt_len > 0:
                                 self.clear_utterance_audio()
-                            continue
-
-                        if action == "flush":
+                        elif action == "flush":
+                            if telem_on:
+                                r_active_s += chunk_s
                             res = engine.flush()
                             if res.committed or res.pending:
                                 self.caption_update.emit(res.committed, res.pending, speaker_id)
-                            continue
+                        else:
+                            if telem_on:
+                                r_active_s += chunk_s
+                            if self.cfg.refiner_enabled or self.cfg.speaker_id_enabled:
+                                self._push_utterance_audio(feed_pcm)
 
-                        if self.cfg.refiner_enabled or self.cfg.speaker_id_enabled:
-                            self._push_utterance_audio(feed_pcm)
+                            t_step = time.perf_counter() if telem_on else 0.0
+                            res = engine.feed(feed_pcm, sample_rate=SAMPLE_RATE)
+                            if telem_on:
+                                dt_step = (time.perf_counter() - t_step) * 1000.0
+                                if dt_step >= 0.25 or res.committed or res.pending:
+                                    r_step_ms.append(dt_step)
+                            if res.committed or res.pending:
+                                self.caption_update.emit(res.committed, res.pending, speaker_id)
 
-                        res = engine.feed(feed_pcm, sample_rate=SAMPLE_RATE)
-                        if res.committed or res.pending:
-                            self.caption_update.emit(res.committed, res.pending, speaker_id)
+                        if telem_on:
+                            now_r = time.monotonic()
+                            if (now_r - rollup_t0) >= 10.0:
+                                rollup_t0 = now_r
+                                s_ms = sorted(r_step_ms)
+                                p50 = s_ms[int(round((len(s_ms) - 1) * 0.5))] if s_ms else 0.0
+                                p95 = s_ms[int(round((len(s_ms) - 1) * 0.95))] if s_ms else 0.0
+                                mx = s_ms[-1] if s_ms else 0.0
+                                telem.emit(
+                                    "audio_rollup",
+                                    active_s=round(r_active_s, 2),
+                                    silent_s=round(r_silent_s, 2),
+                                    step_count=len(s_ms),
+                                    step_p50_ms=round(p50, 2),
+                                    step_p95_ms=round(p95, 2),
+                                    step_max_ms=round(mx, 2),
+                                    rms_db_avg=round(r_rms_sum / max(1, r_rms_cnt), 1),
+                                    rms_db_peak=round(r_rms_peak, 1),
+                                    clip_frames=r_clips,
+                                )
+                                r_step_ms.clear()
+                                r_active_s = 0.0
+                                r_silent_s = 0.0
+                                r_rms_sum = 0.0
+                                r_rms_cnt = 0
+                                r_rms_peak = -96.0
+                                r_clips = 0
                 finally:
                     stream.stop_stream()
                     stream.close()
@@ -1255,8 +1314,11 @@ class OverlayApp(QObject):
         )
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
+        self.telemetry = TelemetryLogger(APP_DIR / "telemetry", enabled=bool(self.cfg.telemetry_enabled))
+        self._sync_telemetry_callbacks()
         self.overlay = CaptionOverlay(self.cfg)
         self.worker = CaptureWorker(self.cfg, self.diarizer)
+        self.worker.telemetry = self.telemetry
         self.settings_win: SettingsWindow | None = None
         self._save_dialog: SaveTranscriptDialog | None = None
         self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
@@ -1751,8 +1813,43 @@ class OverlayApp(QObject):
         self.overlay.apply_config()
         self._sync_menus()
 
+    def _sync_telemetry_callbacks(self) -> None:
+        cb = self._emit_telemetry if self.telemetry.enabled else None
+        self.diarizer.on_telemetry = cb
+        self.refiner.on_telemetry = cb
+
+    def _emit_telemetry(self, event_type: str, fields: dict) -> None:
+        if self.telemetry.enabled:
+            self.telemetry.emit(event_type, **fields)
+
+    def _emit_telemetry_session_start(self) -> None:
+        if not self.telemetry.enabled:
+            return
+        self.telemetry.emit(
+            "session_start",
+            model_preset=self.cfg.model_preset,
+            provider=self.cfg.provider,
+            step_chunks=int(self.cfg.step_chunks),
+            right_frames=int(self.cfg.right_frames),
+            capture_block_ms=int(self.cfg.capture_block_ms),
+            use_agc=bool(self.cfg.use_agc),
+            refiner_enabled=bool(self.cfg.refiner_enabled),
+            refiner_model=self.cfg.refiner_model,
+            refiner_precision=self.cfg.refiner_precision,
+            speaker_id_enabled=bool(self.cfg.speaker_id_enabled),
+            speaker_model=self.cfg.speaker_model,
+            speaker_threshold=float(self.cfg.speaker_threshold),
+            speaker_max_count=int(self.cfg.speaker_max_count),
+        )
+
     def apply_overlay_settings(self) -> None:
         save_config(self.cfg)
+        was_telem = self.telemetry.enabled
+        self.telemetry.set_enabled(bool(self.cfg.telemetry_enabled))
+        self._sync_telemetry_callbacks()
+        if self.telemetry.enabled and not was_telem:
+            self.telemetry.set_resource_sampling(self.last_state == "live")
+            self._emit_telemetry_session_start()
         self.overlay.apply_config()
         self._render_buffer()
         self._sync_menus()
@@ -1763,6 +1860,12 @@ class OverlayApp(QObject):
         self._render_buffer()
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.refresh()
+        if self._analyzer_dialog is not None:
+            try:
+                if self._analyzer_dialog.isVisible():
+                    self._analyzer_dialog.refresh_resume_state()
+            except RuntimeError:
+                self._analyzer_dialog = None
 
     def _on_overlay_font(self, size: int) -> None:
         self.cfg.font_size = size
@@ -1770,6 +1873,12 @@ class OverlayApp(QObject):
         self._render_buffer()
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.refresh()
+        if self._analyzer_dialog is not None:
+            try:
+                if self._analyzer_dialog.isVisible():
+                    self._analyzer_dialog.refresh_resume_state()
+            except RuntimeError:
+                self._analyzer_dialog = None
 
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
@@ -1780,7 +1889,15 @@ class OverlayApp(QObject):
         if audio.size >= SAMPLE_RATE:
             if need_ref:
                 ref_audio = CaptureWorker.trim_refiner_silence(audio)
-                self.refiner.submit(entry_idx, ref_audio)
+                p1_text = ""
+                if self.telemetry.enabled and 0 <= entry_idx < len(self.transcript._records):
+                    p1_text = self.transcript._records[entry_idx].text
+                self.refiner.submit(
+                    entry_idx,
+                    ref_audio,
+                    raw_s=float(audio.size) / float(SAMPLE_RATE),
+                    pass1_text=p1_text,
+                )
             if need_sp:
                 self.diarizer.submit_utterance(entry_idx, audio)
 
@@ -1885,6 +2002,17 @@ class OverlayApp(QObject):
         self.tray.setToolTip(f"Parakeet ASR: {detail}")
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.set_status(state, detail)
+        if self._analyzer_dialog is not None:
+            try:
+                if self._analyzer_dialog.isVisible():
+                    self._analyzer_dialog.refresh_resume_state()
+            except RuntimeError:
+                self._analyzer_dialog = None
+        self.telemetry.set_resource_sampling(state == "live")
+        if state == "live":
+            self._emit_telemetry_session_start()
+        if state == "live" and self.cfg.refiner_enabled and self.refiner.is_available():
+            self.refiner.prewarm_async()
         self._sync_menus()
         logger.info("State %s: %s", state, detail)
 
@@ -1906,9 +2034,16 @@ class OverlayApp(QObject):
         self.act_lock.setChecked(self.cfg.locked)
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.refresh()
+        if self._analyzer_dialog is not None:
+            try:
+                if self._analyzer_dialog.isVisible():
+                    self._analyzer_dialog.refresh_resume_state()
+            except RuntimeError:
+                self._analyzer_dialog = None
 
     def _cleanup(self) -> None:
         self.hotkeys.unregister()
+        self.telemetry.close()
         if self._save_dialog is not None:
             self._save_dialog.close()
             self._save_dialog = None

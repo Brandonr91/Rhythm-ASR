@@ -1,0 +1,309 @@
+"""$0 deterministic scorecard analyzer for Parakeet ASR diagnostic telemetry (.jsonl).
+
+Usage:
+  python analyze_telemetry.py                     # analyzes newest telemetry/*.jsonl
+  python analyze_telemetry.py path/to/file.jsonl  # analyzes a specific session
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+APP_DIR = Path(__file__).resolve().parent
+TELEMETRY_DIR = APP_DIR / "telemetry"
+
+
+def _pct(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = int(round((len(s) - 1) * max(0.0, min(1.0, p))))
+    return s[idx]
+
+
+def _extract_word_diffs(p1: str, p2: str) -> list[tuple[str, str]]:
+    """Find compact 1-to-3 word substitutions between Pass 1 and Pass 2."""
+    w1 = [re.sub(r"^[^\w']+|[^\w']+$", "", w) for w in p1.split()]
+    w2 = [re.sub(r"^[^\w']+|[^\w']+$", "", w) for w in p2.split()]
+    w1 = [w for w in w1 if w]
+    w2 = [w for w in w2 if w]
+    if not w1 or not w2:
+        return []
+    sm = difflib.SequenceMatcher(None, [w.lower() for w in w1], [w.lower() for w in w2])
+    out: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace" and 1 <= (i2 - i1) <= 3 and 1 <= (j2 - j1) <= 3:
+            src = " ".join(w1[i1:i2]).lower()
+            dst = " ".join(w2[j1:j2])
+            if src and dst and src != dst.lower():
+                out.append((src, dst))
+    return out
+
+
+def find_latest_telemetry(folder: Path = TELEMETRY_DIR) -> Path | None:
+    if not folder.is_dir():
+        return None
+    files = sorted(
+        [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".jsonl"],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return files[0] if files else None
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def analyze_jsonl(path: Path) -> dict[str, Any]:
+    events: list[dict[str, Any]] = []
+    bad_lines = 0
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            bad_lines += 1
+            continue
+        if not isinstance(obj, dict):
+            bad_lines += 1
+            continue
+        events.append(obj)
+
+    by_ev: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in events:
+        by_ev[str(ev.get("ev", "unknown"))].append(ev)
+
+    t_vals = [v for e in events if (v := _safe_float(e.get("t_s"))) is not None]
+    duration_s = max(t_vals, default=0.0)
+    sessions = by_ev["session_start"]
+    rollups = by_ev["audio_rollup"]
+    sp_evals = by_ev["speaker_eval"]
+    sp_merges = by_ev["speaker_merge"]
+    ref_jobs = by_ev["refiner_job"]
+    resources = by_ev["resource_sample"]
+
+    # Audio & Pass 1 latency (skip silent rollups with step_count == 0 when aggregating step latency)
+    active_rollups = [r for r in rollups if _safe_int(r.get("step_count", 1), 1) > 0]
+    step_p50s = [v for r in active_rollups if (v := _safe_float(r.get("step_p50_ms"))) is not None]
+    step_p95s = [v for r in active_rollups if (v := _safe_float(r.get("step_p95_ms"))) is not None]
+    step_maxs = [v for r in active_rollups if (v := _safe_float(r.get("step_max_ms"))) is not None]
+    rms_avgs = [v for r in rollups if (v := _safe_float(r.get("rms_db_avg"))) is not None]
+    clip_total = sum(_safe_int(r.get("clip_frames", 0)) for r in rollups)
+    active_s_total = sum(v for r in rollups if (v := _safe_float(r.get("active_s"))) is not None)
+    silent_s_total = sum(v for r in rollups if (v := _safe_float(r.get("silent_s"))) is not None)
+
+    # Pass 2 refiner
+    ref_dropped = sum(1 for r in ref_jobs if r.get("dropped"))
+    ref_ok = [r for r in ref_jobs if not r.get("dropped")]
+    ref_infers = [v for r in ref_ok if (v := _safe_float(r.get("infer_ms"))) is not None]
+    ref_rtfs = [v for r in ref_ok if (v := _safe_float(r.get("rtf"))) is not None]
+    ref_changed = sum(1 for r in ref_ok if r.get("changed"))
+    word_diffs: Counter[tuple[str, str]] = Counter()
+    for r in ref_ok:
+        p1 = str(r.get("pass1_text") or "")
+        p2 = str(r.get("pass2_text") or "")
+        if p1 and p2 and p1 != p2:
+            for pair in _extract_word_diffs(p1, p2):
+                word_diffs[pair] += 1
+
+    # Speaker ID decisions & cosine histogram
+    sp_decisions = Counter(str(e.get("decision", "?")) for e in sp_evals)
+    sp_sources = Counter(str(e.get("source", "?")) for e in sp_evals)
+    sp_infers = [v for e in sp_evals if (v := _safe_float(e.get("infer_ms"))) is not None]
+    top1_sims = [v for e in sp_evals if (v := _safe_float(e.get("top1_sim"))) is not None and v > -0.5]
+    margins = [v for e in sp_evals if (v := _safe_float(e.get("margin"))) is not None]
+    hist = Counter()
+    for sim in top1_sims:
+        if sim < 0.45:
+            hist["<0.45"] += 1
+        elif sim < 0.50:
+            hist["0.45-0.50"] += 1
+        elif sim < 0.55:
+            hist["0.50-0.55"] += 1
+        elif sim < 0.65:
+            hist["0.55-0.65"] += 1
+        else:
+            hist[">=0.65"] += 1
+
+    # Resource drift
+    rss_vals = [v for r in resources if (v := _safe_float(r.get("rss_mb"))) is not None]
+    vram_vals = [v for r in resources if (v := _safe_float(r.get("vram_used_mb"))) is not None]
+    gpu_utils = [v for r in resources if (v := _safe_float(r.get("gpu_util_pct"))) is not None]
+
+    return {
+        "file": str(path),
+        "total_events": len(events),
+        "bad_lines": bad_lines,
+        "duration_s": round(duration_s, 1),
+        "session_cfg": sessions[-1] if sessions else {},
+        "audio": {
+            "rollups": len(rollups),
+            "active_s": round(active_s_total, 1),
+            "silent_s": round(silent_s_total, 1),
+            "step_p50_ms": round(_pct(step_p50s, 0.5), 2),
+            "step_p95_ms": round(_pct(step_p95s, 0.95), 2),
+            "step_max_ms": round(max(step_maxs, default=0.0), 2),
+            "rms_db_avg": round(sum(rms_avgs) / len(rms_avgs), 1) if rms_avgs else None,
+            "clip_frames": clip_total,
+        },
+        "refiner": {
+            "total": len(ref_jobs),
+            "completed": len(ref_ok),
+            "dropped": ref_dropped,
+            "changed_pct": round(100.0 * ref_changed / max(1, len(ref_ok)), 1),
+            "infer_p50_ms": round(_pct(ref_infers, 0.5), 1),
+            "infer_p95_ms": round(_pct(ref_infers, 0.95), 1),
+            "avg_rtf": round(sum(ref_rtfs) / len(ref_rtfs), 4) if ref_rtfs else 0.0,
+            "top_word_fixes": word_diffs.most_common(12),
+        },
+        "speaker": {
+            "evals": len(sp_evals),
+            "sources": dict(sp_sources),
+            "decisions": dict(sp_decisions),
+            "merges": len(sp_merges),
+            "infer_p50_ms": round(_pct(sp_infers, 0.5), 1),
+            "infer_p95_ms": round(_pct(sp_infers, 0.95), 1),
+            "top1_sim_p50": round(_pct(top1_sims, 0.5), 3),
+            "margin_p50": round(_pct(margins, 0.5), 3),
+            "sim_histogram": {k: hist.get(k, 0) for k in ("<0.45", "0.45-0.50", "0.50-0.55", "0.55-0.65", ">=0.65")},
+        },
+        "resources": {
+            "samples": len(resources),
+            "rss_start_mb": rss_vals[0] if rss_vals else None,
+            "rss_end_mb": rss_vals[-1] if rss_vals else None,
+            "rss_peak_mb": max(rss_vals) if rss_vals else None,
+            "vram_start_mb": vram_vals[0] if vram_vals else None,
+            "vram_end_mb": vram_vals[-1] if vram_vals else None,
+            "vram_peak_mb": max(vram_vals) if vram_vals else None,
+            "gpu_util_avg_pct": round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None,
+        },
+    }
+
+
+def format_scorecard(report: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append("=" * 72)
+    lines.append(f"PARAKEET ASR TELEMETRY SCORECARD: {Path(report['file']).name}")
+    lines.append("=" * 72)
+    lines.append(
+        f"Duration: {report['duration_s']} s | Events: {report['total_events']} | Malformed lines: {report['bad_lines']}"
+    )
+    sc = report.get("session_cfg") or {}
+    if sc:
+        lines.append(
+            f"Config: preset={sc.get('model_preset', '?')} | refiner={sc.get('refiner_model', '?')}/{sc.get('refiner_precision', '?')} | "
+            f"speaker={sc.get('speaker_model', '?')} (thresh={sc.get('speaker_threshold', '?')}, max={sc.get('speaker_max_count', '?')}) | "
+            f"step={sc.get('step_chunks', '?')} look={sc.get('right_frames', '?')} agc={sc.get('use_agc', '?')}"
+        )
+
+    a = report["audio"]
+    lines.append("\n1. PASS 1 STREAMING & AUDIO PIPELINE")
+    lines.append(
+        f"   Active: {a['active_s']} s | Silent: {a['silent_s']} s | "
+        f"Step latency p50={a['step_p50_ms']} ms, p95={a['step_p95_ms']} ms, max={a['step_max_ms']} ms"
+    )
+    lines.append(f"   RMS avg: {a['rms_db_avg']} dBFS | Clipping frames: {a['clip_frames']}")
+
+    r = report["refiner"]
+    lines.append("\n2. PASS 2 REFINER & VOCAB DIFFS")
+    lines.append(
+        f"   Jobs: {r['completed']} completed, {r['dropped']} dropped | Changed: {r['changed_pct']}% | "
+        f"Latency p50={r['infer_p50_ms']} ms, p95={r['infer_p95_ms']} ms | Avg RTF={r['avg_rtf']}"
+    )
+    if r["top_word_fixes"]:
+        lines.append("   Top Pass 1 -> Pass 2 corrections (custom_vocab candidates):")
+        for (src, dst), cnt in r["top_word_fixes"][:8]:
+            lines.append(f"     ({cnt}x) {src} => {dst}")
+
+    s = report["speaker"]
+    lines.append("\n3. SPEAKER ID & DIARIZATION")
+    lines.append(
+        f"   Evals: {s['evals']} {s['sources']} | Merges: {s['merges']} | "
+        f"Infer p50={s['infer_p50_ms']} ms, p95={s['infer_p95_ms']} ms"
+    )
+    lines.append(f"   Decisions: {s['decisions']}")
+    lines.append(f"   Top-1 cosine p50={s['top1_sim_p50']} | Margin p50={s['margin_p50']}")
+    lines.append(f"   Cosine histogram: {s['sim_histogram']}")
+
+    res = report["resources"]
+    lines.append("\n4. SYSTEM & GPU DRIFT")
+    if res["samples"] > 0:
+        lines.append(
+            f"   RSS RAM: start={res['rss_start_mb']} MB -> end={res['rss_end_mb']} MB (peak={res['rss_peak_mb']} MB)"
+        )
+        lines.append(
+            f"   GPU VRAM: start={res['vram_start_mb']} MB -> end={res['vram_end_mb']} MB "
+            f"(peak={res['vram_peak_mb']} MB, avg util={res['gpu_util_avg_pct']}%)"
+        )
+    else:
+        lines.append("   No resource samples recorded yet (sampled every 30 s while live).")
+
+    # Actionable tuning hints
+    hints: list[str] = []
+    if r["dropped"] > 0:
+        hints.append(f"Refiner dropped {r['dropped']} utterance(s): queue saturated; consider faster refiner or larger queue.")
+    if a["clip_frames"] > 10:
+        hints.append(f"Detected {a['clip_frames']} clipped audio frames: lower source volume or check AGC headroom.")
+    new_cnt = s["decisions"].get("new", 0)
+    if s["merges"] >= 3 or (s["evals"] >= 20 and new_cnt > 0 and s["merges"] / max(1, new_cnt) >= 0.4):
+        hints.append("High speaker split + auto-merge rate: consider lowering speaker_threshold by 0.02-0.04 or raising min new-speaker duration.")
+    if res["rss_start_mb"] and res["rss_end_mb"] and (res["rss_end_mb"] - res["rss_start_mb"]) > 300:
+        hints.append(f"RSS RAM grew by {res['rss_end_mb'] - res['rss_start_mb']:.0f} MB during session: inspect buffer retention.")
+    if hints:
+        lines.append("\n5. DATA-DRIVEN TUNING HINTS")
+        for h in hints:
+            lines.append(f"   - {h}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Analyze Parakeet ASR diagnostic telemetry JSONL.")
+    parser.add_argument("path", nargs="?", help="Path to telemetry-*.jsonl (defaults to newest in telemetry/)")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON scorecard instead of text")
+    args = parser.parse_args(argv)
+
+    target = Path(args.path) if args.path else find_latest_telemetry()
+    if target is None or not target.is_file():
+        if args.path:
+            print(f"Telemetry file not found: {args.path}")
+        else:
+            print(
+                f"No telemetry .jsonl files found in {TELEMETRY_DIR}. "
+                "Enable 'Diagnostic Telemetry (.jsonl)' in Settings -> Captions & Audio -> Audio Device & Startup."
+            )
+        return 1
+
+    report = analyze_jsonl(target)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_scorecard(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

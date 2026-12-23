@@ -272,6 +272,8 @@ class CohereTranscribeOnnx:
         self._dec_enc_dtype: Any = np.float16
         self._enc_out_name: str = "last_hidden_state"
         self._ort: Any = None
+        self._shrink_run_opts: Any = None
+        self._call_count: int = 0
 
     @staticmethod
     def resolve_onnx_paths(model_dir: Path, precision: str) -> tuple[Path, Path] | None:
@@ -310,12 +312,24 @@ class CohereTranscribeOnnx:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
+        # Dynamic-shape encoder + KV-cached decoder: disable static memory pattern & CPU arena
+        # so variable utterance/decode lengths do not cause unbounded RSS/VRAM growth.
+        opts.enable_mem_pattern = False
+        opts.enable_cpu_mem_arena = False
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
 
         providers = cuda_ort_providers() if self.requested_provider == "cuda" else ["CPUExecutionProvider"]
         enc_sess = ort.InferenceSession(str(enc_path), opts, providers=providers)
         dec_sess = ort.InferenceSession(str(dec_path), opts, providers=providers)
+        shrink_opts = None
+        if enc_sess.get_providers()[0] == "CUDAExecutionProvider":
+            try:
+                ro = ort.RunOptions()
+                ro.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+                shrink_opts = ro
+            except Exception:
+                shrink_opts = None
 
         tok = _CohereTokenizer(self.model_dir / "tokenizer.json")
         prompt_ids = tok.build_prompt_ids(language=self.language, mode=self.transcript_mode, pnc=True)
@@ -355,6 +369,8 @@ class CohereTranscribeOnnx:
         self._dec_kv_specs = dec_kv_specs
         self._enc_kv_specs = enc_kv_specs
         self._ort = ort
+        self._shrink_run_opts = shrink_opts
+        self._call_count = 0
         self.active_provider = enc_sess.get_providers()[0]
 
     def unload(self) -> None:
@@ -365,6 +381,8 @@ class CohereTranscribeOnnx:
         self._dec_kv_specs = []
         self._enc_kv_specs = []
         self._ort = None
+        self._shrink_run_opts = None
+        self._call_count = 0
         self.active_provider = ""
 
     def _recognize_chunk_cpu(self, feats: np.ndarray, max_new_tokens: int) -> str:
@@ -418,6 +436,12 @@ class CohereTranscribeOnnx:
         nospeech_id = self._tok.nospeech_id
         generated: list[int] = []
 
+        self._call_count += 1
+        enc_run_opts = (
+            self._shrink_run_opts
+            if (self._shrink_run_opts is not None and (self._call_count % 16) == 0)
+            else None
+        )
         enc_io = None
         io_prefill = None
         io_ping = None
@@ -429,10 +453,15 @@ class CohereTranscribeOnnx:
                 enc_io = self._enc.io_binding()
                 enc_io.bind_cpu_input("input_features", feats_c)
                 enc_io.bind_output(self._enc_out_name, "cuda", 0)
-                self._enc.run_with_iobinding(enc_io)
+                if enc_run_opts is not None:
+                    self._enc.run_with_iobinding(enc_io, run_options=enc_run_opts)
+                else:
+                    self._enc.run_with_iobinding(enc_io)
                 enc_hidden_ov = enc_io.get_outputs()[0]
             else:
-                enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats_c})[0]
+                enc_hidden = self._enc.run(
+                    [self._enc_out_name], {"input_features": feats_c}, run_options=enc_run_opts
+                )[0]
                 enc_hidden = np.ascontiguousarray(enc_hidden.astype(self._dec_enc_dtype, copy=False))
                 enc_hidden_ov = ort.OrtValue.ortvalue_from_numpy(enc_hidden, "cuda", 0)
 

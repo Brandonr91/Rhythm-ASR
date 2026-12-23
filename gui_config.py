@@ -95,6 +95,7 @@ class OverlayConfig:
     provider: str = "cuda"            # cuda | cpu
     device: str = ""                  # "" = Windows default output loopback
     autostart_live: bool = True
+    telemetry_enabled: bool = False   # opt-in JSONL diagnostic telemetry in telemetry/
 
 
 LOOK_PRESETS: dict[str, dict] = {

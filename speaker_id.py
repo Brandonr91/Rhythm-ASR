@@ -607,6 +607,8 @@ class SpeakerDiarizer:
         self._utt_q: deque[tuple[int, np.ndarray, int]] = deque(maxlen=8)
         self._eval_gen: int = 0
         self._eval_thread: threading.Thread | None = None
+        self.on_telemetry: Callable[[str, dict], None] | None = None
+        self._pending_merge_telemetry: list[dict] = []
 
     @staticmethod
     def short_model_tag(model_name_or_choice: str) -> str:
@@ -814,16 +816,30 @@ class SpeakerDiarizer:
 
         dur_s = float(eval_pcm.size) / float(SAMPLE_RATE)
         quality = min(1.0, (dur_s / 3.0) * max(0.0, 1.0 - ov_ratio))
+        t_inf = time.perf_counter()
         emb = self.extract_embedding(eval_pcm)
+        infer_ms = (time.perf_counter() - t_inf) * 1000.0
         if emb is None:
             return self.current_speaker_id
+        telem: dict | None = {} if self.on_telemetry is not None else None
         sp_id, merges = self._assign(
             emb,
             post_pause=post_pause,
             quality=quality,
             allow_instant_new=False,
             expected_gen=job_gen,
+            telemetry_out=telem,
+            speech_s=dur_s,
         )
+        if telem and self.on_telemetry is not None:
+            telem["source"] = "live"
+            telem["speech_s"] = round(dur_s, 2)
+            telem["ov_ratio"] = round(ov_ratio, 3)
+            telem["infer_ms"] = round(infer_ms, 2)
+            try:
+                self.on_telemetry("speaker_eval", telem)
+            except Exception:
+                pass
         self._emit_merges(merges)
         return sp_id or self.current_speaker_id
 
@@ -928,6 +944,7 @@ class SpeakerDiarizer:
                 self._last_speech_t = 0.0
                 self._last_eval_t = 0.0
                 self._after_pause = True
+                self._pending_merge_telemetry.clear()
                 self.vad.reset()
         if keep_saved:
             self.load_saved_voiceprints()
@@ -1262,19 +1279,33 @@ class SpeakerDiarizer:
         if rms < self.SPEECH_RMS_THRESH * 0.75:
             return ""
 
+        t_inf = time.perf_counter()
         emb = self.extract_embedding(clean_pcm)
+        infer_ms = (time.perf_counter() - t_inf) * 1000.0
         if emb is None:
             return ""
 
         clean_s = float(clean_pcm.size) / float(SAMPLE_RATE)
         quality = min(1.0, 0.75 + 0.25 * min(1.0, clean_s / 5.0)) * max(0.0, 1.0 - ov_ratio)
+        telem: dict | None = {} if self.on_telemetry is not None else None
         sp_id, merges = self._assign(
             emb,
             post_pause=True,
             quality=quality,
             allow_instant_new=(clean_s >= 3.5 and ov_ratio < 0.10),
             expected_gen=expected_gen,
+            telemetry_out=telem,
+            speech_s=clean_s,
         )
+        if telem and self.on_telemetry is not None:
+            telem["source"] = "pass2"
+            telem["speech_s"] = round(clean_s, 2)
+            telem["ov_ratio"] = round(ov_ratio, 3)
+            telem["infer_ms"] = round(infer_ms, 2)
+            try:
+                self.on_telemetry("speaker_eval", telem)
+            except Exception:
+                pass
         self._emit_merges(merges)
         return sp_id
 
@@ -1378,12 +1409,21 @@ class SpeakerDiarizer:
         return self.current_speaker_id
 
     def _emit_merges(self, merges: list[tuple[str, str]]) -> None:
-        cb = self.on_speaker_merged
-        if cb is None or not merges:
+        with self._lock:
+            pending_telem = list(self._pending_merge_telemetry)
+            self._pending_merge_telemetry.clear()
+        if pending_telem and self.on_telemetry is not None:
+            for item in pending_telem:
+                try:
+                    self.on_telemetry("speaker_merge", item)
+                except Exception:
+                    pass
+        cb_merge = self.on_speaker_merged
+        if cb_merge is None or not merges:
             return
         for old_id, keep_id in merges:
             try:
-                cb(old_id, keep_id)
+                cb_merge(old_id, keep_id)
             except Exception as exc:
                 logger.debug("on_speaker_merged callback failed (%s -> %s): %s", old_id, keep_id, exc)
 
@@ -1446,6 +1486,15 @@ class SpeakerDiarizer:
                     if self._pending_id == old_id:
                         self._pending_id = keep_id
                     merges.append((old_id, keep_id))
+                    if self.on_telemetry is not None:
+                        self._pending_merge_telemetry.append({
+                            "old_id": old_id,
+                            "keep_id": keep_id,
+                            "centroid_sim": round(c_sim, 3),
+                            "exemplar_sim": round(max_ex_sim, 3),
+                            "sym_sim": round(sym_sim, 3),
+                            "reason": "auto",
+                        })
                     logger.info(
                         "Auto-merged duplicate speaker %s -> %s (centroid=%.3f, exemplar=%.3f, sym=%.3f)",
                         old_id,
@@ -1467,6 +1516,8 @@ class SpeakerDiarizer:
         quality: float = 0.7,
         allow_instant_new: bool = False,
         expected_gen: int | None = None,
+        telemetry_out: dict | None = None,
+        speech_s: float = 2.0,
     ) -> tuple[str, list[tuple[str, str]]]:
         with self._lock:
             if expected_gen is not None and expected_gen != self._eval_gen:
@@ -1483,12 +1534,38 @@ class SpeakerDiarizer:
                 self._active_id = sp.speaker_id
                 self._pending_id = ""
                 self._pending_hits = 0
+                if telemetry_out is not None:
+                    telemetry_out.update({
+                        "top1_id": sp.speaker_id,
+                        "top1_sim": -1.0,
+                        "top2_id": "",
+                        "top2_sim": -1.0,
+                        "margin": 0.0,
+                        "decision": "new",
+                        "active_speakers": 1,
+                    })
                 return self._active_id, []
 
             sims = [p.similarity(emb) for p in self._profiles]
-            best_idx = int(np.argmax(sims))
+            order = sorted(range(len(sims)), key=lambda i: sims[i], reverse=True)
+            best_idx = order[0]
             best_sim = sims[best_idx]
             best_prof = self._profiles[best_idx]
+            second_idx = order[1] if len(order) > 1 else -1
+            second_sim = sims[second_idx] if second_idx >= 0 else -1.0
+            second_id = self._profiles[second_idx].speaker_id if second_idx >= 0 else ""
+
+            def _record(decision: str) -> None:
+                if telemetry_out is not None:
+                    telemetry_out.update({
+                        "top1_id": best_prof.speaker_id,
+                        "top1_sim": round(float(best_sim), 3),
+                        "top2_id": second_id,
+                        "top2_sim": round(float(second_sim), 3),
+                        "margin": round(float(best_sim - second_sim), 3) if second_idx >= 0 else 0.0,
+                        "decision": decision,
+                        "active_speakers": len(self._profiles),
+                    })
 
             active_sim = -1.0
             for idx_p, prof in enumerate(self._profiles):
@@ -1504,7 +1581,9 @@ class SpeakerDiarizer:
                     if best_sim >= self.threshold + 0.02 and quality >= 0.45 and not best_prof.saved:
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
+                        _record("same")
                         return self._active_id, merges
+                    _record("same")
                     return self._active_id, []
 
                 # Hysteresis: ignore near-tie flips caused by room echo / tone shifts
@@ -1512,6 +1591,7 @@ class SpeakerDiarizer:
                 if self._active_id and active_sim >= (self.threshold - 0.05) and margin < self.SWITCH_MARGIN:
                     self._pending_id = ""
                     self._pending_hits = 0
+                    _record("hold")
                     return self._active_id, []
 
                 if (post_pause and margin >= self.SWITCH_MARGIN) or (
@@ -1524,7 +1604,9 @@ class SpeakerDiarizer:
                     if best_sim >= self.threshold + 0.04 and quality >= 0.55 and not best_prof.saved:
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
+                        _record("match")
                         return self._active_id, merges
+                    _record("match")
                     return self._active_id, []
 
                 if self._pending_id == cand_id:
@@ -1537,6 +1619,9 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    _record("match")
+                else:
+                    _record("hold")
                 return self._active_id, []
 
             session_guest_count = sum(1 for p in self._profiles if not p.saved)
@@ -1561,6 +1646,13 @@ class SpeakerDiarizer:
                     self._active_id = new_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    _record("new")
+                    return self._active_id, []
+
+                # Guard against spawning a ghost speaker on a short (<1.6s) borderline-similarity
+                # live window (e.g. 0.495 vs 0.52 threshold on a 1.27s breathy clip).
+                if (not allow_instant_new) and speech_s < 1.6 and best_sim >= (self.threshold - 0.035):
+                    _record("hold")
                     return self._active_id, []
 
                 if self._pending_id == "__new__":
@@ -1580,14 +1672,21 @@ class SpeakerDiarizer:
                         self._active_id = new_id
                         self._pending_id = ""
                         self._pending_hits = 0
+                        _record("new")
+                    else:
+                        _record("hold")
                     return self._active_id, []
                 self._pending_id = "__new__"
                 self._pending_hits = 1
+                _record("hold")
                 return self._active_id, []
 
             if not self._active_id or (best_sim - active_sim) >= self.SWITCH_MARGIN:
                 best_prof.seen_in_session = True
                 self._active_id = best_prof.speaker_id
+                _record("match")
+            else:
+                _record("hold")
             return self._active_id, []
 
     def _next_speaker_id_locked(self) -> str:
