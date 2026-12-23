@@ -111,11 +111,87 @@ def dedupe_boundary_overlap(
     return " ".join(trimmed)
 
 
-def parse_custom_vocab(raw: str) -> list[tuple[re.Pattern[str], str]]:
-    """Parse newline-separated 'heard => Replacement' (or 'heard -> Replacement') rules."""
-    rules: list[tuple[re.Pattern[str], str]] = []
+def _trie_to_regex(root: dict[str, dict]) -> str:
+    """Iteratively serialize a character prefix-trie into a greedy longest-first regex."""
+    def _collapse(node: dict[str, dict]) -> tuple[str, dict[str, dict]]:
+        parts: list[str] = []
+        cur = node
+        while len(cur) == 1 and "" not in cur:
+            ch, nxt = next(iter(cur.items()))
+            parts.append(re.escape(ch))
+            cur = nxt
+        return "".join(parts), cur
+
+    p0, n0 = _collapse(root)
+    stack: list[tuple[str, dict[str, dict], list[str], list[str]]] = [
+        (p0, n0, sorted(k for k in n0 if k != ""), [])
+    ]
+    while True:
+        prefix, node, keys, branches = stack[-1]
+        if len(branches) < len(keys):
+            ch = keys[len(branches)]
+            cp, cn = _collapse(node[ch])
+            stack.append((re.escape(ch) + cp, cn, sorted(k for k in cn if k != ""), []))
+            continue
+        has_end = "" in node
+        if not branches:
+            frag = prefix
+        elif len(branches) == 1:
+            tail = f"(?:{branches[0]})?" if has_end else branches[0]
+            frag = prefix + tail
+        else:
+            alt = "(?:" + "|".join(branches) + ")"
+            frag = prefix + (f"{alt}?" if has_end else alt)
+        stack.pop()
+        if not stack:
+            return frag
+        stack[-1][3].append(frag)
+
+
+class CustomVocabRules:
+    """Single-pass compiled custom_vocab matcher (O(text_len) via prefix-trie regex)."""
+
+    __slots__ = ("_pattern", "_mapping", "_count")
+
+    def __init__(self, pattern: re.Pattern[str] | None, mapping: dict[str, str], count: int) -> None:
+        self._pattern = pattern
+        self._mapping = mapping
+        self._count = count
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __bool__(self) -> bool:
+        return self._count > 0
+
+    def apply(self, text: str) -> str:
+        if not text or self._pattern is None:
+            return text
+        mapping = self._mapping
+
+        def _replace(match: re.Match[str]) -> str:
+            matched = match.group(0)
+            dst = mapping.get(matched.lower(), matched)
+            if matched and matched[0].isupper() and dst == dst.lower():
+                return _capitalize_first_alpha(dst)
+            return dst
+
+        return self._pattern.sub(_replace, text)
+
+
+_EMPTY_CUSTOM_VOCAB = CustomVocabRules(None, {}, 0)
+
+
+def parse_custom_vocab(raw: str) -> CustomVocabRules:
+    """Parse newline-separated 'heard => Replacement' (or 'heard -> Replacement') rules.
+
+    Compiles all rules into one prefix-trie alternation regex so multi-word phrases
+    match longest-first in a single O(text_len) pass, and later duplicate keys override
+    earlier ones cleanly.
+    """
     if not raw:
-        return rules
+        return _EMPTY_CUSTOM_VOCAB
+    mapping: dict[str, str] = {}
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -127,14 +203,36 @@ def parse_custom_vocab(raw: str) -> list[tuple[re.Pattern[str], str]]:
         src, dst = src.strip(), dst.strip()
         if not src or not dst:
             continue
-        pat = re.compile(rf"(?<!\w){re.escape(src)}(?!\w)", re.IGNORECASE)
-        rules.append((pat, dst))
-    return rules
+        mapping[src.lower()] = dst
+    if not mapping:
+        return _EMPTY_CUSTOM_VOCAB
+    trie: dict[str, dict] = {}
+    for key in mapping:
+        node = trie
+        for ch in key:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+    try:
+        body = _trie_to_regex(trie)
+        pattern = re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+    except (re.error, RecursionError):
+        # Fallback to flat depth-1 longest-first alternation if deeply nested groups exceed re._parser depth
+        try:
+            flat = "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
+            pattern = re.compile(rf"(?<!\w)(?:{flat})(?!\w)", re.IGNORECASE)
+        except (re.error, RecursionError):
+            return _EMPTY_CUSTOM_VOCAB
+    return CustomVocabRules(pattern, mapping, len(mapping))
 
 
-def apply_custom_vocab(text: str, rules: list[tuple[re.Pattern[str], str]]) -> str:
+def apply_custom_vocab(
+    text: str,
+    rules: CustomVocabRules | list[tuple[re.Pattern[str], str]],
+) -> str:
     if not text or not rules:
         return text
+    if isinstance(rules, CustomVocabRules):
+        return rules.apply(text)
     out = text
     for pat, repl in rules:
         out = pat.sub(repl, out)
@@ -257,7 +355,7 @@ class CaptionBuffer:
         self.pending: str = ""
         self.last_activity: float = 0.0
         self._vocab_raw: str = ""
-        self._vocab_rules: list[tuple[re.Pattern[str], str]] = []
+        self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
         self._items_ver: int = 0
         self._vocab_cache_key: tuple[int, str] | None = None
         self._vocab_cached_prefix_norm: list[tuple[str, str]] = []
@@ -275,7 +373,7 @@ class CaptionBuffer:
     def current_seq(self) -> int:
         return self._next_seq
 
-    def _get_vocab(self, cfg: OverlayConfig) -> list[tuple[re.Pattern[str], str]]:
+    def _get_vocab(self, cfg: OverlayConfig) -> CustomVocabRules:
         if cfg.custom_vocab != self._vocab_raw:
             self._vocab_raw = cfg.custom_vocab
             self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
@@ -584,9 +682,9 @@ class TranscriptLogger:
         self._has_pending_snapshot: bool = False
         self._ephemeral_seq: int = -1
         self._vocab_raw: str = ""
-        self._vocab_rules: list[tuple[re.Pattern[str], str]] = []
+        self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
 
-    def _get_vocab(self, cfg: OverlayConfig) -> list[tuple[re.Pattern[str], str]]:
+    def _get_vocab(self, cfg: OverlayConfig) -> CustomVocabRules:
         if cfg.custom_vocab != self._vocab_raw:
             self._vocab_raw = cfg.custom_vocab
             self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
