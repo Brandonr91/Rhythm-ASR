@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import urllib.request
@@ -261,17 +262,45 @@ def download_cohere_nano(precision: str = "fp32") -> Path:
     return COHERE_NANO_DIR
 
 
-def main() -> int:
-    download_redimnet2_b6()
-    download_resnet293()
+def main(argv: list[str] | None = None) -> int:
+    from download_speaker_model import download_speaker_model
+
+    parser = argparse.ArgumentParser(description="Download Parakeet ASR Pro ONNX speaker, VAD, and refiner models.")
+    parser.add_argument(
+        "--tier",
+        choices=("best", "fast", "balanced", "eco", "all"),
+        default="all",
+        help="Model tier to download (default: all). 'best'=Cohere 2B, 'fast'=Cohere Nano, 'balanced'=TDT v3 INT8, 'eco'=CAM++ CPU Speaker ID + VAD + Seg.",
+    )
+    args = parser.parse_args(argv)
+    tier = args.tier
+
     download_silero_vad()
     download_pyannote_segmentation()
-    download_refiner()
-    download_tdt_v2()
-    download_canary_1b()
-    download_cohere_2b()
-    download_cohere_nano()
-    print("\nAll Pro & Max Accuracy models ready.")
+
+    if tier == "eco":
+        download_speaker_model()
+        print("\nEco tier models ready (CAM++ CPU Speaker ID + Silero VAD + pyannote Segmentation).")
+        return 0
+
+    download_redimnet2_b6()
+    if tier == "best":
+        download_cohere_2b()
+    elif tier == "fast":
+        download_cohere_nano()
+    elif tier == "balanced":
+        download_refiner("int8")
+    else:
+        download_speaker_model()
+        download_resnet293()
+        download_refiner("fp32")
+        download_refiner("int8")
+        download_tdt_v2()
+        download_canary_1b()
+        download_cohere_2b()
+        download_cohere_nano()
+
+    print(f"\nModels ready for tier '{tier}'.")
     return 0
 
 

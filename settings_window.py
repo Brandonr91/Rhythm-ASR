@@ -911,7 +911,7 @@ class TranscriptAnalyzerDialog(QDialog):
 
         needs_llm = bool(llm_mods or has_custom)
 
-        # Free RTX 5080 VRAM before local LLM inference if enabled (flushing any active logged words first)
+        # Free GPU VRAM before local LLM inference if enabled (flushing any active logged words first)
         if (
             needs_llm
             and self.unload_gpu_btn.isChecked()
@@ -1504,7 +1504,7 @@ class SettingsWindow(QWidget):
 
         self.step_combo = QComboBox()
         self.step_combo.setObjectName("iosInlineCombo")
-        self.step_combo.addItem("80 ms · RTX 5080", 1)
+        self.step_combo.addItem("80 ms · Ultra-Fast", 1)
         self.step_combo.addItem("160 ms · Fast", 2)
         self.step_combo.addItem("240 ms · Balanced", 3)
         self._compact_combo(self.step_combo, 195)
@@ -1614,7 +1614,7 @@ class SettingsWindow(QWidget):
 
         self.audio_sys_disc = IOSDisclosureSection(
             "Audio Device & Startup",
-            "Windows Default · RTX 5080 CUDA",
+            "Windows Default · NVIDIA CUDA",
             stacked_summary=True,
         )
         as_card = IOSCard()
@@ -1626,7 +1626,7 @@ class SettingsWindow(QWidget):
         as_card.add_row("Audio Output (WASAPI)", self.device_combo)
 
         self.provider_combo = QComboBox()
-        self.provider_combo.addItem("GPU (RTX 5080 CUDA)", "cuda")
+        self.provider_combo.addItem("GPU (NVIDIA CUDA)", "cuda")
         self.provider_combo.addItem("CPU", "cpu")
         self._compact_combo(self.provider_combo, 220)
         self.provider_combo.setMinimumWidth(180)
@@ -2428,7 +2428,7 @@ class SettingsWindow(QWidget):
         if idx_dev >= 0:
             self.device_combo.setCurrentIndex(idx_dev)
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
-        prov_short = "RTX 5080 CUDA" if cfg.provider == "cuda" else "CPU"
+        prov_short = "NVIDIA CUDA" if cfg.provider == "cuda" else "CPU"
         auto_short = " · Auto-start" if cfg.autostart_live else ""
         self.audio_sys_disc.set_summary(f"{dev_short} · {prov_short}{auto_short}")
 
@@ -2568,7 +2568,7 @@ class SettingsWindow(QWidget):
         cfg.autostart_live = self.autostart_switch.isChecked()
         cfg.telemetry_enabled = self.telemetry_switch.isChecked()
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
-        prov_short = "RTX 5080 CUDA" if cfg.provider == "cuda" else "CPU"
+        prov_short = "NVIDIA CUDA" if cfg.provider == "cuda" else "CPU"
         auto_short = " · Auto-start" if cfg.autostart_live else ""
         self.audio_sys_disc.set_summary(f"{dev_short} · {prov_short}{auto_short}")
         self.ctrl.apply_overlay_settings()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -344,9 +345,42 @@ def apply_model_preset(cfg: OverlayConfig, preset_name: str) -> bool:
     return True
 
 
+def detect_gpu_vram_mb() -> int:
+    """Return primary NVIDIA GPU total VRAM in MiB via nvidia-smi, or 0 if unavailable."""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            creationflags=creationflags,
+            text=True,
+        )
+        first = out.strip().splitlines()[0].strip()
+        return max(0, int(float(first)))
+    except Exception:
+        return 0
+
+
+def default_config_for_hardware(vram_mb: int | None = None) -> OverlayConfig:
+    """Pick an OOM-free starter preset on first launch based on detected NVIDIA VRAM."""
+    cfg = OverlayConfig()
+    vram = detect_gpu_vram_mb() if vram_mb is None else int(vram_mb)
+    if vram >= 11500:
+        apply_model_preset(cfg, "Best · Cohere 2B (Multi)")
+    elif vram >= 7500:
+        apply_model_preset(cfg, "Balanced · TDT v3 INT8 (Multi)")
+    elif vram >= 3500:
+        apply_model_preset(cfg, "Eco · Low VRAM (EN)")
+    else:
+        apply_model_preset(cfg, "Eco · Low VRAM (EN)")
+        cfg.provider = "cpu"
+    return cfg
+
+
 def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
     if not path.is_file():
-        return OverlayConfig()
+        return default_config_for_hardware()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):

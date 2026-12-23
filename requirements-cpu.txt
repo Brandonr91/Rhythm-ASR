@@ -1,0 +1,10 @@
+# CPU-only dependencies for Windows laptops / non-NVIDIA PCs (no CUDA DLL download)
+# Target: Windows 10/11 x64, Python 3.11-3.13
+onnxruntime==1.23.2
+onnx-asr==0.12.0
+soxr==1.1.0
+numpy
+soundfile
+PySide6-Essentials==6.12.0
+PyAudioWPatch
+huggingface-hub

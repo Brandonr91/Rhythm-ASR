@@ -132,24 +132,37 @@ Evaluated zero-leakage on 73 unseen LibriSpeech `test-clean` + `test-other` spea
 
 ---
 
-## Setup & Installation (Windows 11, Python 3.13)
+## Setup & Installation (Windows 10/11, Python 3.11 to 3.13)
 
-Run sequentially in PowerShell from the repository root:
+### Option A: One-Command Setup (Recommended)
+Double-click **`launch.bat`** (auto-runs setup if `.venv` does not exist) or run `setup.ps1` in PowerShell:
+
+```powershell
+# Auto-detects NVIDIA GPU VRAM (or CPU-only fallback), installs matching runtime, and downloads only your tier's models
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+
+# Optional: choose a specific tier (best | fast | balanced | eco | cpu | all) and create a Start Menu shortcut
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Tier fast -Shortcut
+```
+
+On first launch without an existing `config.json`, the app automatically selects an OOM-free starter preset matched to your GPU VRAM (or CPU mode on non-NVIDIA laptops).
+
+### Option B: Manual Setup (PowerShell)
 
 ```powershell
 # 1. Create and populate the isolated virtual environment
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt      # NVIDIA CUDA GPUs
+# .\.venv\Scripts\python.exe -m pip install -r requirements-cpu.txt # CPU-only laptops
 
-# 2. Verify RTX CUDA 12 / cuDNN 9 DLL resolution
+# 2. Verify CUDA 12 / cuDNN 9 DLL resolution (NVIDIA GPUs only)
 .\.venv\Scripts\python.exe verify_cuda.py
 
 # 3. Download ONNX models (HF_HUB_DISABLE_XET=1 avoids Windows hf-xet stalls)
 $env:HF_HUB_DISABLE_XET = "1"
 .\.venv\Scripts\python.exe download_model.py
-.\.venv\Scripts\python.exe download_speaker_model.py
-.\.venv\Scripts\python.exe download_pro_models.py
+.\.venv\Scripts\python.exe download_pro_models.py --tier best  # or fast | balanced | eco | all
 ```
 
 ### Optional Local LLM Setup (for Transcript Analyzer)
@@ -221,16 +234,32 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `audit_voiceprints.py` | Offline `$0` voiceprint health audit, outlier pruning, merging, and compaction CLI |
 | `bench_*.py` | Reproducible ASR and speaker diarization benchmark runners (`bench_results/` outputs) |
 | `transcribe_stream.py` | Standalone terminal streaming transcription CLI |
+| `setup.ps1` / `launch.bat` | One-command Windows hardware-detecting installer (`-Tier`, `-Shortcut`) and launcher |
+| `requirements.txt` / `requirements-cpu.txt` | Pinned NVIDIA CUDA 12 (`onnxruntime-gpu`) and CPU-only (`onnxruntime`) dependency manifests |
+| `config.example.json` | Clean reference starter configuration (`config.json` is auto-generated locally and gitignored) |
 | `OPTIMIZATION_LOG.md` | Commit-by-commit optimization ledger, 1:1 reproducible telemetry progression, and verified engineering invariants |
+| `LICENSE` | MIT License for the Parakeet ASR Pro application code |
+
+---
+
+## License & Upstream Model Credits
+
+* **Application Code:** Released under the [MIT License](LICENSE).
+* **Upstream Open-Weight Models (downloaded locally at setup time, governed by their respective licenses):**
+  * **NVIDIA NeMo (`Parakeet Unified 0.6B`, `Parakeet TDT 0.6B v2/v3`, `Canary-1B-v2`):** NVIDIA (`CC-BY-4.0`)
+  * **Cohere Transcribe 2 (`2B` & `450M Nano` ONNX):** Cohere / `onnx-community` (`Apache-2.0`)
+  * **ReDimNet2-B6 & WeSpeaker (`ResNet293-LM`, `CAM++`):** IDRnd / WeSpeaker / `k2-fsa` / `soniqo`
+  * **Silero VAD v5 (`silero_vad.onnx`):** Silero Team (`MIT`)
+  * **pyannote-segmentation-3.0 (`model.onnx`):** pyannote (`MIT`)
 
 ---
 
 ## Privacy, Git Hygiene & Optional Cleanup
 
-* **Local-Only Runtime Data:** `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `parakeet-asr.log`, raw `.wav`/`.flac`/`.mp3`/`.npz` captures, and `.env` secrets are excluded via `.gitignore`.
+* **Local-Only Runtime Data:** `config.json`, `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `parakeet-asr.log`, raw `.wav`/`.flac`/`.mp3`/`.npz` captures, and `.env` secrets are excluded via `.gitignore`.
 * **No Stored Cloud Secrets:** Custom OpenAI-compatible endpoints in the Analyzer store only an environment variable name (never a raw API key).
 * **Optional Windows Shortcut Cleanup:**
   ```powershell
-  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Parakeet ASR Pro.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Parakeet ASR Pro.lnk" -ErrorAction SilentlyContinue
   ```

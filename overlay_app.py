@@ -1,4 +1,4 @@
-"""Parakeet ASR 5K2K OLED Overlay + RTX 5080 Pro Suite (Low-Latency, ResNet293+VAD, TDT Refiner).
+"""Parakeet ASR Pro OLED Overlay (Low-Latency Streaming, Speaker ID + VAD, 2nd-Pass Refiner).
 
 Launch:
   pythonw.exe overlay_app.py             # quiet tray start (ideal for Windows Startup)
@@ -1462,7 +1462,7 @@ class OverlayApp(QObject):
 
     def _build_tray_menu(self) -> None:
         menu = QMenu()
-        hdr = menu.addAction("Parakeet ASR Pro (RTX 5080)")
+        hdr = menu.addAction("Parakeet ASR Pro")
         hdr.setEnabled(False)
         menu.addSeparator()
         self.act_toggle = menu.addAction("Pause captions (Ctrl+Alt+S)", self.toggle_live)

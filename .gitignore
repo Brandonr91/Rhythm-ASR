@@ -20,7 +20,8 @@ telemetry/
 *.tmp
 *.partial
 
-# Personal speaker voiceprints & saved transcripts
+# Personal config, speaker voiceprints, and saved transcripts
+config.json
 voiceprints.json
 transcripts/
 
