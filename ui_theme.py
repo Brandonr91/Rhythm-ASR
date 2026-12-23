@@ -127,13 +127,21 @@ QLabel#iosStatusTitle {{
     color: {p['text']};
 }}
 
-QLabel#iosStatusBadge {{
+QLabel#iosStatusBadge, QPushButton#iosStatusBadge {{
     background-color: {p['success_container']};
     color: {p['on_success_container']};
+    border: none;
     border-radius: 9px;
+    min-height: 18px;
+    max-height: 20px;
     padding: 2px 8px;
     font-size: 11px;
     font-weight: 600;
+}}
+
+QPushButton#iosStatusBadge:hover {{
+    background-color: {p['on_success_container']};
+    color: {p['surface']};
 }}
 
 QLabel#iosDeviceSub {{
@@ -186,8 +194,62 @@ QFrame#iosCard QComboBox, QFrame#iosCard QSpinBox, QFrame#iosCard QDoubleSpinBox
     background-color: {p['surface_high']};
 }}
 
+QFrame#iosCard QComboBox#iosInlineCombo {{
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 2px 4px;
+    color: {p['text_muted']};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QFrame#iosCard QComboBox#iosInlineCombo:hover {{
+    background-color: {p['surface_high']};
+    color: {p['text']};
+}}
+
 QFrame#iosCard QLineEdit, QFrame#iosCard QPlainTextEdit {{
     background-color: {p['input_bg']};
+}}
+
+QToolButton#iosQuickTile {{
+    background-color: {p['surface_high']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+    padding: 5px 2px 4px 2px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QToolButton#iosQuickTile:hover {{
+    background-color: {p['surface_highest']};
+    border-color: {p['border_strong']};
+}}
+
+QToolButton#iosQuickTile:pressed {{
+    background-color: {p['surface_container']};
+}}
+
+QPushButton#iosDisclosureBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    min-height: 40px;
+    padding: 0px;
+    text-align: left;
+}}
+
+QPushButton#iosDisclosureBtn:hover {{
+    background-color: {p['surface_container']};
+}}
+
+QLabel#iosChevron {{
+    color: {p['text_muted']};
+    font-size: 16px;
+    font-weight: 600;
+    padding-left: 2px;
 }}
 
 QWidget#iosRowHolder {{
@@ -259,7 +321,7 @@ QPushButton#secondaryPillBtn:hover {{
     border-color: {p['border_strong']};
 }}
 
-QPushButton#tintActionBtn {{
+QPushButton#tintActionBtn, QFrame#iosCard QPushButton#tintActionBtn {{
     background-color: {p['primary_container']};
     color: {p['on_primary_container']};
     border: 1px solid {p['border']};
@@ -271,7 +333,7 @@ QPushButton#tintActionBtn {{
     font-weight: 600;
 }}
 
-QPushButton#tintActionBtn:hover {{
+QPushButton#tintActionBtn:hover, QFrame#iosCard QPushButton#tintActionBtn:hover {{
     background-color: {p['primary']};
     color: #FFFFFF;
     border-color: {p['primary']};
@@ -554,7 +616,7 @@ QLineEdit, QPlainTextEdit, QTextEdit {{
     selection-color: #FFFFFF;
 }}
 
-QPlainTextEdit#iosMonoEdit, QTextEdit#iosLiveLog {{
+QPlainTextEdit#iosMonoEdit, QTextEdit#iosLiveLog, QTextEdit#logView {{
     font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 11.5px;
 }}

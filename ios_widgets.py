@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QFrame,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -422,3 +423,207 @@ class IOSCard(QFrame):
         col.addWidget(slider)
         self._lay.addWidget(holder)
         self._count += 1
+
+
+def make_vector_icon(kind: str, color_hex: str = "#F2F4FA", size: int = 16) -> QIcon:
+    """Render crisp anti-aliased vector icons matching Stitch Material Symbols."""
+    dpr = 2
+    px = size * dpr
+    pm = QPixmap(px, px)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = QColor(color_hex)
+    pen = QPen(c, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    s = float(size)
+    cx, cy = s / 2.0, s / 2.0
+
+    if kind == "locate":
+        r = s * 0.28
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(cx, cy), s * 0.08, s * 0.08)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(cx, s * 0.08), QPointF(cx, cy - r))
+        p.drawLine(QPointF(cx, cy + r), QPointF(cx, s * 0.92))
+        p.drawLine(QPointF(s * 0.08, cy), QPointF(cx - r, cy))
+        p.drawLine(QPointF(cx + r, cy), QPointF(s * 0.92, cy))
+    elif kind == "test":
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.22, s * 0.76, s * 0.56), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.26, s * 0.45), QPointF(s * 0.52, s * 0.45))
+        p.drawLine(QPointF(s * 0.62, s * 0.45), QPointF(s * 0.74, s * 0.45))
+        p.drawLine(QPointF(s * 0.26, s * 0.62), QPointF(s * 0.38, s * 0.62))
+        p.drawLine(QPointF(s * 0.48, s * 0.62), QPointF(s * 0.74, s * 0.62))
+    elif kind in ("lock", "lock_open"):
+        p.drawRoundedRect(QRectF(s * 0.22, s * 0.46, s * 0.56, s * 0.42), 2.2, 2.2)
+        path = QPainterPath()
+        if kind == "lock":
+            path.moveTo(s * 0.34, s * 0.46)
+            path.lineTo(s * 0.34, s * 0.32)
+            path.arcTo(QRectF(s * 0.34, s * 0.16, s * 0.32, s * 0.32), 180, -180)
+            path.lineTo(s * 0.66, s * 0.46)
+        else:
+            path.moveTo(s * 0.34, s * 0.46)
+            path.lineTo(s * 0.34, s * 0.30)
+            path.arcTo(QRectF(s * 0.34, s * 0.14, s * 0.32, s * 0.30), 180, -155)
+        p.drawPath(path)
+    elif kind == "snap":
+        p.drawLine(QPointF(cx, s * 0.16), QPointF(cx, s * 0.66))
+        p.drawLine(QPointF(cx - s * 0.20, s * 0.48), QPointF(cx, s * 0.66))
+        p.drawLine(QPointF(cx + s * 0.20, s * 0.48), QPointF(cx, s * 0.66))
+        p.drawLine(QPointF(s * 0.20, s * 0.84), QPointF(s * 0.80, s * 0.84))
+    elif kind == "pause_circle":
+        p.drawEllipse(QPointF(cx, cy), s * 0.40, s * 0.40)
+        p.drawLine(QPointF(cx - s * 0.12, cy - s * 0.15), QPointF(cx - s * 0.12, cy + s * 0.15))
+        p.drawLine(QPointF(cx + s * 0.12, cy - s * 0.15), QPointF(cx + s * 0.12, cy + s * 0.15))
+    elif kind == "play_circle":
+        p.drawEllipse(QPointF(cx, cy), s * 0.40, s * 0.40)
+        tri = QPainterPath()
+        tri.moveTo(cx - s * 0.09, cy - s * 0.16)
+        tri.lineTo(cx + s * 0.18, cy)
+        tri.lineTo(cx - s * 0.09, cy + s * 0.16)
+        tri.closeSubpath()
+        p.setBrush(c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(tri)
+
+    p.end()
+    return QIcon(pm)
+
+
+class IOSQuickActionButton(QToolButton):
+    """Vertical icon-above-label quick action tile matching Stitch 4-column header bar."""
+
+    def __init__(self, label: str, icon_kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("iosQuickTile")
+        self._icon_kind = icon_kind
+        self._color_hex = "#F2F4FA"
+        self.setText(label)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        self.setIconSize(QSize(16, 16))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(48)
+        self._refresh_icon()
+
+    def set_icon_kind(self, kind: str) -> None:
+        if kind != self._icon_kind:
+            self._icon_kind = kind
+            self._refresh_icon()
+
+    def set_theme_color(self, color_hex: str) -> None:
+        self._color_hex = color_hex
+        self._refresh_icon()
+
+    def _refresh_icon(self) -> None:
+        self.setIcon(make_vector_icon(self._icon_kind, self._color_hex, size=16))
+
+
+class _DisclosureHeaderButton(QPushButton):
+    """QPushButton whose sizeHint delegates to its child layout so stacked labels never clip."""
+
+    def __init__(self, min_h: int = 42, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._min_h = int(min_h)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        lay = self.layout()
+        if lay is not None:
+            sh = lay.sizeHint()
+            return QSize(sh.width(), max(self._min_h, sh.height()))
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        lay = self.layout()
+        if lay is not None:
+            sh = lay.minimumSize()
+            return QSize(sh.width(), max(self._min_h, sh.height()))
+        return super().minimumSizeHint()
+
+
+class IOSDisclosureSection(QWidget):
+    """Collapsible iOS disclosure row (Title + summary + chevron) expanding inline content."""
+
+    toggled = Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        summary: str = "",
+        stacked_summary: bool = True,
+        expanded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._expanded = bool(expanded)
+        self._stacked = bool(stacked_summary)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.header_btn = _DisclosureHeaderButton(min_h=54 if self._stacked else 42)
+        self.header_btn.setObjectName("iosDisclosureBtn")
+        self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_btn.clicked.connect(self.toggle)
+
+        h_lay = QHBoxLayout(self.header_btn)
+        h_lay.setContentsMargins(14, 10, 14, 10)
+        h_lay.setSpacing(8)
+
+        if self._stacked:
+            left = QVBoxLayout()
+            left.setContentsMargins(0, 0, 0, 0)
+            left.setSpacing(2)
+            self.title_lbl = QLabel(title)
+            self.title_lbl.setObjectName("iosRowTitle")
+            self.summary_lbl = QLabel(summary)
+            self.summary_lbl.setObjectName("iosRowSub")
+            left.addWidget(self.title_lbl)
+            left.addWidget(self.summary_lbl)
+            h_lay.addLayout(left, 1)
+        else:
+            self.title_lbl = QLabel(title)
+            self.title_lbl.setObjectName("iosRowTitle")
+            self.summary_lbl = QLabel(summary)
+            self.summary_lbl.setObjectName("iosMonoMuted")
+            self.summary_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            h_lay.addWidget(self.title_lbl)
+            h_lay.addWidget(self.summary_lbl, 1)
+
+        self.chev_lbl = QLabel("⌄" if self._expanded else "›")
+        self.chev_lbl.setObjectName("iosChevron")
+        h_lay.addWidget(self.chev_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addWidget(self.header_btn)
+
+        self.body_wrap = QWidget()
+        self.body_wrap.setObjectName("iosDisclosureBody")
+        self.body_lay = QVBoxLayout(self.body_wrap)
+        self.body_lay.setContentsMargins(14, 4, 14, 10)
+        self.body_lay.setSpacing(8)
+        self.body_wrap.setVisible(self._expanded)
+        outer.addWidget(self.body_wrap)
+
+    def set_summary(self, text: str) -> None:
+        self.summary_lbl.setText(text)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        if expanded == self._expanded:
+            return
+        self._expanded = expanded
+        self.body_wrap.setVisible(expanded)
+        self.chev_lbl.setText("⌄" if expanded else "›")
+        self.toggled.emit(expanded)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)

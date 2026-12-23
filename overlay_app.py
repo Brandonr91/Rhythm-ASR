@@ -72,7 +72,7 @@ from gui_config import (
     save_config,
 )
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
-from settings_window import SaveTranscriptDialog, SettingsWindow
+from settings_window import SaveTranscriptDialog, SettingsWindow, TranscriptAnalyzerDialog
 from speaker_id import SpeakerDiarizer, speaker_color
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
 from ui_theme import UI_THEMES, build_stylesheet
@@ -115,6 +115,22 @@ def _setup_logging() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=handlers,
     )
+
+    def _log_uncaught(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+
+    def _log_thread_exc(args) -> None:
+        logger.error(
+            "Uncaught thread exception in %s",
+            getattr(args.thread, "name", "unknown"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _log_uncaught
+    threading.excepthook = _log_thread_exc
 
 
 def _make_font(cfg: OverlayConfig) -> QFont:
@@ -1243,6 +1259,8 @@ class OverlayApp(QObject):
         self.worker = CaptureWorker(self.cfg, self.diarizer)
         self.settings_win: SettingsWindow | None = None
         self._save_dialog: SaveTranscriptDialog | None = None
+        self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
+        self.last_saved_transcript_path: Path | None = None
         self.last_state: str = "loading"
         self.last_status: str = "Starting..."
 
@@ -1293,6 +1311,10 @@ class OverlayApp(QObject):
         self.act_unload_gpu.setEnabled(False)
         self.act_logging = menu.addAction("Stop logging", self.toggle_logging)
         self.act_save_as = menu.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
+        self.act_analyze = menu.addAction(
+            "Analyze / Summarize transcript...",
+            lambda: self.open_transcript_analyzer("tray"),
+        )
         menu.addSeparator()
         self.act_visible = QAction("Show overlay (Ctrl+Alt+H)", menu, checkable=True)
         self.act_visible.setChecked(self.cfg.visible)
@@ -1339,6 +1361,9 @@ class OverlayApp(QObject):
         if self._save_dialog is not None:
             self._save_dialog.setStyleSheet(qss)
             self._apply_win_titlebar_theme(self._save_dialog, dark=(self.cfg.ui_theme != "Light"))
+        if self._analyzer_dialog is not None:
+            self._analyzer_dialog.apply_theme(self.cfg.ui_theme)
+            self._apply_win_titlebar_theme(self._analyzer_dialog, dark=(self.cfg.ui_theme != "Light"))
         if self.tray.contextMenu() is not None:
             self.tray.contextMenu().setStyleSheet(qss)
         if persist:
@@ -1527,10 +1552,11 @@ class OverlayApp(QObject):
                     self.settings_win.sync_transcript_view()
             self.cfg.transcript_logging_enabled = False
             save_config(self.cfg)
-            if self.transcript.has_unsaved:
-                self.prompt_save_transcript(reason="stop_logging")
-            elif self.transcript.bound_filename:
+            last_path = self.transcript.session_file
+            need_save_prompt = self.transcript.has_unsaved
+            if not need_save_prompt and self.transcript.bound_filename:
                 saved_name = self.transcript.bound_filename
+                self.last_saved_transcript_path = last_path
                 self.transcript.unbind_session()
                 self.tray.showMessage(
                     "Parakeet ASR",
@@ -1538,12 +1564,18 @@ class OverlayApp(QObject):
                     QSystemTrayIcon.MessageIcon.Information,
                     2200,
                 )
+            self._sync_menus()
+            if need_save_prompt:
+                self.prompt_save_transcript(reason="stop_logging")
+            if self.cfg.summary_auto_open_on_stop and self.transcript.record_count > 0:
+                self.open_transcript_analyzer(reason="stop_logging", source_path=last_path)
+            return
         else:
             # Discard any unlogged mid-sentence fragments before starting a new log session
             self.transcript.force_flush(self.cfg, logging_enabled=False)
             self.cfg.transcript_logging_enabled = True
             save_config(self.cfg)
-        self._sync_menus()
+            self._sync_menus()
 
     def prompt_save_transcript(self, reason: str = "save_as") -> None:
         """Open a non-blocking themed filename dialog without pausing live captions or logging."""
@@ -1572,6 +1604,30 @@ class OverlayApp(QObject):
     def _on_save_dialog_closed(self, _code: int = 0) -> None:
         self._save_dialog = None
 
+    def open_transcript_analyzer(
+        self,
+        reason: str = "manual",
+        source_path: Path | None = None,
+    ) -> None:
+        """Open or focus the non-blocking toggle-able End-of-Recording Analyzer dialog."""
+        eff_path = source_path or self.transcript.session_file or self.last_saved_transcript_path
+        if self._analyzer_dialog is not None and self._analyzer_dialog.isVisible():
+            self._analyzer_dialog.reload_active_session(fallback_path=eff_path, force=False)
+            _bring_window_front(self._analyzer_dialog)
+            return
+        parent = self.settings_win if (self.settings_win and self.settings_win.isVisible()) else None
+        dlg = TranscriptAnalyzerDialog(self, source_path=eff_path, parent=parent)
+        dlg.apply_theme(self.cfg.ui_theme)
+        dlg.finished.connect(self._on_analyzer_dialog_closed)
+        dlg.destroyed.connect(lambda _obj=None: self._on_analyzer_dialog_closed())
+        self._analyzer_dialog = dlg
+        dlg.show()
+        self._apply_win_titlebar_theme(dlg, dark=(self.cfg.ui_theme != "Light"))
+        _bring_window_front(dlg)
+
+    def _on_analyzer_dialog_closed(self, _code: int = 0) -> None:
+        self._analyzer_dialog = None
+
     def _finish_save_transcript(self, folder: Path, raw_name: str, reason: str) -> None:
         clean_name = self.transcript.sanitize_filename(raw_name)
         target = Path(folder) / clean_name
@@ -1583,6 +1639,7 @@ class OverlayApp(QObject):
                 bind_session=bind,
                 include_pending=bool(self.cfg.transcript_logging_enabled),
             )
+            self.last_saved_transcript_path = saved
             self.tray.showMessage(
                 "Parakeet ASR",
                 f"Saved transcript to {saved.name}.",
@@ -1618,6 +1675,8 @@ class OverlayApp(QObject):
             self._sync_menus()
             if self.transcript.has_unsaved:
                 self.prompt_save_transcript(reason="pause")
+            if self.cfg.summary_auto_open_on_stop and self.transcript.record_count > 0:
+                self.open_transcript_analyzer(reason="pause")
         else:
             self.worker.start()
             self._sync_menus()
@@ -1853,6 +1912,9 @@ class OverlayApp(QObject):
         if self._save_dialog is not None:
             self._save_dialog.close()
             self._save_dialog = None
+        if self._analyzer_dialog is not None:
+            self._analyzer_dialog.close()
+            self._analyzer_dialog = None
         self.worker.stop()
         self.worker.unload_engine()
         self.diarizer.unload()

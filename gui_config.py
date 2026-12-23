@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+
+from transcript_analyzer import default_summary_modules, normalize_summary_modules
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 
@@ -55,6 +57,17 @@ class OverlayConfig:
     transcript_autosave: bool = False
     transcript_dir: str = ""          # "" = <project>/transcripts
     copy_lines_count: int = 10
+
+    # End-of-recording Transcript Analyzer (all modules toggle-able, never locked)
+    summary_provider: str = "ollama"       # ollama | lmstudio | openai_compat
+    summary_model: str = "qwen3.5:9b"
+    summary_base_url: str = ""             # "" = provider default localhost URL
+    summary_api_key_env: str = ""          # env var name only (never raw keys)
+    summary_fast_no_think: bool = True
+    summary_auto_open_on_stop: bool = False
+    summary_auto_save_md: bool = True
+    summary_unload_asr_gpu: bool = True
+    summary_modules: dict[str, bool] = field(default_factory=default_summary_modules)
 
     # Speaker identification (ReDimNet2-B6 / WeSpeaker ResNet293-LM / CAM++ ONNX + Silero VAD)
     speaker_id_enabled: bool = True
@@ -341,6 +354,8 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         filtered = {k: v for k, v in raw.items() if k in valid}
         if isinstance(filtered.get("model_preset"), str):
             filtered["model_preset"] = normalize_model_preset(filtered["model_preset"])
+        if "summary_modules" in filtered:
+            filtered["summary_modules"] = normalize_summary_modules(filtered["summary_modules"])
         return OverlayConfig(**filtered)
     except Exception:
         return OverlayConfig()
