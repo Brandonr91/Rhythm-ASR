@@ -86,7 +86,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
     for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "setup.ps1", "launch.bat", "config.example.json"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "5080" not in txt, f"Hardcoded '5080' found in {rel}"
-        assert "C:\\Users\\natan" not in txt and "c:\\users\\natan" not in txt.lower(), f"Hardcoded personal user path in {rel}"
+        assert not re.search(r"[A-Za-z]:\\Users\\(?!<)[A-Za-z0-9._-]+", txt, re.IGNORECASE), f"Hardcoded personal user path in {rel}"
 
     # Windows PowerShell 5.1 AST syntax check on setup.ps1 (when powershell.exe exists)
     ps_exe = shutil.which("powershell.exe") if os.name == "nt" else None
