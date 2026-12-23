@@ -316,6 +316,7 @@ class CaptureWorker(QObject):
 
     MAX_UTTERANCE_SAMPLES = 18 * SAMPLE_RATE
     PRE_ROLL_S = 0.22
+    MID_STREAM_TRIM_TAIL_S = 0.14
 
     @staticmethod
     def trim_refiner_silence(
@@ -360,8 +361,17 @@ class CaptureWorker(QObject):
         self._active_block_ms: int = 10
         self.running = False
 
-    def take_utterance_audio(self, keep_tail_s: float = PRE_ROLL_S) -> np.ndarray:
-        """Pop accumulated 16 kHz mono audio, optionally keeping a short tail pre-roll for next turn."""
+    def take_utterance_audio(
+        self,
+        keep_tail_s: float = PRE_ROLL_S,
+        trim_tail_s: float = 0.0,
+    ) -> np.ndarray:
+        """Pop accumulated 16 kHz mono audio, keeping a short pre-roll for the next turn.
+
+        On mid-stream flushes, `trim_tail_s` holds back the trailing Pass 1 emit-lag slice
+        from the outgoing chunk (keeping >= 1.0 s intact) so adjacent Pass 2 jobs don't repeat
+        the same 2-word boundary.
+        """
         with self._utt_lock:
             if not self._utt_chunks:
                 return np.zeros(0, dtype=np.float32)
@@ -374,6 +384,9 @@ class CaptureWorker(QObject):
                 tail = audio[-keep_n:].copy()
                 self._utt_chunks.append(tail)
                 self._utt_len = tail.size
+            trim_n = int(round(max(0.0, float(trim_tail_s)) * SAMPLE_RATE))
+            if trim_n > 0 and (audio.size - trim_n) >= SAMPLE_RATE:
+                audio = audio[:-trim_n]
             return audio
 
     def clear_utterance_audio(self) -> None:
@@ -600,7 +613,7 @@ class CaptureWorker(QObject):
                             f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
                         )
 
-                        last_sp_count = len(self.diarizer.list_speakers())
+                        last_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
                         self.speakers_changed.emit()
                         silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
                         rollup_t0 = time.monotonic()
@@ -660,9 +673,9 @@ class CaptureWorker(QObject):
                                             sp_load_failed = not sp_ready
                                     if sp_ready:
                                         speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
-                                        cur_count = len(self.diarizer.list_speakers())
-                                        if cur_count != last_sp_count:
-                                            last_sp_count = cur_count
+                                        cur_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
+                                        if cur_sp_ids != last_sp_ids:
+                                            last_sp_ids = cur_sp_ids
                                             self.speakers_changed.emit()
                                 else:
                                     sp_load_failed = False
@@ -1969,7 +1982,8 @@ class OverlayApp(QObject):
         need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
         if not need_ref and not need_sp:
             return
-        audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s)
+        trim_s = CaptureWorker.MID_STREAM_TRIM_TAIL_S if keep_tail_s > 0.0 else 0.0
+        audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
         if audio.size >= SAMPLE_RATE:
             if need_ref:
                 ref_audio = CaptureWorker.trim_refiner_silence(audio)

@@ -274,6 +274,7 @@ class CohereTranscribeOnnx:
         self._ort: Any = None
         self._shrink_run_opts: Any = None
         self._call_count: int = 0
+        self._shrink_next: bool = False
 
     @staticmethod
     def resolve_onnx_paths(model_dir: Path, precision: str) -> tuple[Path, Path] | None:
@@ -374,6 +375,7 @@ class CohereTranscribeOnnx:
         self._ort = ort
         self._shrink_run_opts = shrink_opts
         self._call_count = 0
+        self._shrink_next = False
         self.active_provider = enc_sess.get_providers()[0]
 
     def unload(self) -> None:
@@ -386,6 +388,7 @@ class CohereTranscribeOnnx:
         self._ort = None
         self._shrink_run_opts = None
         self._call_count = 0
+        self._shrink_next = False
         self.active_provider = ""
 
     def _recognize_chunk_cpu(self, feats: np.ndarray, max_new_tokens: int) -> str:
@@ -440,11 +443,12 @@ class CohereTranscribeOnnx:
         generated: list[int] = []
 
         self._call_count += 1
-        enc_run_opts = (
-            self._shrink_run_opts
-            if (self._shrink_run_opts is not None and (self._call_count % 16) == 0)
-            else None
+        do_shrink = (
+            self._shrink_run_opts is not None
+            and (self._shrink_next or (self._call_count % 8) == 0)
         )
+        self._shrink_next = False
+        enc_run_opts = self._shrink_run_opts if do_shrink else None
         enc_io = None
         io_prefill = None
         io_ping = None
@@ -536,6 +540,10 @@ class CohereTranscribeOnnx:
                 if io_b is not None:
                     io_b.clear_binding_inputs()
                     io_b.clear_binding_outputs()
+            # Schedule immediate CUDA arena shrinkage on the next call after any long utterance
+            # so peak encoder + decoder KV allocations are reclaimed as soon as they are freed.
+            if self._shrink_run_opts is not None and (len(generated) >= 36 or feats.shape[1] >= 600):
+                self._shrink_next = True
 
         return self._tok.decode(generated)
 

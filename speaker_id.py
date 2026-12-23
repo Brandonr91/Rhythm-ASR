@@ -422,6 +422,7 @@ class SpeakerProfile:
     saved: bool = False
     seen_in_session: bool = True
     count: int = 1
+    last_seen_t: float = 0.0
 
     def __post_init__(self) -> None:
         if self.exemplars:
@@ -550,6 +551,7 @@ class SpeakerDiarizer:
     OVERLAP_SKIP_RATIO = 0.25
     MERGE_CENTROID_MARGIN = 0.08
     MERGE_EXEMPLAR_MARGIN = 0.10
+    LRU_EVICT_IDLE_S = 600.0  # recycle stale unnamed guest slots idle > 10 min when pool is full
 
     def __init__(
         self,
@@ -593,6 +595,7 @@ class SpeakerDiarizer:
 
         self._profiles: list[SpeakerProfile] = []
         self._custom_names: dict[str, str] = {}
+        self._next_guest_num: int = 1
         self._active_id: str = ""
         self._pending_id: str = ""
         self._pending_hits: int = 0
@@ -765,6 +768,7 @@ class SpeakerDiarizer:
             if self._profiles and self._profiles_model != target_path.name:
                 self._profiles.clear()
                 self._custom_names.clear()
+                self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
                 self._pending_hits = 0
@@ -953,6 +957,7 @@ class SpeakerDiarizer:
                 self._eval_gen += 1
                 self._profiles.clear()
                 self._custom_names.clear()
+                self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
                 self._pending_hits = 0
@@ -1149,6 +1154,7 @@ class SpeakerDiarizer:
                     absorbed += 1
             tgt.count += src.count
             tgt.seen_in_session = True
+            tgt.last_seen_t = max(tgt.last_seen_t, src.last_seen_t)
             should_persist = bool(persist_saved and tgt.saved and absorbed > 0)
 
             self._profiles.pop(src_idx)
@@ -1497,6 +1503,7 @@ class SpeakerDiarizer:
                         for ex, qv in zip(drop.exemplars, drop.qualities):
                             keep.maybe_add_exemplar(ex, max_exemplars=self.MAX_EXEMPLARS, quality=qv)
                     keep.seen_in_session = keep.seen_in_session or drop.seen_in_session
+                    keep.last_seen_t = max(keep.last_seen_t, drop.last_seen_t)
                     old_id = drop.speaker_id
                     keep_id = keep.speaker_id
                     self._profiles.pop(drop_idx)
@@ -1541,13 +1548,15 @@ class SpeakerDiarizer:
         with self._lock:
             if expected_gen is not None and expected_gen != self._eval_gen:
                 return "", []
+            now_t = time.monotonic()
             if not self._profiles:
                 sp = SpeakerProfile(
-                    "Speaker 1",
+                    self._next_speaker_id_locked(),
                     exemplars=[emb.copy()],
                     qualities=[max(0.2, min(1.0, float(quality)))],
                     saved=False,
                     count=1,
+                    last_seen_t=now_t,
                 )
                 self._profiles.append(sp)
                 self._active_id = sp.speaker_id
@@ -1595,6 +1604,7 @@ class SpeakerDiarizer:
             if best_sim >= self.threshold:
                 cand_id = best_prof.speaker_id
                 if cand_id == self._active_id:
+                    best_prof.last_seen_t = now_t
                     self._pending_id = ""
                     self._pending_hits = 0
                     if best_sim >= self.threshold + 0.02 and quality >= 0.45 and not best_prof.saved:
@@ -1617,6 +1627,7 @@ class SpeakerDiarizer:
                     best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN
                 ):
                     best_prof.seen_in_session = True
+                    best_prof.last_seen_t = now_t
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
@@ -1635,6 +1646,7 @@ class SpeakerDiarizer:
                     self._pending_hits = 1
                 if self._pending_hits >= 2:
                     best_prof.seen_in_session = True
+                    best_prof.last_seen_t = now_t
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
@@ -1644,38 +1656,35 @@ class SpeakerDiarizer:
                 return self._active_id, []
 
             session_guest_count = sum(1 for p in self._profiles if not p.saved)
-            if session_guest_count < self.max_speakers:
-                # Deadband guard: scores within 0.05 below threshold (e.g. 0.47..0.52 at 0.52)
-                # are almost always expressive-voice dips of an existing speaker, not a new person.
-                new_deadband = self.threshold - 0.05
-                if best_sim >= new_deadband:
-                    if not self._active_id:
-                        best_prof.seen_in_session = True
-                        self._active_id = best_prof.speaker_id
-                        self._pending_id = ""
-                        self._pending_hits = 0
-                        _record("match")
-                    else:
-                        _record("hold")
-                    return self._active_id, []
+            # Deadband guard: scores within 0.05 below threshold (e.g. 0.47..0.52 at 0.52)
+            # are almost always expressive-voice dips of an existing speaker, not a new person.
+            new_deadband = self.threshold - 0.05
+            if best_sim >= new_deadband:
+                if not self._active_id:
+                    best_prof.seen_in_session = True
+                    best_prof.last_seen_t = now_t
+                    self._active_id = best_prof.speaker_id
+                    self._pending_id = ""
+                    self._pending_hits = 0
+                    _record("match")
+                else:
+                    _record("hold")
+                return self._active_id, []
 
+            evict_idx: int | None = None
+            can_spawn = session_guest_count < self.max_speakers
+            if not can_spawn and best_sim < (self.threshold - 0.08):
+                evict_idx = self._find_lru_evict_idx_locked(now_t)
+                can_spawn = evict_idx is not None
+
+            if can_spawn:
                 # Phantom-speaker guard: require 2 consecutive hits in live Pass 1,
                 # or a long strongly-dissimilar Pass 2 utterance (best_sim < threshold - 0.12),
                 # or allow immediate Speaker 1 when no speaker has been seen yet this session.
                 first_in_session = not any(p.seen_in_session for p in self._profiles)
                 strong_new = allow_instant_new and (best_sim < (self.threshold - 0.12))
-                if strong_new or first_in_session:
-                    new_id = self._next_speaker_id_locked()
-                    self._profiles.append(
-                        SpeakerProfile(
-                            new_id,
-                            exemplars=[emb.copy()],
-                            qualities=[max(0.2, min(1.0, float(quality)))],
-                            saved=False,
-                            seen_in_session=True,
-                            count=1,
-                        )
-                    )
+                if strong_new or (first_in_session and evict_idx is None):
+                    new_id = self._spawn_guest_locked(emb, quality, now_t, evict_idx)
                     self._active_id = new_id
                     self._pending_id = ""
                     self._pending_hits = 0
@@ -1685,17 +1694,7 @@ class SpeakerDiarizer:
                 if self._pending_id == "__new__":
                     self._pending_hits += 1
                     if self._pending_hits >= 2:
-                        new_id = self._next_speaker_id_locked()
-                        self._profiles.append(
-                            SpeakerProfile(
-                                new_id,
-                                exemplars=[emb.copy()],
-                                qualities=[max(0.2, min(1.0, float(quality)))],
-                                saved=False,
-                                seen_in_session=True,
-                                count=1,
-                            )
-                        )
+                        new_id = self._spawn_guest_locked(emb, quality, now_t, evict_idx)
                         self._active_id = new_id
                         self._pending_id = ""
                         self._pending_hits = 0
@@ -1710,15 +1709,68 @@ class SpeakerDiarizer:
 
             if not self._active_id or (best_sim - active_sim) >= self.SWITCH_MARGIN:
                 best_prof.seen_in_session = True
+                best_prof.last_seen_t = now_t
                 self._active_id = best_prof.speaker_id
                 _record("match")
             else:
                 _record("hold")
             return self._active_id, []
 
+    def _find_lru_evict_idx_locked(self, now_t: float) -> int | None:
+        """Find oldest idle unnamed guest slot eligible for LRU recycling when guest pool is full."""
+        best_i: int | None = None
+        best_key: tuple[float, int] | None = None
+        for idx, p in enumerate(self._profiles):
+            if p.saved or p.speaker_id in self._custom_names or p.speaker_id == self._active_id:
+                continue
+            if p.last_seen_t <= 0.0:
+                continue
+            idle_s = now_t - p.last_seen_t
+            if idle_s < self.LRU_EVICT_IDLE_S:
+                continue
+            key = (p.last_seen_t, p.count)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_i = idx
+        return best_i
+
+    def _spawn_guest_locked(
+        self,
+        emb: np.ndarray,
+        quality: float,
+        now_t: float,
+        evict_idx: int | None = None,
+    ) -> str:
+        evicted_info: tuple[str, float, int] | None = None
+        if evict_idx is not None and 0 <= evict_idx < len(self._profiles):
+            evicted = self._profiles.pop(evict_idx)
+            evicted_info = (evicted.speaker_id, max(0.0, now_t - evicted.last_seen_t), evicted.count)
+        new_id = self._next_speaker_id_locked()
+        self._profiles.append(
+            SpeakerProfile(
+                new_id,
+                exemplars=[emb.copy()],
+                qualities=[max(0.2, min(1.0, float(quality)))],
+                saved=False,
+                seen_in_session=True,
+                count=1,
+                last_seen_t=now_t,
+            )
+        )
+        if evicted_info is not None:
+            logger.info(
+                "Recycled stale guest speaker %s (idle %.0fs, count=%d) -> %s",
+                evicted_info[0],
+                evicted_info[1],
+                evicted_info[2],
+                new_id,
+            )
+        return new_id
+
     def _next_speaker_id_locked(self) -> str:
         used = {p.speaker_id for p in self._profiles}
-        idx = 1
+        idx = max(1, int(self._next_guest_num))
         while f"Speaker {idx}" in used:
             idx += 1
+        self._next_guest_num = idx + 1
         return f"Speaker {idx}"
