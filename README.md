@@ -1,27 +1,86 @@
 # Parakeet ASR Pro
 
-A pure-ONNX, local Windows 11 live system-audio captioning and speaker diarization suite built for **NVIDIA RTX 5080 (Blackwell)** and high-DPI OLED displays. Runs end-to-end on `onnxruntime-gpu` + `PySide6` with **zero PyTorch dependencies**.
+A standalone, ground-up Windows 10/11 local AI live-captioning, speaker-diarization, and transcript-intelligence desktop suite. Runs **100% locally** on `onnxruntime-gpu` (or CPU fallback) + `PySide6` with **zero PyTorch dependencies**, **zero subscriptions**, and **zero cloud audio uploads**.
+
+Built for **live system audio** (X Spaces, Zoom/Teams/Discord calls, YouTube, podcasts, lectures, and accessibility captions) across any 1080p to 5K2K / OLED / multi-monitor display, scaling from **CPU-only laptops** and **8 GB gaming GPUs** up to **16 to 24+ GB RTX workstations**.
+
+---
+
+## Hardware Compatibility
+
+| Hardware Tier | Recommended Presets | Speaker ID | Local LLM Analyzer |
+|---|---|---|---|
+| **12 to 24+ GB NVIDIA RTX** *(3060 12GB, 4070+, 4080, 4090, 5070, 5080, 5090)* | `Best · Cohere 2B (Multi)` or `Fast · Cohere Nano (Multi)` | `ReDimNet2-B6` (GPU) | Full local Ollama (`qwen3.5:9b`) alongside or with `Unload ASR GPU` |
+| **8 GB NVIDIA RTX** *(3060 Ti, 3070, 4060 / Ti, RTX gaming laptops)* | `Fast · Cohere Nano (Multi)`, `Verbatim · TDT v3`, `Balanced · TDT v3 INT8`, or `Instant · Live Only` | `ReDimNet2-B6` (GPU) or `CAM++` (CPU) | Local Ollama / LM Studio with `Unload ASR GPU` enabled |
+| **4 to 6 GB GPU or CPU-Only Windows Laptop** *(no NVIDIA GPU required)* | `Eco · Low VRAM (EN)` or `Engine Provider: CPU` | `CAM++` (CPU, 0 VRAM) | `$0` deterministic `Speaker Talk Stats` or external OpenAI-compat endpoint |
+
+> **Platform Scope:** Windows 10/11 (uses native WASAPI loopback capture via `PyAudioWPatch` and Win32 click-through/global hotkeys). GPU acceleration targets NVIDIA CUDA 12 GPUs; non-NVIDIA systems run in CPU mode.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    A["Windows WASAPI Loopback\n(5 / 10 / 25 ms, Auto-Reconnect)"] --> B["soxr 16 kHz Resampler\n+ IdleSilenceGate"]
+    B --> C["Pass 1 Streaming ASR\nParakeet Unified (CUDA / CPU)"]
+    B --> D["Background Speaker ID\nSilero VAD + Pyannote Seg + ReDimNet2-B6"]
+    C --> E["CaptionBuffer & TranscriptLogger\n(Smart Format, Custom Vocab, Dedupe)"]
+    D --> E
+    E --> F["DPI-Aware Click-Through Overlay\n+ 3-Tab iOS Settings UI"]
+    B --> G["Pass 2 Async GPU Refiner\nCohere 2B / Nano CUDA IOBinding"]
+    G -->|"Retroactive Polish"| E
+    E --> H["End-of-Recording Analyzer\nOllama / LM Studio / OpenAI-Compat + $0 Stats"]
+    C -.-> I["Opt-In JSONL Telemetry\ntelemetry.py -> analyze_telemetry.py"]
+    D -.-> I
+    G -.-> I
+```
 
 ---
 
 ## Key Capabilities
 
-* **Pass 1 (Ultra-Low-Latency Streaming ASR):** NVIDIA `parakeet-unified-en-0.6b-streaming-240ms` on CUDA with configurable GPU step (`80 / 160 / 240 ms`), model lookahead (`80 / 160 ms`), native WASAPI loopback capture (`5 / 10 / 25 ms` via `PyAudioWPatch` + `soxr`), smooth RMS Audio Auto-Gain (AGC), and an `IdleSilenceGate` to eliminate idle GPU burn.
-* **Pass 2 (Asynchronous Offline GPU Refiner & Retroactive Overlay Polish):**
-  * Pure-ONNX runner ([cohere_refiner.py](cohere_refiner.py)) for **Cohere Transcribe 2 (2B Q4F16, `4.97%` EN WER)** and **Cohere Transcribe 2 Nano (450M FP32, `5.77%` EN WER)** with native `<|clean|>` filler removal, GPU-resident ping-pong CUDA `IOBinding`, and dynamic-shape ORT memory hygiene (`enable_mem_pattern=False`, `enable_cpu_mem_arena=False`, periodic `"gpu:0"` arena shrinkage).
-  * **Background Pass 2 Pre-Warm:** Automatically loads and warms up the active refiner on a worker thread as soon as captions go live (generation-guarded against mid-load unload races) so sentence #1 polishes with zero cold-start stall.
-  * Also supports **Parakeet TDT 0.6B v3** (`FP32` / `INT8`), **Parakeet TDT 0.6B v2** (`EN`), and **NVIDIA Canary-1B-v2** (`FP32`).
-  * `0.35 s` utterance boundary pre-roll, `>= 1.0 s`-safe leading/trailing silence trimming, and normalized boundary overlap deduplication prevent mid-word boundary chops without duplicating edge phrases.
-* **Speaker Identification & Overlap-Aware Diarization:**
-  * Default **ReDimNet2-B6** (`192-D`, fixed `6.0 s` waveform input on CUDA at `~18.5 ms` flat with zero cuDNN shape-eviction spikes), plus selectable **WeSpeaker ResNet293-LM** (`256-D`, CUDA) and **CAM++** (CPU, 0 VRAM).
-  * Streaming **Silero VAD v5** (CPU) and **pyannote-segmentation-3.0** (`5.7 MB` CPU ONNX, 0 VRAM) with `p >= 0.70` confidence-gated single-speaker frame extraction and overlap masking (`> 25%` crosstalk skipped).
-  * Pass 2 full-utterance speaker verification, 2-hit + short-window borderline phantom-speaker guard, automatic duplicate/orphan speaker merging, similarity-ranked 1-click manual speaker merge (`MAX_EXEMPLARS=8` with farthest-first diversity pruning), and compact model-scoped `voiceprints.json`.
-* **End-of-Recording Transcript Analyzer & X Spaces Workflow Pack:**
-  * Toggle-able local LLM analyzer ([transcript_analyzer.py](transcript_analyzer.py)) supporting **Ollama** (`qwen3.5:9b`, `keep_alive: 0`, optional `Fast (No Think)`), **LM Studio**, and custom OpenAI-compatible endpoints (env-var-only API keys) with 10 a-la-carte modules (including `$0` deterministic `Speaker Talk Stats`), midnight-safe time-range slicing, speaker focus, and automatic chunked map-reduce for multi-hour transcripts.
-  * `Recent...` transcript picker (10 newest `.txt` files with `✓` badge when `.summary.md` exists), 1-click `+ Vocab (N)` import from Analyzer suggestions directly into `custom_vocab`, contextual `Resume Captions` button after GPU unload, and a debounced non-destructive Live Log search & speaker filter in Tab 3.
-* **5K2K OLED Overlay, 3-Tab Settings UI & Opt-In Diagnostic Telemetry:**
-  * Frameless, click-through transparent overlay with cached glyph rendering, smooth roll-up or pop-on flow, speaker color coding, and Dark / OLED / Light UI themes.
-  * Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), on-demand `Unload GPU` standby, clause-aware sentence flushing with same-speaker paragraph grouping, regex `custom_vocab` (`heard => Replacement`) rules, and an opt-in zero-overhead-when-off JSONL diagnostic telemetry logger (`telemetry.py` + `analyze_telemetry.py`).
+### 1. Pass 1: Ultra-Low-Latency Streaming ASR (`engine.py`, `overlay_app.py`)
+* **Streaming Engine:** NVIDIA `parakeet-unified-en-0.6b-streaming-240ms` on CUDA with selectable GPU step latency (`80 / 160 / 240 ms`), model lookahead (`80 / 160 ms`), native WASAPI loopback capture (`5 / 10 / 25 ms` via `PyAudioWPatch` + `soxr`), and smooth RMS Audio Auto-Gain (AGC) for quiet X Spaces or YouTube feeds.
+* **Fast Startup (~2.6 s to Live Captions):** Dynamically sized dummy warmup inside `ParakeetUnifiedEngine.load()` pre-warms the full STFT -> encoder -> decoder -> joiner path across all step/lookahead presets, while `ReDimNet2-B6` and Pass 2 pre-warm asynchronously in the background.
+* **Idle & Display-Sleep Resilience:** `IdleSilenceGate` eliminates idle GPU burn during silence, and `CaptureWorker` automatically recovers from monitor-sleep / HDMI-DP WASAPI endpoint disconnects (re-enumerating and falling back cleanly every 2 s without crashing).
+
+### 2. Pass 2: Asynchronous GPU Refiner & Retroactive Polish (`cohere_refiner.py`, `refiner.py`, `text_format.py`)
+* **Custom Pure-ONNX Cohere Transcribe 2 Runner (`cohere_refiner.py`):** Zero-PyTorch runner for **Cohere Transcribe 2 (2B Q4F16, `4.97%` EN WER)** and **Cohere Transcribe 2 Nano (450M FP32, `5.77%` EN WER)** featuring an exact Slaney 128-mel log filterbank frontend, pure-Python BPE tokenizer with `<|clean|>` filler removal, and GPU-resident ping-pong CUDA `IOBinding`.
+* **Multi-Model Refiner Support (`refiner.py`):** Also supports **Parakeet TDT 0.6B v3** (`FP32` / `INT8`), **Parakeet TDT 0.6B v2** (`EN`), and **NVIDIA Canary-1B-v2** (`FP32`).
+* **Background Pre-Warm & Long-Run Memory Hygiene:** Automatically pre-warms the active refiner on a worker thread when captions go live (generation-guarded against mid-load unload races). Disables static ORT `enable_mem_pattern` and `enable_cpu_mem_arena` for dynamic shapes and shrinks CUDA `"gpu:0"` arenas every 8 utterances and immediately after long utterances (`>= 6 s` or `>= 36` tokens).
+* **Clean Utterance Boundaries:** Split-boundary mid-stream slicing (`0.22 s` incoming pre-roll with `0.14 s` outgoing tail holdback while preserving a `>= 1.0 s` floor), leading/trailing silence trimming, cross-speaker `k >= 2` boundary overlap deduplication, and 2-to-3 word phrase-stutter collapse.
+
+### 3. Multi-Stage Local Speaker Diarization & Voiceprints (`speaker_id.py`, `audit_voiceprints.py`)
+* **Default GPU Speaker Model:** **ReDimNet2-B6** (`192-D`, fixed `6.0 s` waveform input on CUDA at `~18.5 to 21 ms` flat with zero cuDNN shape-eviction stalls), plus selectable **WeSpeaker ResNet293-LM** (`256-D`, CUDA) and **CAM++** (CPU, 0 VRAM).
+* **Overlap-Aware Turn Slicing:** Streaming **Silero VAD v5** (CPU) and **pyannote-segmentation-3.0** (`5.7 MB` CPU ONNX, 0 VRAM) with `p >= 0.70` confidence-gated single-speaker extraction and overlap masking (`> 25%` simultaneous crosstalk skipped).
+* **Anti-Fragmentation & Multi-Hour Scaling:**
+  * Supports up to **25 concurrent session speakers** with a **16-color OLED-safe palette**, quality-weighted multi-exemplar memory (`MAX_EXEMPLARS=8` with farthest-first diversity pruning), and Pass 2 full-utterance speaker verification.
+  * `threshold - 0.05` new-speaker deadband + 2-hit phantom-speaker guard prevent expressive voice dips from spawning ghost speakers.
+  * Automatic duplicate/orphan speaker merging, similarity-ranked 1-click manual speaker merge, model-scoped persistent `voiceprints.json`, and **LRU stale-guest recycling** (recycles unnamed guest slots idle `>= 10 min` using monotonic session IDs while strictly protecting saved, user-named, and active speakers).
+
+### 4. High-DPI Click-Through Overlay & 4-Screen iOS-Styled Settings UI (`overlay_app.py`, `settings_window.py`, `ui_theme.py`, `ios_widgets.py`)
+* **Broadcast-Grade Transparent Overlay:** Frameless, click-through transparent overlay with cached vector-outlined + Gaussian-shadow pixmap rendering, pixel-snapped smooth roll-up (`160 ms`) or pop-on flow, completed-turn `custom_vocab` caching in `CaptionBuffer`, and a zero-leak module-level Win32 `HotkeyFilter`.
+* **4-Screen iOS Redesign (`Dark` / `OLED` / `Light` Themes):**
+  * **Look Tab:** Visual presets, typography, outline/shadow disclosure card, background pill/block opacity, caption flow, and overlay sizing.
+  * **Captions & Audio Tab:** 7 `Role · Model (Lang)` presets, latency/lookahead/WASAPI tuning, AGC, Pass 2 refiner & precision selector, text formatting toggles, live `custom_vocab` (`heard => Replacement`) editor, and collapsible **Audio Device & Startup** card (device, CUDA/CPU provider, auto-start, opt-in diagnostic telemetry).
+  * **Transcript Tab:** Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), `Analyze...`, speaker rename/merge/voiceprint controls, collapsible **Speaker Detection** card (`ReDimNet2-B6` / Match threshold / Max Speakers `2..25`), and a debounced non-destructive **Live Log** search & speaker filter bar.
+  * **Transcript Analyzer Dialog:** Non-blocking end-of-recording intelligence panel (detailed below).
+
+### 5. End-of-Recording Transcript Analyzer & X Spaces Workflow Pack (`transcript_analyzer.py`, `settings_window.py`)
+* **Multi-Backend Local & Custom LLM Support:** Zero-dependency HTTP/SSE streaming client for **Ollama** (e.g., `qwen3.5:9b` with `keep_alive: 0` instant VRAM release and optional `Fast (No Think)` mode), **LM Studio**, and custom OpenAI-compatible endpoints (environment-variable-only API keys; raw secrets are never saved to `config.json`).
+* **10 A-La-Carte Toggle-able Modules (None Locked):**
+  1. `Full Document Summary`
+  2. `Timestamped Chapters`
+  3. `Speaker Summaries`
+  4. `Agreements`
+  5. `Disagreements & Clashes`
+  6. `Claims & Fact-Check Watch`
+  7. `Notable Quotes & Clips`
+  8. `Action Items & Resources`
+  9. `Entities & Vocab Hints` (pairs with **1-click `+ Vocab (N)`** import straight into `custom_vocab`)
+  10. `Speaker Talk Stats ($0)` (instant local deterministic word/turn/share/active-window table)
+* **Long-Recording & Workflow Features:** Midnight-safe `[HH:MM:SS]` time-range slicing, speaker focus + isolate-speaker toggle, custom prompt override, automatic 2-stage chronological map-reduce for multi-hour transcripts, optional **Unload ASR GPU** before local LLM inference + contextual **`Resume Captions`** button, **`Recent...`** picker (10 newest `.txt` files with `✓` badge when `.summary.md` exists), and atomic `.summary.md` auto-save.
 
 ---
 
@@ -32,7 +91,7 @@ All GPU presets pair live streaming Pass 1 with **ReDimNet2-B6** GPU Speaker ID 
 | Preset | Pass 1 Live | Speaker Model | 2nd-Pass Refiner | Notes |
 |---|---|---|---|---|
 | **`Best · Cohere 2B (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere 2B · Q4F16` | Default. `4.97%` EN WER, Clean Mode, `~319 ms` on 7.4 s |
-| **`Fast · Cohere Nano (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere Nano · FP32` | `5.77%` EN WER, Clean Mode, `~155 ms` on 7.4 s |
+| **`Fast · Cohere Nano (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere Nano · FP32` | `5.77%` EN WER, Clean Mode, `~136 to 155 ms` p50 |
 | **`Verbatim · TDT v3 FP32 (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · FP32` | Fastest verbatim refiner (`~43 ms`) |
 | **`Balanced · TDT v3 INT8 (Multi)`** | `160 ms + 160 ms`, `25 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · INT8` | Lower GPU load, compact refiner |
 | **`Alt · Canary 1B v2 (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Canary 1B v2 · FP32` | NVIDIA Canary-1B-v2 alternative |
@@ -43,7 +102,19 @@ All GPU presets pair live streaming Pass 1 with **ReDimNet2-B6** GPU Speaker ID 
 
 ---
 
-## Verified RTX 5080 Benchmarks
+## Verified Reference Benchmarks (RTX 5080 16 GB) & 1-Hour Soak Test
+
+### 1-Hour Continuous Live Soak Test (`Fast · Cohere Nano (Multi)`, Commit `9aeedce`)
+Full telemetry history across commits is logged in [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md):
+
+| Metric | Measured 1-Hour Result (`60.2 min`, `8,220` events) |
+|---|---|
+| **Cold Time-to-Live Captions** | **`2.56 s`** (`ReDimNet2-B6` attached at `4.27 s`, `Cohere Nano` pre-warmed in `1.78 s`) |
+| **Pass 1 Streaming Latency** | `p95 = 20.71 ms`, `p99 max = 54.26 ms` (well inside `80 ms` budget), `0` clipped frames |
+| **Pass 2 Refiner (`cohere-nano/fp32`)** | **`883 / 883` completed, `0` dropped, `0` errors**, `queue_depth = 0` on 100% of jobs, `p50 = 136.1 ms` (`Avg RTF = 0.0471`, 21x real-time) |
+| **Speaker ID (`ReDimNet2-B6`)** | **`6,847` evals**, `p50 = 21.1 ms` (`p95 = 30.1 ms`), **0 ms latency drift**, `3` auto-merges (`0` after minute 2.4) |
+| **Memory & Python GC Stability** | Steady RSS **`1,650.9 -> 597.8 MB`** (`peak = 1,669.6 MB`), GC objects **`47,230 -> 49,401`** (`+1,126/hr` steady), `5` threads locked |
+| **GPU Thermals & Utilization** | **`34.5 C` median** (`37.0 C` max), **`17.7%` avg GPU util**, VRAM `9,155 -> 9,374 MB` |
 
 ### 2nd-Pass Cohere CUDA `IOBinding` Latency (Bit-Exact Parity)
 | Model | 7.4 s Clip (`0.wav`) | 20.0 s Clip (`youtube_capture.wav`) | Speedup vs. Host-Bounce |
@@ -51,7 +122,7 @@ All GPU presets pair live streaming Pass 1 with **ReDimNet2-B6** GPU Speaker ID 
 | `Cohere-Nano (FP32)` | `154.8 ms` | `277.0 ms` | `1.30x to 1.58x` |
 | `Cohere-2B (Q4F16)` | `319.2 ms` | `603.5 ms` | `1.66x to 1.90x` |
 
-### Speaker ID Accuracy (`bench_results/speaker_ab_20261223_000742.md`)
+### Speaker ID Accuracy ([bench_results/speaker_ab_20261223_000742.md](bench_results/speaker_ab_20261223_000742.md))
 Evaluated zero-leakage on 73 unseen LibriSpeech `test-clean` + `test-other` speakers across studio, noisy, simulated X Spaces (bandpass + room echo + 80 Hz boom + compression), and short `1.5 s` turn conditions:
 
 | Model (Raw Cosine) | Clean EER | Noisy EER | X Spaces Cross-Ch EER | X Spaces Same-Ch EER | Short 1.5s EER | CUDA 2.5s / 5.0s | Peak VRAM Delta |
@@ -81,6 +152,13 @@ $env:HF_HUB_DISABLE_XET = "1"
 .\.venv\Scripts\python.exe download_pro_models.py
 ```
 
+### Optional Local LLM Setup (for Transcript Analyzer)
+Install [Ollama](https://ollama.com/) (or LM Studio) and pull a fast local summarization model:
+```powershell
+ollama pull qwen3.5:9b
+```
+The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_alive: 0` so VRAM releases immediately after each report, and supports `$0` deterministic **Speaker Talk Stats** even with no LLM installed.
+
 ---
 
 ## Usage & Global Hotkeys
@@ -105,18 +183,19 @@ $env:HF_HUB_DISABLE_XET = "1"
 
 ---
 
-## Maintenance & Benchmarking Tools
+## Diagnostics, Maintenance & Benchmarking CLIs
 
-* **Diagnostic Telemetry Scorecard ([analyze_telemetry.py](analyze_telemetry.py)):** Enable **Diagnostic Telemetry (.jsonl)** under **Settings -> Captions & Audio -> Audio Device & Startup**, run a live session, then generate a `$0` local scorecard covering Pass 1 latency percentiles, Pass 2 RTF & word diffs, Speaker ID cosine histograms, and RSS/VRAM drift:
+* **Opt-In Diagnostic Telemetry Scorecard ([analyze_telemetry.py](analyze_telemetry.py)):** Toggle **Diagnostic Telemetry (.jsonl)** ON under **Settings -> Captions & Audio -> Audio Device & Startup** (zero allocation and zero disk writes when OFF), run a session, then generate a `$0` local scorecard covering Pass 1 latency percentiles, Pass 2 RTF & word diffs, Speaker ID cosine histograms, RSS/VRAM drift, and Python GC object counts:
   ```powershell
   .\.venv\Scripts\python.exe analyze_telemetry.py
+  .\.venv\Scripts\python.exe analyze_telemetry.py telemetry\telemetry-YYYYMMDD-HHMMSS.jsonl --json
   ```
-* **Voiceprint Audit CLI ([audit_voiceprints.py](audit_voiceprints.py)):** Inspects `voiceprints.json` read-only by default (leave-one-out exemplar coherence and cross-speaker similarity), with opt-in `--prune-outliers`, `--merge`, `--auto-merge`, and `--compact` mutations gated behind `--apply` (auto-backs up before writing):
+* **Voiceprint Audit CLI ([audit_voiceprints.py](audit_voiceprints.py)):** Inspects `voiceprints.json` read-only by default (leave-one-out exemplar coherence and cross-speaker similarity), with opt-in `--prune-outliers`, `--merge`, `--auto-merge`, and `--compact` mutations gated behind `--apply` (creates a timestamped backup before writing):
   ```powershell
   .\.venv\Scripts\python.exe audit_voiceprints.py
   .\.venv\Scripts\python.exe audit_voiceprints.py --prune-outliers --compact --apply
   ```
-* **End-to-End Config Sweep ([bench_config.py](bench_config.py)):** Benchmarks ASR latency, real-time factor, VRAM delta, and transcript cleanliness across presets.
+* **End-to-End Config Sweep ([bench_config.py](bench_config.py)):** Benchmarks ASR latency, real-time factor, VRAM delta, and transcript cleanliness across model presets.
 * **Speaker Accuracy Benchmark ([bench_speaker_accuracy.py](bench_speaker_accuracy.py)):** Reproduces the 6-config `ResNet293-LM` / `ReDimNet2+` / `ReDimNet2-B6` + `AS-Norm` evaluation using cached OpenSLR LibriSpeech splits under `D:\dev-cache\parakeet-asr-bench\`.
 
 ---
@@ -125,30 +204,33 @@ $env:HF_HUB_DISABLE_XET = "1"
 
 | File | Purpose |
 |---|---|
-| `overlay_app.py` | 5K2K OLED overlay, `CaptureWorker`, `IdleSilenceGate`, tray menu, hotkeys, single-instance lock |
+| `overlay_app.py` | DPI-aware click-through overlay, `CaptureWorker` (WASAPI auto-reconnect, split-boundary slicing), `IdleSilenceGate`, tray menu, leak-free `HotkeyFilter`, single-instance lock |
 | `settings_window.py` | 3-tab iOS-styled Settings UI (`Look`, `Captions & Audio`, `Transcript`), `SaveTranscriptDialog`, and `TranscriptAnalyzerDialog` |
-| `transcript_analyzer.py` | Zero-dep toggle-able local LLM & `$0` stats analyzer (Ollama / LM Studio / OpenAI-compat), vocab hint extractor, recent transcript scanner |
-| `telemetry.py` | Opt-in, non-blocking background JSONL diagnostic telemetry logger (zero allocation when off) |
-| `analyze_telemetry.py` | `$0` local scorecard CLI for `telemetry/*.jsonl` latency, speaker cosine histograms, Pass 2 diffs, and RAM/VRAM drift |
-| `engine.py` | `ParakeetUnifiedEngine` (`80 / 160 / 240 ms` CUDA encoder + CPU decoder/joiner + `AudioLeveler` AGC) |
-| `cohere_refiner.py` | Pure-ONNX Cohere Transcribe 2 (2B / Nano) runner with Slaney 128-mel frontend and GPU `IOBinding` |
-| `refiner.py` | Background Pass 2 `TranscriptRefiner` queue routing Cohere, Parakeet TDT v2/v3, and Canary-1B-v2 |
-| `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter` |
-| `text_format.py` | Smart formatting, `custom_vocab`, `dedupe_boundary_overlap()`, `CaptionBuffer`, `TranscriptLogger` |
-| `gui_config.py` | Persistent `config.json` dataclass, 7 `MODEL_PRESETS`, `LEGACY_PRESET_ALIASES`, 6 `LOOK_PRESETS` |
-| `ui_theme.py` / `ios_widgets.py` | Dark / OLED / Light QSS themes and custom PySide6 controls |
-| `cuda_env.py` | Windows `.venv` CUDA 12 / cuDNN 9 DLL bootstrap and tuned `CUDAExecutionProvider` options |
+| `engine.py` | `ParakeetUnifiedEngine` (`80 / 160 / 240 ms` CUDA encoder + CPU decoder/joiner + dynamic warmup + `AudioLeveler` AGC) |
+| `cohere_refiner.py` | Pure-ONNX Cohere Transcribe 2 (2B / Nano) runner with Slaney 128-mel frontend, ping-pong CUDA `IOBinding`, and dynamic-shape ORT arena shrinkage |
+| `refiner.py` | Background Pass 2 `TranscriptRefiner` queue with generation-guarded `prewarm_async()` routing Cohere, Parakeet TDT v2/v3, and Canary-1B-v2 |
+| `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter`, deadband guard, auto/manual merge, and LRU stale-guest recycling |
+| `text_format.py` | Smart formatting, `custom_vocab`, cross-speaker `dedupe_boundary_overlap()`, phrase-stutter collapse, `CaptionBuffer` turn caching, and `TranscriptLogger` |
+| `transcript_analyzer.py` | Zero-dep toggle-able local LLM & `$0` stats analyzer (Ollama / LM Studio / OpenAI-compat), vocab hint extractor, recent transcript scanner, map-reduce engine |
+| `gui_config.py` | Persistent `config.json` dataclass, 7 `MODEL_PRESETS`, `LEGACY_PRESET_ALIASES`, 6 `LOOK_PRESETS`, Analyzer & telemetry settings |
+| `ui_theme.py` / `ios_widgets.py` | Dark / OLED / Light QSS themes, custom PySide6 switches, collapsible disclosure cards, segmented controls, and vector quick-action tiles |
+| `telemetry.py` | Opt-in, non-blocking background JSONL diagnostic telemetry logger (64-bit Win32 RSS + `gc_objects` + `nvidia-smi` VRAM; zero allocation when OFF) |
+| `analyze_telemetry.py` | `$0` local scorecard CLI for `telemetry/*.jsonl` latency, speaker cosine histograms, Pass 2 diffs, and steady-state RAM/VRAM drift |
+| `cuda_env.py` / `verify_cuda.py` | Windows `.venv` CUDA 12 / cuDNN 9 DLL bootstrap, tuned `CUDAExecutionProvider` options, and GPU verification script |
 | `download_*.py` | Resumable model downloaders with SHA-256 verification (`ReDimNet2B6.onnx`) |
-| `audit_voiceprints.py` | Offline `$0` voiceprint health audit, outlier pruning, and compaction CLI |
+| `audit_voiceprints.py` | Offline `$0` voiceprint health audit, outlier pruning, merging, and compaction CLI |
 | `bench_*.py` | Reproducible ASR and speaker diarization benchmark runners (`bench_results/` outputs) |
-
-> **Ignored Runtime Directories:** `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `parakeet-asr.log`, and raw `.wav` captures are excluded via `.gitignore`.
+| `transcribe_stream.py` | Standalone terminal streaming transcription CLI |
+| `OPTIMIZATION_LOG.md` | Commit-by-commit optimization ledger, 1:1 reproducible telemetry progression, and verified engineering invariants |
 
 ---
 
-## Optional Windows Shortcut Cleanup
+## Privacy, Git Hygiene & Optional Cleanup
 
-```powershell
-Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
-```
+* **Local-Only Runtime Data:** `models/`, `.venv/`, `backups/`, `telemetry/`, `transcripts/`, `voiceprints.json`, `parakeet-asr.log`, raw `.wav`/`.flac`/`.mp3`/`.npz` captures, and `.env` secrets are excluded via `.gitignore`.
+* **No Stored Cloud Secrets:** Custom OpenAI-compatible endpoints in the Analyzer store only an environment variable name (never a raw API key).
+* **Optional Windows Shortcut Cleanup:**
+  ```powershell
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Parakeet ASR.lnk" -ErrorAction SilentlyContinue
+  ```
