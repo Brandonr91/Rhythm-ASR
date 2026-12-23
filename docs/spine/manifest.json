@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "authority": "git-main-canonical",
+  "generatedBy": "scripts/sync_spine_manifest.py",
+  "generatedAt": "2026-12-23T22:19:12Z",
+  "documents": [
+    {
+      "doc_id": "LEDGER",
+      "path": "docs/spine/LEDGER.md",
+      "version": "v1.0",
+      "updated": "2026-12-23",
+      "sha256": "2e6ceedc130aa7d0f30ace94dab953ec80c321931bd9675fbbd72cc9d88c5478",
+      "lineCount": 67,
+      "hasCanonicalStamp": true,
+      "emDashCount": 0
+    },
+    {
+      "doc_id": "INV-CORE",
+      "path": "docs/spine/INV-CORE.md",
+      "version": "v1.0",
+      "updated": "2026-12-23",
+      "sha256": "6ffe846e136676c831dfb6bfc74bf18087e0e3e77d54490a5e00f51963565a58",
+      "lineCount": 96,
+      "hasCanonicalStamp": true,
+      "emDashCount": 0
+    },
+    {
+      "doc_id": "CONTRACTS",
+      "path": "docs/spine/CONTRACTS.md",
+      "version": "v1.0",
+      "updated": "2026-12-23",
+      "sha256": "4b3694c8c7a600baa17ffdd28dc5bf1a15193cda1967a624d229df6a7762121c",
+      "lineCount": 61,
+      "hasCanonicalStamp": true,
+      "emDashCount": 0
+    }
+  ],
+  "schemas": [
+    {
+      "schema_id": "SCH-STAMP",
+      "path": "docs/schemas/audit-stamp.schema.json",
+      "sha256": "0563b852be46851c3b15cac30c6eb1c731418124067adba382cb9f21422c49bf"
+    },
+    {
+      "schema_id": "SCH-REL",
+      "path": "docs/schemas/release-ledger.schema.json",
+      "sha256": "9edc56a226a093ca5f78250eeb16ed70a0434bb88b2c147f8d57a4b150153684"
+    },
+    {
+      "schema_id": "SCH-MODEL",
+      "path": "docs/schemas/model-manifest.schema.json",
+      "sha256": "3767682e815f31734240be91d309c740bb2a9aa3a35b1f2081167c6f05b16015"
+    }
+  ]
+}

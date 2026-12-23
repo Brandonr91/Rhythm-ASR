@@ -1,0 +1,32 @@
+name: Feature / Enhancement
+description: Propose a new capability, workflow improvement, or architecture change for Rhythm-ASR.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Clear 1-to-2 sentence summary of the observable outcome.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scopes
+    attributes:
+      label: Affected Spine Scopes
+      options:
+        - label: "[AUDIO-ASR] Pass 1 streaming, WASAPI capture, Pass 2 refiner"
+        - label: "[SPEAKER-ID] Diarization, VAD/segmentation, voiceprints"
+        - label: "[VOCAB-TEXT] Custom vocab, text formatting, Transcript Analyzer"
+        - label: "[UI-PARITY] Overlay, Settings UI, v2 Web/PWA, OBS"
+        - label: "[RELEASE] Setup, installer, CI, verification gates"
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Acceptance Criteria
+      placeholder: |
+        - [ ] Criterion 1
+        - [ ] Criterion 2
+        - [ ] `python scripts/verify_release.py` green
+    validations:
+      required: true

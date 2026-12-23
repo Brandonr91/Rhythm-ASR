@@ -1,0 +1,8 @@
+# Enforce deterministic LF endings across Windows and Linux for exact SHA-256 manifest digests
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.wav binary
+*.onnx binary
+*.npz binary

@@ -135,7 +135,7 @@ Evaluated zero-leakage on 73 unseen LibriSpeech `test-clean` + `test-other` spea
 ## Setup & Installation (Windows 10/11, Python 3.11 to 3.13)
 
 ### Option A: One-Command Setup (Recommended)
-Double-click **`launch.bat`** (auto-runs setup if `.venv` does not exist) or run `setup.ps1` in PowerShell:
+Double-click **`launch.bat`** (auto-runs setup if `.venv` does not exist) or run `setup.ps1` in PowerShell. Using an AI coding agent (Antigravity, Claude Code, Cursor, or Codex)? Point it at [AGENT_INSTALL.md](AGENT_INSTALL.md).
 
 ```powershell
 # Auto-detects NVIDIA GPU VRAM (or CPU-only fallback), installs matching runtime, and downloads only your tier's models
@@ -238,6 +238,9 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `requirements.txt` / `requirements-cpu.txt` | Pinned NVIDIA CUDA 12 (`onnxruntime-gpu`) and CPU-only (`onnxruntime`) dependency manifests |
 | `config.example.json` | Clean reference starter configuration (`config.json` is auto-generated locally and gitignored) |
 | `OPTIMIZATION_LOG.md` | Commit-by-commit optimization ledger, 1:1 reproducible telemetry progression, and verified engineering invariants |
+| `AGENTS.md` / `AGENT_INSTALL.md` | Lean AI agent governance boot pointer (GitHub Issues source of truth) and agent-executable install contract |
+| `docs/spine/` & `docs/schemas/` | Canonical governance spine (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`), SHA-256 `manifest.json`, Draft 2020-12 schemas, and append-only `audit-stamps.jsonl` / `release-ledger.jsonl` |
+| `scripts/verify_release.py` | Fail-closed multi-stage verification pipeline (Stages 1-6 fast CI + `--gpu` Stage 7 CUDA smoke), `run_quiet.py`, `sync_spine_manifest.py`, and `verify_audit_stamps.py` |
 | `LICENSE` | MIT License for the Rhythm-ASR application code |
 
 ---

@@ -1,0 +1,67 @@
+# Rhythm-ASR Master Schema Ledger
+
+**Canonical Stamp:** `doc_id=LEDGER | version=v1.0 | updated=2026-12-23 | authority=git-main-canonical`
+
+**Canonical Source-of-Truth Policy (Git-Native Canonical Spine + GitHub Issues):**
+`docs/spine/` on `main` (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json`) is the sole active write layer for enforceable engineering rules, baselines, performance ceilings, and interface contracts. GitHub Issues on `Brandonr91/Rhythm-ASR` is the sole task and roadmap tracker (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2; never use Linear `RHY` for Rhythm-ASR). Self-hosted Hindsight (`laptop_hindsight`, bank `rhythm-asr-memory`) serves strictly as optional, non-blocking derived memory for 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas; on any conflict, Git `docs/spine/` and live repo code always win.
+
+**Current Production Baseline (Sole Canonical Home - 1x Write):**
+`main @ be321c2` | Release: `v1.0.0-rc1` (Public-Release Ready) | Hardware Ref: Windows 11 + RTX 5080 16 GB (scales to CPU-only laptops & 8-24+ GB RTX) | Soak Verified: `60.2 min` (`9aeedce`, `0` drops, `0` errors, Pass 1 `p95 = 20.71 ms`, Pass 2 `p50 = 136.1 ms`, `ReDimNet2-B6` `21.1 ms` flat, steady RSS `1,650.9 -> 597.8 MB`) | Vocab Engine: `0.0059 ms/call` (`433` rules, `138.6x` speedup)
+
+---
+
+## 1. Active Spine & Schema Registry (Sole Canonical Revision Table)
+
+*All agent boot prompts and audit stamps MUST resolve active versions from this table and `docs/spine/manifest.json`.*
+
+| ID | Document / Schema | Path | Scope Tag | Version | Last Updated | Status |
+|---|---|---|---|---|---|---|
+| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.0` | `2026-12-23` | Active |
+| `INV-CORE` | Operating Invariants & Issue/Closeout Templates | `docs/spine/INV-CORE.md` | `[GLOBAL]` + Scoped | `v1.0` | `2026-12-23` | Active |
+| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.0` | `2026-12-23` | Active |
+| `SCH-STAMP` | Append-Only Audit Stamp JSON Schema | `docs/schemas/audit-stamp.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
+| `SCH-REL` | Append-Only Release Ledger JSON Schema | `docs/schemas/release-ledger.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
+| `SCH-MODEL` | ONNX Model Manifest JSON Schema | `docs/schemas/model-manifest.schema.json` | `[AUDIO-ASR]` | `v1.0` | `2026-12-23` | Active |
+
+### 1B. Subsystem Metering & Regression Ceiling Matrix
+
+| Subsystem | Scope Tag | Automated Metering Gate | Hard Regression Ceiling |
+|---|---|---|---|
+| **Pass 1 Streaming ASR** | `[AUDIO-ASR]` | `verify_cuda.py`, `soak_telemetry_gate` | Step `p95 <= 40 ms` (80 ms budget), `clip_frames <= 10`, cold live `<= 5.0 s`, `RTF <= 0.35` |
+| **Pass 2 Async Refiner** | `[AUDIO-ASR]` | `bench_config.py`, `soak_telemetry_gate` | `dropped == 0`, `errors == 0`, `avg_rtf <= 0.15`, dynamic-shape CUDA arena shrink active |
+| **Speaker Diarization** | `[SPEAKER-ID]` | `bench_speaker_accuracy.py`, `audit_voiceprints.py` | `ReDimNet2-B6` `p95 <= 40 ms` (`0 ms` drift), X Spaces EER `<= 1.2%`, `<= 25` slots + LRU recycling |
+| **Memory & Win32 Stability** | `[AUDIO-ASR]`, `[UI-PARITY]` | `verify_release.py` Stage 4 + soak | `0` `ctypes` leaks over 50k `HotkeyFilter` calls, steady RSS drift `<= +150 MB/hr`, GC `<= +5,000/hr` |
+| **Vocab & Text Pipeline** | `[VOCAB-TEXT]` | `verify_release.py` Stage 3 & 4 | `0` duplicates, `0` lowercase identities, `<= 0.05 ms/call` at 500 rules, `0` `RecursionError` at 2k chars / 1.5k depth |
+| **Config, Tiers & Setup** | `[GLOBAL]`, `[RELEASE]` | `verify_release.py` Stage 2, 3 & 6 | `1:1` `OverlayConfig` <-> `config.example.json`, 6/6 VRAM cases, 5/5 `--tier` graphs, `0` PS 5.1 AST errors |
+| **v2 Web/PWA & Installer** | `[UI-PARITY]`, `[RELEASE]` | `ci.yml`, `pwa_parity_audit` | PWA static bundle `<= 500 KB`, strict origin CORS (zero `*`), bearer token auth, web-bootstrapper `<= 5 MB` |
+
+---
+
+## 2. GitHub Workspace & Planning Structure (`Brandonr91/Rhythm-ASR`)
+
+* **Milestones (Release Targets):**
+  * `v1.1 Core Polish`: `#1` (Live Log full-session search), `#2` (5-min inactivity auto-stop + 15s standby reminder), `#8` (Toggle-able community vocab packs).
+  * `v2.0 Web/PWA & Live Installer`: `#3` (Parent Epic with native sub-issues `#10` Wave 0 `web_bridge.py`, `#11` Hosted/Local PWA + Local GUI toggle blocked-by `#10`, `#12` Chrome-style live web-bootstrapper + Immutable Releases blocked-by `#10`), and `#7` (OBS `/obs` Browser Source, `blocked-by: #10`).
+  * `v2.1 Live Power Features`: `#4` (ShadowPlay 60s RAM replay + Quote Card), `#5` (`Catch Me Up` local LLM recap), `#6` (Keyword Watch & Mention Pings), `#9` (Live Dual-Language Subtitles).
+* **Native Planning Primitives (`gh v2.104.0`):** Use native Issue Types (`Epic`, `Feature`, `Bug`, `Task`, `Audit`), Sub-Issues (`--parent`), Dependencies (`--blocked-by` / `--blocking`), and thin orthogonal labels (`p1-high`, `p2-medium`, `p3-low`, `needs-human-gate`, `deferred`, `regression`, `vocab-pack`).
+* **1-Click Runnable Agent Queue:** `gh issue list -R Brandonr91/Rhythm-ASR --search "is:open -is:blocked -label:deferred"`.
+
+---
+
+## 3. Mandatory 3-Phase Session Boot & Closeout Protocol
+
+**Approval Gates:**
+* **Gate A (Contract & Scope Lock):** Turn-1 read-only inspection + Module Triage Table + explicit approval via `ask_question` before modifying any file or touching Wave 0 contracts (`docs/spine/CONTRACTS.md`, `gui_config.py`, `web_bridge.py`).
+* **Gate B (Verified Implementation & Independent Audit):** Sequential `scripts/verify_release.py` Stages 1 to 6 green (plus `--gpu` Stage 7 / live UI Stage 8 when touching ASR/CUDA/UI) + independent read-only auditor (`SELF_VERIFY = []`) sign-off `PASS`.
+* **Gate C (Push / Merge / Release Sign-Off):** Explicit user approval before pushing to `origin/main` or tagging a release.
+
+**Lifecycle:**
+1. **Turn 1 (Read-Only Boot, STOP Before Editing):** Read `LEDGER.md`, load `[GLOBAL]` + matching `[SCOPE]` sections from `INV-CORE.md`, check `CONTRACTS.md` if relevant, inspect target GitHub issue + comments (`gh issue view <N> --comments`), optionally recall `rhythm-asr-memory` gotchas, verify clean `git status` and contending processes, emit the 4-column **Module Triage Table**, and stop for approval.
+2. **Mid-Session (Execution & Audit):** Back up touched files to `backups/`, implement within locked scope, run `scripts/run_quiet.py` (`max_retries = 2`), run `scripts/verify_release.py`, and obtain fresh read-only auditor `PASS`.
+3. **Closeout (After Gate C Approval):** Run `scripts/print_ledger_snapshot.py`, append validated entries to `docs/audit-stamps.jsonl` and `docs/release-ledger.jsonl` (when closing an issue or release), update `LEDGER.md` + `scripts/sync_spine_manifest.py --write`, post `### Closeout Provenance` comment on the GitHub Issue, optionally retain 1-to-3 line verified gotchas in `rhythm-asr-memory` (non-blocking), and confirm clean `git status --short`.
+
+---
+
+## 4. Ledger Version Changelog (Rolling 10-Version Window)
+
+* `2026-12-23 (v1.0):` Initialized Rhythm-ASR Git-native Governance Kernel (`main @ be321c2`, 3 canonical spine docs + SHA-256 `manifest.json`, Draft 2020-12 JSON schemas, `verify_release.py` 10-stage framework, GitHub Issues `#1`-`#12` organized under `v1.1` / `v2.0` / `v2.1` with native sub-issues `#10`-`#12` under `#3` and `blocked-by` dependencies).

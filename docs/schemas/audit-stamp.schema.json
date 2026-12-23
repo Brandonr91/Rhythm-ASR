@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brandonr91/Rhythm-ASR/docs/schemas/audit-stamp.schema.json",
+  "title": "Rhythm-ASR Append-Only Audit Stamp Contract",
+  "$ref": "#/$defs/auditStamp",
+  "$defs": {
+    "auditStamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stampId",
+        "scope",
+        "subsystem",
+        "files",
+        "contentSha256",
+        "auditType",
+        "auditedAt",
+        "auditor",
+        "schemas",
+        "result",
+        "issueNumber",
+        "commitSha"
+      ],
+      "properties": {
+        "stampId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 160,
+          "pattern": "^[a-z0-9][a-zA-Z0-9._-]*$"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "subsystem": {
+          "type": "string",
+          "enum": [
+            "audio-asr",
+            "speaker-id",
+            "vocab-text",
+            "ui-overlay",
+            "web-pwa",
+            "installer",
+            "governance"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "contentSha256": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "auditType": {
+          "type": "string",
+          "enum": [
+            "deterministic_gate",
+            "cuda_smoke",
+            "speaker_eer_bench",
+            "asr_config_bench",
+            "soak_telemetry_gate",
+            "live_ui_smoke",
+            "pwa_parity_audit",
+            "vocab_collision_audit",
+            "independent_diff_audit",
+            "release_attestation"
+          ]
+        },
+        "auditedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "auditor": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "schemas": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z0-9-]+@v\\d+\\.\\d+$"
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["number", "string", "boolean", "null"]
+          }
+        },
+        "result": {
+          "type": "string",
+          "enum": ["pass", "fail"]
+        },
+        "issueNumber": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "commitSha": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$"
+        }
+      }
+    }
+  }
+}

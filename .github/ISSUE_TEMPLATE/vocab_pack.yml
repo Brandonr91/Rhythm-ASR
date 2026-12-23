@@ -1,0 +1,31 @@
+name: Community Vocab Pack Submission
+description: Propose a curated, zero-collision domain vocabulary pack (Tech, Finance, Medical, Legal, Yeshivish, etc.).
+title: "[Vocab Pack]: "
+labels: ["vocab-pack", "enhancement"]
+body:
+  - type: input
+    id: domain
+    attributes:
+      label: Domain / Pack Name
+      placeholder: "e.g., Medical Terminology (medical.vocab)"
+    validations:
+      required: true
+  - type: textarea
+    id: rules
+    attributes:
+      label: Proposed Rules (`heard => Replacement`)
+      description: Place multi-word phrases first. Avoid lowercase identity rules and common English homophones.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Zero-Collision Checklist
+      options:
+        - label: No duplicate left-hand keys
+          required: true
+        - label: No pure lowercase identity rules (`word => word`)
+          required: true
+        - label: No common everyday English homophones (e.g., mapping `school`, `sure`, `spiel`, or `benching`)
+          required: true

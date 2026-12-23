@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a crash, audio capture issue, speaker split bug, or performance regression in Rhythm-ASR.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For latency, RAM/VRAM, or speaker-ID issues, please include an `analyze_telemetry.py --json` scorecard if possible.
+  - type: dropdown
+    id: gpu_tier
+    attributes:
+      label: Hardware / GPU VRAM Tier
+      options:
+        - "16+ GB NVIDIA RTX (4080 / 4090 / 5080 / 5090)"
+        - "12 GB NVIDIA RTX (3060 12GB / 4070 / 5070)"
+        - "8 GB NVIDIA RTX (3060 Ti / 3070 / 4060 / Laptop RTX)"
+        - "4 to 6 GB NVIDIA GPU"
+        - "CPU-Only Windows Laptop (No NVIDIA GPU)"
+    validations:
+      required: true
+  - type: dropdown
+    id: preset
+    attributes:
+      label: Active Model Preset
+      options:
+        - "Best · Cohere 2B (Multi)"
+        - "Fast · Cohere Nano (Multi)"
+        - "Verbatim · TDT v3 FP32 (Multi)"
+        - "Balanced · TDT v3 INT8 (Multi)"
+        - "Alt · Canary 1B v2 (Multi)"
+        - "Instant · Live Only (EN)"
+        - "Eco · Low VRAM (EN)"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Windows & Python Version
+      placeholder: "Windows 11 24H2, Python 3.13, commit be321c2"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: What Happened & Steps to Reproduce
+      placeholder: "Describe what went wrong and how to reproduce it."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: rhythm-asr.log Tail & Telemetry Scorecard (Optional)
+      description: Paste relevant lines from `rhythm-asr.log` or output from `python analyze_telemetry.py --json` (do not paste personal transcripts or API keys).
+      render: text
