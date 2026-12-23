@@ -416,8 +416,10 @@ def stage_4_unit_regressions() -> None:
     assert trk.update(float("nan"), 0.05, t_now + 1.0) is False
     assert trk.sustained_s == 0.0
 
-    # Static guards: _notify_tray routes all OverlayApp tray toasts & Vocab Pack pills escape '&'
+    # Static guards: _notify_tray routes all OverlayApp tray toasts, PortAudio is serialized, & Vocab Pack pills escape '&'
     assert overlay_src.count("self.tray.showMessage(") == 1, "All OverlayApp tray notifications must go through _notify_tray()"
+    assert "_PORTAUDIO_LOCK" in top_names, "overlay_app.py must serialize PortAudio init/open/close/terminate under _PORTAUDIO_LOCK"
+    assert "with pyaudio.PyAudio(" not in overlay_src, "Bare 'with pyaudio.PyAudio()' runs terminate() outside _PORTAUDIO_LOCK"
     settings_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
     assert 'pk.title.replace("&", "&&")' in settings_src, "Vocab pack pill titles must escape '&' as '&&'"
 

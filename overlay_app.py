@@ -14,6 +14,7 @@ Hotkeys:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import gc
 import logging
@@ -232,14 +233,40 @@ def _bring_window_front(widget: QWidget) -> None:
             pass
 
 
+# PortAudio (pyaudiowpatch) Pa_Initialize/Pa_Terminate/Pa_OpenStream are not thread-safe on Windows WASAPI.
+# Serialize all PortAudio lifecycle & enumeration calls under this lock; never hold during blocking stream.read().
+_PORTAUDIO_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _portaudio_session():
+    """Serialize PortAudio Pa_Initialize() and Pa_Terminate() under _PORTAUDIO_LOCK."""
+    import pyaudiowpatch as pyaudio
+
+    with _PORTAUDIO_LOCK:
+        p = pyaudio.PyAudio()
+    try:
+        yield p
+    finally:
+        with _PORTAUDIO_LOCK:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+
 def list_loopback_names() -> list[str]:
     names: list[str] = []
     try:
         import pyaudiowpatch as pyaudio
 
-        with pyaudio.PyAudio() as p:
-            for dev in p.get_loopback_device_info_generator():
-                names.append(str(dev["name"]))
+        with _PORTAUDIO_LOCK:
+            p = pyaudio.PyAudio()
+            try:
+                for dev in p.get_loopback_device_info_generator():
+                    names.append(str(dev["name"]))
+            finally:
+                p.terminate()
     except Exception as exc:
         logger.warning("Could not enumerate loopback devices: %s", exc)
     return names
@@ -399,24 +426,26 @@ class StandbyAudioWatchdog(QObject):
 
         while not stop_evt.is_set():
             try:
-                with pyaudio.PyAudio() as p:
-                    target = _select_loopback_device(p, self.cfg.device)
-                    if target is None:
-                        raise OSError("Standby loopback audio device unavailable.")
-                    sr = max(8000, int(target["defaultSampleRate"]))
-                    ch = max(1, int(target["maxInputChannels"]))
-                    frames = max(1, int(round(0.05 * sr)))  # ~50 ms blocks, ~0.1% CPU, 0 VRAM
-                    dt_s = float(frames) / float(sr)
-                    label = str(target["name"])
-                    stream = p.open(
-                        format=pyaudio.paFloat32,
-                        channels=ch,
-                        rate=sr,
-                        input=True,
-                        input_device_index=int(target["index"]),
-                        frames_per_buffer=frames,
-                    )
+                with _portaudio_session() as p:
+                    stream = None
                     try:
+                        with _PORTAUDIO_LOCK:
+                            target = _select_loopback_device(p, self.cfg.device)
+                            if target is None:
+                                raise OSError("Standby loopback audio device unavailable.")
+                            sr = max(8000, int(target["defaultSampleRate"]))
+                            ch = max(1, int(target["maxInputChannels"]))
+                            frames = max(1, int(round(0.05 * sr)))  # ~50 ms blocks, ~0.1% CPU, 0 VRAM
+                            dt_s = float(frames) / float(sr)
+                            label = str(target["name"])
+                            stream = p.open(
+                                format=pyaudio.paFloat32,
+                                channels=ch,
+                                rate=sr,
+                                input=True,
+                                input_device_index=int(target["index"]),
+                                frames_per_buffer=frames,
+                            )
                         while not stop_evt.is_set():
                             raw = stream.read(frames, exception_on_overflow=False)
                             pcm = np.frombuffer(raw, dtype=np.float32)
@@ -429,14 +458,16 @@ class StandbyAudioWatchdog(QObject):
                             if triggered and not stop_evt.is_set():
                                 self.audio_reminder.emit(label, remind_s)
                     finally:
-                        try:
-                            stream.stop_stream()
-                        except Exception:
-                            pass
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
+                        if stream is not None:
+                            with _PORTAUDIO_LOCK:
+                                try:
+                                    stream.stop_stream()
+                                except Exception:
+                                    pass
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
             except (OSError, RuntimeError, LookupError):
                 if stop_evt.is_set():
                     break
@@ -697,68 +728,71 @@ class CaptureWorker(QObject):
             reconnect_notified = False
             while not self._stop_evt.is_set():
                 try:
-                    with pyaudio.PyAudio() as p:
-                        target = _select_loopback_device(p, self.cfg.device)
-                        if target is None:
-                            raise OSError(
-                                f"Loopback audio device unavailable ({self.cfg.device or 'Windows default'})."
+                    with _portaudio_session() as p:
+                        stream = None
+                        try:
+                            with _PORTAUDIO_LOCK:
+                                target = _select_loopback_device(p, self.cfg.device)
+                                if target is None:
+                                    raise OSError(
+                                        f"Loopback audio device unavailable ({self.cfg.device or 'Windows default'})."
+                                    )
+
+                                sr = int(target["defaultSampleRate"])
+                                ch = max(1, int(target["maxInputChannels"]))
+                                raw_block_ms = int(self.cfg.capture_block_ms)
+                                block_ms = raw_block_ms if raw_block_ms in (5, 10, 25) else 10
+                                frames = max(1, int(round((block_ms / 1000.0) * sr)))
+                                rs_qual = "QQ" if block_ms <= 10 else "LQ"
+                                resampler = (
+                                    soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32", quality=rs_qual)
+                                    if sr != SAMPLE_RATE
+                                    else None
+                                )
+                                label = str(target["name"])
+                                ep_short = "GPU" if engine.active_provider == "CUDAExecutionProvider" else "CPU"
+                                step_ms = int(engine.min_chunks) * 80
+                                look_ms = int(engine.right_frames) * 10
+                                sp_tag = ""
+                                if sp_ready:
+                                    sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
+                                    sp_tag = f" + {sp_short}"
+
+                                # Open the WASAPI stream BEFORE marking live / clearing reconnect_notified
+                                # so a sleeping monitor whose endpoint still enumerates never flickers live->loading.
+                                stream = p.open(
+                                    format=pyaudio.paFloat32,
+                                    channels=ch,
+                                    rate=sr,
+                                    input=True,
+                                    input_device_index=int(target["index"]),
+                                    frames_per_buffer=frames,
+                                )
+
+                            self._active_label = label
+                            self._active_sp_tag = sp_tag
+                            self._active_block_ms = block_ms
+                            reconnect_notified = False
+                            logger.info(
+                                "Capturing %s (%d ch @ %d Hz, %dms block) [%s %dms+%dms%s]",
+                                label, ch, sr, block_ms, ep_short, step_ms, look_ms, sp_tag,
+                            )
+                            self.state_changed.emit(
+                                "live",
+                                f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
                             )
 
-                        sr = int(target["defaultSampleRate"])
-                        ch = max(1, int(target["maxInputChannels"]))
-                        raw_block_ms = int(self.cfg.capture_block_ms)
-                        block_ms = raw_block_ms if raw_block_ms in (5, 10, 25) else 10
-                        frames = max(1, int(round((block_ms / 1000.0) * sr)))
-                        rs_qual = "QQ" if block_ms <= 10 else "LQ"
-                        resampler = (
-                            soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32", quality=rs_qual)
-                            if sr != SAMPLE_RATE
-                            else None
-                        )
-                        label = str(target["name"])
-                        ep_short = "GPU" if engine.active_provider == "CUDAExecutionProvider" else "CPU"
-                        step_ms = int(engine.min_chunks) * 80
-                        look_ms = int(engine.right_frames) * 10
-                        sp_tag = ""
-                        if sp_ready:
-                            sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
-                            sp_tag = f" + {sp_short}"
-
-                        # Open the WASAPI stream BEFORE marking live / clearing reconnect_notified
-                        # so a sleeping monitor whose endpoint still enumerates never flickers live->loading.
-                        stream = p.open(
-                            format=pyaudio.paFloat32,
-                            channels=ch,
-                            rate=sr,
-                            input=True,
-                            input_device_index=int(target["index"]),
-                            frames_per_buffer=frames,
-                        )
-                        self._active_label = label
-                        self._active_sp_tag = sp_tag
-                        self._active_block_ms = block_ms
-                        reconnect_notified = False
-                        logger.info(
-                            "Capturing %s (%d ch @ %d Hz, %dms block) [%s %dms+%dms%s]",
-                            label, ch, sr, block_ms, ep_short, step_ms, look_ms, sp_tag,
-                        )
-                        self.state_changed.emit(
-                            "live",
-                            f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
-                        )
-
-                        last_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
-                        self.speakers_changed.emit()
-                        silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
-                        rollup_t0 = time.monotonic()
-                        r_step_ms: list[float] = []
-                        r_active_s = 0.0
-                        r_silent_s = 0.0
-                        r_rms_sum = 0.0
-                        r_rms_cnt = 0
-                        r_rms_peak = -96.0
-                        r_clips = 0
-                        try:
+                            last_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
+                            self.speakers_changed.emit()
+                            silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
+                            rollup_t0 = time.monotonic()
+                            r_step_ms: list[float] = []
+                            r_active_s = 0.0
+                            r_silent_s = 0.0
+                            r_rms_sum = 0.0
+                            r_rms_cnt = 0
+                            r_rms_peak = -96.0
+                            r_clips = 0
                             while not self._stop_evt.is_set():
                                 raw = stream.read(frames, exception_on_overflow=False)
                                 pcm = np.frombuffer(raw, dtype=np.float32)
@@ -878,14 +912,16 @@ class CaptureWorker(QObject):
                                         r_rms_peak = -96.0
                                         r_clips = 0
                         finally:
-                            try:
-                                stream.stop_stream()
-                            except Exception:
-                                pass
-                            try:
-                                stream.close()
-                            except Exception:
-                                pass
+                            if stream is not None:
+                                with _PORTAUDIO_LOCK:
+                                    try:
+                                        stream.stop_stream()
+                                    except Exception:
+                                        pass
+                                    try:
+                                        stream.close()
+                                    except Exception:
+                                        pass
                 except (OSError, RuntimeError, LookupError) as exc:
                     if self._stop_evt.is_set():
                         break
@@ -1683,13 +1719,14 @@ class OverlayApp(QObject):
             self.overlay.show()
             if not self.cfg.locked:
                 self.overlay.flash_guide("Rhythm-ASR ready (drag to move, edges to resize)", ms=3500)
+        if not self.cfg.autostart_live:
+            self._on_state("off", "Paused · Standby (Ctrl+Alt+S to start)")
+        if open_settings:
+            self.show_settings()
         if self.cfg.autostart_live:
             self._start_live_capture()
         else:
-            self._on_state("off", "Paused · Standby (Ctrl+Alt+S to start)")
             self._sync_standby_watchdog(clear_cooldown=True)
-        if open_settings:
-            self.show_settings()
 
     def apply_ui_theme(self, theme: str, persist: bool = True) -> None:
         self.cfg.ui_theme = theme if theme in UI_THEMES else "Dark"
