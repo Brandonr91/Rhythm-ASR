@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.0 | updated=2026-12-23 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.1 | updated=2026-12-23 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -15,6 +15,10 @@
   * `vram_mb < 3500` -> `Eco · Low VRAM (EN)` (`provider="cpu"`, `refiner_enabled=False`, `speaker_model="campplus"`)
 * **Non-Destructive Load:** `load_config()` runs `default_config_for_hardware()` ONLY when `config.json` does not exist on disk and NEVER overwrites an existing `config.json`.
 * **Legacy Preset Compatibility:** Renamed presets MUST remain mapped in `LEGACY_PRESET_ALIASES` so older `config.json` files upgrade silently.
+* **Community Vocab Packs & Idle Watchdog Defaults (`v1.1`):**
+  * `enabled_vocab_packs: list[str] = []` (ordered pack IDs matching `vocab_packs/<id>.vocab`; personal `custom_vocab` always overrides packs via last-wins compilation).
+  * `auto_stop_idle_enabled: bool = True`, `auto_stop_idle_min: int = 5` (`1..60`), `auto_stop_unload_gpu: bool = True`.
+  * `standby_audio_remind_enabled: bool = True`, `standby_audio_remind_s: int = 15` (`5..120`), `standby_audio_cooldown_min: int = 10` (`1..60`).
 
 ---
 
@@ -35,8 +39,10 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 
 ## 3. Local Runtime File Contracts (Gitignored)
 * **`voiceprints.json`:** Flat speaker-name map `{ "<speaker_name>": { "model": "<active_model_name>", "dim": <int>, "exemplars": [[float, ...], ...] } }`, filtered at load time (`speaker_id.py`) by exact `entry.get("model") == self.active_model_name` and `int(entry.get("dim", 0)) == self.emb_dim` (`MAX_EXEMPLARS = 8`). Never mix embeddings across different speaker models (`redimnet2_b6` 192-D vs `resnet293` 256-D vs `campplus`).
-* **`telemetry/telemetry-YYYYMMDD-HHMMSS.jsonl`:** Opt-in only (`telemetry_enabled=False` default, zero allocation when OFF). UTF-8 without BOM, LF, 1 JSON object per line with `ts`, `t_s`, `ev` (`session_start`, `audio_rollup`, `refiner_job`, `speaker_eval`, `speaker_merge`, `resource_sample`, `state_change`, `refiner_error`). Parsed 1:1 by `analyze_telemetry.py --json`.
+* **`telemetry/telemetry-YYYYMMDD-HHMMSS.jsonl`:** Opt-in only (`telemetry_enabled=False` default, zero allocation when OFF). UTF-8 without BOM, LF, 1 JSON object per line with `ts`, `t_s`, `ev` (`session_start`, `audio_rollup`, `refiner_job`, `speaker_eval`, `speaker_merge`, `resource_sample`, `state_change`, `refiner_error`). Idle auto-stop and standby audio reminders emit `state_change` with `reason="auto_idle_stop"` or `reason="standby_audio_reminder"`. Parsed 1:1 by `analyze_telemetry.py --json`.
 * **`transcripts/*.txt` & `*.summary.md`:** UTF-8 without BOM, LF lines formatted `[HH:MM:SS] Speaker: text` (midnight-safe chronological parsing in `transcript_analyzer.py`).
+* **`vocab_packs/*.vocab` (Tracked Community Packs, Issue `#8`):** UTF-8 without BOM, LF, zero em dashes (`U+2014`), optional `# Title:` and `# Description:` header comments, and `heard => Replacement` rules. Stage 3 of `scripts/verify_release.py` fails closed on duplicate source keys inside any pack, pure lowercase identity rules (`src.lower() == dst == dst.lower()`), banned common-English homophone collisions (`school`, `sure`, `spiel`, `benching`, `tish`, `tisch`, `barack`, `gomorrah`, `nissan`), or combined match latency exceeding `0.05 ms/call` with all packs enabled.
+* **0-VRAM Standby Audio Watchdog (`idle_watchdog.py` + `overlay_app.py`, Issue `#2`):** Runs ONLY while live capture is paused/standby and `standby_audio_remind_enabled=True`. Uses CPU-only WASAPI loopback RMS (`0 MB` VRAM, ~50 ms blocks), tolerates natural speech breaths (`grace_gap_s = 1.5 s`), enforces anti-spam cooldown (`standby_audio_cooldown_min`), stops immediately BEFORE `CaptureWorker.start()` and inside `_cleanup()`, and wires tray notification click (`tray.messageClicked`) to one-click resume.
 
 ---
 

@@ -2,15 +2,15 @@
   "schemaVersion": 1,
   "authority": "git-main-canonical",
   "generatedBy": "scripts/sync_spine_manifest.py",
-  "generatedAt": "2026-12-23T22:19:12Z",
+  "generatedAt": "2026-12-23T22:56:32Z",
   "documents": [
     {
       "doc_id": "LEDGER",
       "path": "docs/spine/LEDGER.md",
-      "version": "v1.0",
+      "version": "v1.1",
       "updated": "2026-12-23",
-      "sha256": "2e6ceedc130aa7d0f30ace94dab953ec80c321931bd9675fbbd72cc9d88c5478",
-      "lineCount": 67,
+      "sha256": "b2b0432ba7aaf2a01e1531e7259e26e79ebe1db5e3035a7be2bca9ef25fa7490",
+      "lineCount": 68,
       "hasCanonicalStamp": true,
       "emDashCount": 0
     },
@@ -27,10 +27,10 @@
     {
       "doc_id": "CONTRACTS",
       "path": "docs/spine/CONTRACTS.md",
-      "version": "v1.0",
+      "version": "v1.1",
       "updated": "2026-12-23",
-      "sha256": "4b3694c8c7a600baa17ffdd28dc5bf1a15193cda1967a624d229df6a7762121c",
-      "lineCount": 61,
+      "sha256": "9ab4540985a02eaffeb2be02bf01f56c17540e3a678c5eb583d71e4597f8acbe",
+      "lineCount": 67,
       "hasCanonicalStamp": true,
       "emDashCount": 0
     }

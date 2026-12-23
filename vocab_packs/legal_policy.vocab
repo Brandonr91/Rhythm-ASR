@@ -1,0 +1,78 @@
+# Title: Legal & Policy
+# Description: Courts, regulatory agencies, statutory citations, and corporate legal terms
+
+# Courts, government & international bodies
+scotus => SCOTUS
+potus => POTUS
+flotus => FLOTUS
+doj => DOJ
+ftc => FTC
+fcc => FCC
+epa => EPA
+osha => OSHA
+nlrb => NLRB
+cfpb => CFPB
+uspto => USPTO
+irs => IRS
+fbi => FBI
+cia => CIA
+nsa => NSA
+dhs => DHS
+fema => FEMA
+nato => NATO
+un resolution => UN resolution
+eu regulation => EU regulation
+
+# Statutes, amendments & compliance
+gdpr => GDPR
+ccpa => CCPA
+dmca => DMCA
+foia => FOIA
+ferpa => FERPA
+ada compliance => ADA compliance
+fara => FARA
+cfius => CFIUS
+ndaa => NDAA
+section 230 => Section 230
+first amendment => First Amendment
+second amendment => Second Amendment
+fourth amendment => Fourth Amendment
+fifth amendment => Fifth Amendment
+fourteenth amendment => Fourteenth Amendment
+
+# Courtroom & Latin phonetic fixes
+habius corpus => habeas corpus
+amikus brief => amicus brief
+amicus curia => amicus curiae
+certiorary => certiorari
+subpena => subpoena
+subpeona => subpoena
+vwah deer => voir dire
+res judicada => res judicata
+stari decisis => stare decisis
+mens raya => mens rea
+prima facia => prima facie
+ex party => ex parte
+key tam => qui tam
+tortuous interference => tortious interference
+
+# Corporate, tax & filings
+nda => NDA
+ndas => NDAs
+msa => MSA
+sla => SLA
+slas => SLAs
+llc => LLC
+llcs => LLCs
+llp => LLP
+501 c 3 => 501(c)(3)
+501c3 => 501(c)(3)
+k 1 => K-1
+w 2 => W-2
+form 10 k => Form 10-K
+form 10 q => Form 10-Q
+form 8 k => Form 8-K
+form s 1 => Form S-1
+u s c => U.S.C.
+c f r => C.F.R.
+f r c p => FRCP

@@ -1,0 +1,84 @@
+# Title: Finance & Macro
+# Description: Market indices, central banks, macro indicators, firms, and digital assets
+
+# Indices & exchanges
+s and p 500 => S&P 500
+s and p => S&P
+nas daq => Nasdaq
+nasdaq => Nasdaq
+dow jones => Dow Jones
+russell 2000 => Russell 2000
+ftse => FTSE
+nikkei => Nikkei
+nyse => NYSE
+cboe => CBOE
+vix => VIX
+cme => CME
+
+# Central banks, regulators & macro indicators
+fomc => FOMC
+cpi => CPI
+pce => PCE
+ppi => PPI
+gdp => GDP
+nfp => NFP
+ecb => ECB
+boj => BOJ
+pboc => PBOC
+imf => IMF
+fdic => FDIC
+the sec => the SEC
+sec filing => SEC filing
+sec chair => SEC Chair
+cftc => CFTC
+finra => FINRA
+bips => bps
+qt => QT
+qe => QE
+
+# Firms, people & prediction markets
+secretary besant => Secretary Bessent
+secretary bessant => Secretary Bessent
+scott besant => Scott Bessent
+scott bessant => Scott Bessent
+jerome powell => Jerome Powell
+jay powell => Jay Powell
+black rock => BlackRock
+black stone => Blackstone
+goldman sachs => Goldman Sachs
+jp morgan => JPMorgan
+morgan stanley => Morgan Stanley
+berkshire hathaway => Berkshire Hathaway
+poly market => Polymarket
+kalshi => Kalshi
+
+# Equity, corporate finance & crypto acronyms
+etf => ETF
+etfs => ETFs
+ipo => IPO
+ipos => IPOs
+ebitda => EBITDA
+eps => EPS
+pe ratio => P/E ratio
+p e ratio => P/E ratio
+yoy => YoY
+qoq => QoQ
+ytd => YTD
+aum => AUM
+irr => IRR
+roi => ROI
+roe => ROE
+cagr => CAGR
+fomo => FOMO
+m and a => M&A
+b2b => B2B
+b2c => B2C
+saas => SaaS
+bit coin => Bitcoin
+etherium => Ethereum
+solana => Solana
+btc => BTC
+eth => ETH
+usdc => USDC
+usdt => USDT
+defi => DeFi

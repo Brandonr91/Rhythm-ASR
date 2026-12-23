@@ -70,6 +70,7 @@ from gui_config import (
     load_config,
     save_config,
 )
+from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
 from settings_window import SaveTranscriptDialog, SettingsWindow, TranscriptAnalyzerDialog
 from speaker_id import SpeakerDiarizer, speaker_color
@@ -244,6 +245,31 @@ def list_loopback_names() -> list[str]:
     return names
 
 
+def _select_loopback_device(p, wanted_device: str) -> dict | None:
+    """Resolve requested loopback device by substring, falling back to Windows default output."""
+    import pyaudiowpatch as pyaudio
+
+    wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+    default_idx = int(wasapi.get("defaultOutputDevice", -1))
+    default_out = (
+        p.get_device_info_by_index(default_idx)
+        if default_idx >= 0
+        else {"name": ""}
+    )
+    target = None
+    default_loopback = None
+    wanted = (wanted_device or "").strip().lower()
+    default_name_l = str(default_out.get("name", "")).lower()
+    for dev in p.get_loopback_device_info_generator():
+        name_l = str(dev["name"]).lower()
+        if default_loopback is None and default_name_l and default_name_l in name_l:
+            default_loopback = dev
+        if wanted and wanted in name_l:
+            target = dev
+            break
+    return target if target is not None else default_loopback
+
+
 class IdleSilenceGate:
     """Gates ASR GPU steps during prolonged silence while retaining a 0.35s pre-roll buffer."""
 
@@ -307,12 +333,132 @@ class IdleSilenceGate:
         return ("feed", pcm_16k)
 
 
+class StandbyAudioWatchdog(QObject):
+    """0-VRAM WASAPI loopback RMS monitor that reminds the user when sustained audio resumes."""
+
+    audio_reminder = Signal(str, float)  # device_label, sustained_s
+
+    def __init__(self, cfg: OverlayConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self._stop_evt: threading.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._active_device: str = ""
+        self.running: bool = False
+        self._tracker_lock = threading.Lock()
+        self._tracker = SustainedAudioTracker(
+            remind_s=float(cfg.standby_audio_remind_s),
+            cooldown_s=float(cfg.standby_audio_cooldown_min) * 60.0,
+        )
+
+    def start(self, *, clear_cooldown: bool = True) -> None:
+        if self.running or not self.cfg.standby_audio_remind_enabled:
+            return
+        with self._tracker_lock:
+            self._tracker.configure(
+                remind_s=float(self.cfg.standby_audio_remind_s),
+                cooldown_s=float(self.cfg.standby_audio_cooldown_min) * 60.0,
+            )
+            self._tracker.reset(clear_cooldown=clear_cooldown)
+        self._active_device = self.cfg.device or ""
+        stop_evt = threading.Event()
+        self._stop_evt = stop_evt
+        self.running = True
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(stop_evt,),
+            daemon=True,
+            name="rhythm-standby-watchdog",
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.running = False
+        stop_evt = self._stop_evt
+        self._stop_evt = None
+        if stop_evt is not None:
+            stop_evt.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        with self._tracker_lock:
+            self._tracker.reset(clear_cooldown=False)
+
+    def configure_live(self) -> None:
+        with self._tracker_lock:
+            self._tracker.configure(
+                remind_s=float(self.cfg.standby_audio_remind_s),
+                cooldown_s=float(self.cfg.standby_audio_cooldown_min) * 60.0,
+            )
+        if self.running and (self.cfg.device or "") != self._active_device:
+            self.stop()
+            self.start(clear_cooldown=False)
+
+    def _run(self, stop_evt: threading.Event) -> None:
+        import pyaudiowpatch as pyaudio
+
+        while not stop_evt.is_set():
+            try:
+                with pyaudio.PyAudio() as p:
+                    target = _select_loopback_device(p, self.cfg.device)
+                    if target is None:
+                        raise OSError("Standby loopback audio device unavailable.")
+                    sr = max(8000, int(target["defaultSampleRate"]))
+                    ch = max(1, int(target["maxInputChannels"]))
+                    frames = max(1, int(round(0.05 * sr)))  # ~50 ms blocks, ~0.1% CPU, 0 VRAM
+                    dt_s = float(frames) / float(sr)
+                    label = str(target["name"])
+                    stream = p.open(
+                        format=pyaudio.paFloat32,
+                        channels=ch,
+                        rate=sr,
+                        input=True,
+                        input_device_index=int(target["index"]),
+                        frames_per_buffer=frames,
+                    )
+                    try:
+                        while not stop_evt.is_set():
+                            raw = stream.read(frames, exception_on_overflow=False)
+                            pcm = np.frombuffer(raw, dtype=np.float32)
+                            if pcm.size == 0:
+                                continue
+                            rms = float(np.sqrt(np.mean(pcm * pcm)))
+                            with self._tracker_lock:
+                                triggered = self._tracker.update(rms, dt_s, time.monotonic())
+                                remind_s = float(self._tracker.remind_s)
+                            if triggered and not stop_evt.is_set():
+                                self.audio_reminder.emit(label, remind_s)
+                    finally:
+                        try:
+                            stream.stop_stream()
+                        except Exception:
+                            pass
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            except (OSError, RuntimeError, LookupError):
+                if stop_evt.is_set():
+                    break
+                with self._tracker_lock:
+                    self._tracker.reset(clear_cooldown=False)
+                if stop_evt.wait(2.5):
+                    break
+            except Exception as exc:
+                logger.warning("Standby audio watchdog error: %s", exc)
+                if stop_evt.wait(5.0):
+                    break
+        if self._stop_evt is stop_evt:
+            self.running = False
+
+
 class CaptureWorker(QObject):
     """Runs low-latency WASAPI loopback capture (5/10/25 ms) + ParakeetUnifiedEngine + SpeakerDiarizer."""
 
     caption_update = Signal(list, str, str)  # committed words, pending word, speaker_id
     speakers_changed = Signal()
     state_changed = Signal(str, str)         # off | loading | live | error, detail
+    idle_auto_stopped = Signal(float, int)   # continuous silent seconds reached timeout, session_gen
 
     MAX_UTTERANCE_SAMPLES = 18 * SAMPLE_RATE
     PRE_ROLL_S = 0.22
@@ -359,6 +505,7 @@ class CaptureWorker(QObject):
         self._active_label: str = ""
         self._active_sp_tag: str = ""
         self._active_block_ms: int = 10
+        self.session_gen: int = 0
         self.running = False
 
     def take_utterance_audio(
@@ -406,13 +553,20 @@ class CaptureWorker(QObject):
     def start(self) -> None:
         if self.running:
             return
+        self.session_gen += 1
+        gen = self.session_gen
         self.running = True
         self._stop_evt.clear()
         self.state_changed.emit("loading", "Loading Parakeet-unified + Speaker ID on GPU...")
-        self._thread = threading.Thread(target=self._run, daemon=True, name="parakeet-worker")
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(gen,),
+            daemon=True,
+            name="parakeet-worker",
+        )
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, emit_state: bool = True) -> None:
         self.running = False
         self._active_label = ""
         self._stop_evt.set()
@@ -421,7 +575,8 @@ class CaptureWorker(QObject):
         self._thread = None
         self._active_label = ""
         self.clear_utterance_audio()
-        self.state_changed.emit("off", "Paused (Ctrl+Alt+S to resume)")
+        if emit_state:
+            self.state_changed.emit("off", "Paused (Ctrl+Alt+S to resume)")
 
     def restart(self) -> None:
         was_running = self.running
@@ -493,7 +648,7 @@ class CaptureWorker(QObject):
             logger.warning("Could not load speaker model: %s", exc)
             return False
 
-    def _run(self) -> None:
+    def _run(self, session_gen: int = 0) -> None:
         import pyaudiowpatch as pyaudio
         from cuda_env import configure_cuda_dlls
 
@@ -543,31 +698,10 @@ class CaptureWorker(QObject):
             while not self._stop_evt.is_set():
                 try:
                     with pyaudio.PyAudio() as p:
-                        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                        default_idx = int(wasapi.get("defaultOutputDevice", -1))
-                        default_out = (
-                            p.get_device_info_by_index(default_idx)
-                            if default_idx >= 0
-                            else {"name": ""}
-                        )
-
-                        target = None
-                        default_loopback = None
-                        wanted = (self.cfg.device or "").strip().lower()
-                        default_name_l = str(default_out.get("name", "")).lower()
-                        for dev in p.get_loopback_device_info_generator():
-                            name_l = str(dev["name"]).lower()
-                            if default_loopback is None and default_name_l and default_name_l in name_l:
-                                default_loopback = dev
-                            if wanted and wanted in name_l:
-                                target = dev
-                                break
-                        if target is None:
-                            target = default_loopback
-
+                        target = _select_loopback_device(p, self.cfg.device)
                         if target is None:
                             raise OSError(
-                                f"Loopback audio device unavailable ({self.cfg.device or default_out.get('name', 'default')})."
+                                f"Loopback audio device unavailable ({self.cfg.device or 'Windows default'})."
                             )
 
                         sr = int(target["defaultSampleRate"])
@@ -686,6 +820,15 @@ class CaptureWorker(QObject):
                                     # Clear any lingering pre-roll once prolonged silence exceeds PARAGRAPH_GAP_S (3.0 s)
                                     if silence_gate.silent_s >= 3.5 and self._utt_len > 0:
                                         self.clear_utterance_audio()
+                                    if should_auto_stop_idle(
+                                        silence_gate.silent_s,
+                                        self.cfg.auto_stop_idle_enabled,
+                                        self.cfg.auto_stop_idle_min,
+                                    ):
+                                        self._stop_evt.set()
+                                        self.running = False
+                                        self.idle_auto_stopped.emit(float(silence_gate.silent_s), session_gen)
+                                        break
                                 elif action == "flush":
                                     if telem_on:
                                         r_active_s += chunk_s
@@ -1416,6 +1559,9 @@ class OverlayApp(QObject):
         self.overlay = CaptionOverlay(self.cfg)
         self.worker = CaptureWorker(self.cfg, self.diarizer)
         self.worker.telemetry = self.telemetry
+        self.standby_watchdog = StandbyAudioWatchdog(self.cfg)
+        self._reminder_pending: bool = False
+        self._reminder_ts: float = 0.0
         self.settings_win: SettingsWindow | None = None
         self._save_dialog: SaveTranscriptDialog | None = None
         self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
@@ -1431,6 +1577,8 @@ class OverlayApp(QObject):
         self.worker.caption_update.connect(self._on_caption)
         self.worker.speakers_changed.connect(self._on_speakers_changed)
         self.worker.state_changed.connect(self._on_state)
+        self.worker.idle_auto_stopped.connect(self._on_idle_auto_stopped)
+        self.standby_watchdog.audio_reminder.connect(self._on_standby_audio_reminder)
         self.transcript_refined.connect(self._on_transcript_refined)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
@@ -1440,6 +1588,7 @@ class OverlayApp(QObject):
         self.tray = QSystemTrayIcon(self._icons["live"], self.qapp)
         self.tray.setToolTip("Rhythm-ASR")
         self.tray.activated.connect(self._on_tray_click)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self._build_tray_menu()
         self.tray.show()
         self.apply_ui_theme(self.cfg.ui_theme, persist=False)
@@ -1500,13 +1649,45 @@ class OverlayApp(QObject):
         )
         self.overlay.set_lines(dlines)
 
+    def _notify_tray(
+        self,
+        text: str,
+        icon: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.MessageIcon.Information,
+        ms: int = 2500,
+        *,
+        is_reminder: bool = False,
+    ) -> None:
+        """Show a tray notification while keeping clickable reminder state strictly scoped."""
+        self._reminder_pending = bool(is_reminder)
+        self._reminder_ts = time.monotonic() if is_reminder else 0.0
+        self.tray.showMessage("Rhythm-ASR", text, icon, ms)
+
+    def _start_live_capture(self) -> None:
+        self._reminder_pending = False
+        self._reminder_ts = 0.0
+        self.standby_watchdog.stop()
+        self.worker.start()
+
+    def _sync_standby_watchdog(self, *, clear_cooldown: bool = False) -> None:
+        if self.worker.running or not self.cfg.standby_audio_remind_enabled:
+            self._reminder_pending = False
+            self._reminder_ts = 0.0
+            self.standby_watchdog.stop()
+        elif self.standby_watchdog.running:
+            self.standby_watchdog.configure_live()
+        else:
+            self.standby_watchdog.start(clear_cooldown=clear_cooldown)
+
     def start(self, open_settings: bool) -> None:
         if self.cfg.visible:
             self.overlay.show()
             if not self.cfg.locked:
                 self.overlay.flash_guide("Rhythm-ASR ready (drag to move, edges to resize)", ms=3500)
         if self.cfg.autostart_live:
-            self.worker.start()
+            self._start_live_capture()
+        else:
+            self._on_state("off", "Paused · Standby (Ctrl+Alt+S to start)")
+            self._sync_standby_watchdog(clear_cooldown=True)
         if open_settings:
             self.show_settings()
 
@@ -1603,7 +1784,7 @@ class OverlayApp(QObject):
                 persist_saved=True,
             )
         except Exception as exc:
-            self.tray.showMessage("Rhythm-ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            self._notify_tray(str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
             return False
 
         for idx, (s_seq, e_seq, sp_id) in list(self._turn_spans.items()):
@@ -1620,34 +1801,22 @@ class OverlayApp(QObject):
                 self.settings_win.sync_transcript_view()
 
         vp_note = " (saved voiceprint updated)" if persisted else ""
-        self.tray.showMessage(
-            "Rhythm-ASR",
-            f"Merged '{src_label}' into '{tgt_label}'{vp_note}.",
-            QSystemTrayIcon.MessageIcon.Information,
-            2500,
-        )
+        self._notify_tray(f"Merged '{src_label}' into '{tgt_label}'{vp_note}.", ms=2500)
         return True
 
     def save_speaker_voiceprint(self, speaker_id: str) -> None:
         try:
             saved_name = self.diarizer.save_voiceprint(speaker_id)
-            self.tray.showMessage(
-                "Rhythm-ASR",
+            self._notify_tray(
                 f"Saved voiceprint for '{saved_name}' across future sessions.",
-                QSystemTrayIcon.MessageIcon.Information,
-                2500,
+                ms=2500,
             )
         except Exception as exc:
-            self.tray.showMessage("Rhythm-ASR", str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            self._notify_tray(str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
 
     def delete_speaker_voiceprint(self, name: str) -> None:
         if self.diarizer.delete_voiceprint(name):
-            self.tray.showMessage(
-                "Rhythm-ASR",
-                f"Deleted saved voiceprint '{name}'.",
-                QSystemTrayIcon.MessageIcon.Information,
-                2000,
-            )
+            self._notify_tray(f"Deleted saved voiceprint '{name}'.", ms=2000)
 
     def reset_speakers(self) -> None:
         self.diarizer.reset(keep_saved=True)
@@ -1659,16 +1828,11 @@ class OverlayApp(QObject):
     def copy_recent_transcript(self) -> None:
         text = self.transcript.recent_text(self.cfg.copy_lines_count)
         if not text:
-            self.tray.showMessage("Rhythm-ASR", "No transcript lines captured yet.", QSystemTrayIcon.MessageIcon.Information, 2000)
+            self._notify_tray("No transcript lines captured yet.", ms=2000)
             return
         self.qapp.clipboard().setText(text)
         count = len(text.splitlines())
-        self.tray.showMessage(
-            "Rhythm-ASR",
-            f"Copied last {count} transcript line(s) to clipboard.",
-            QSystemTrayIcon.MessageIcon.Information,
-            2000,
-        )
+        self._notify_tray(f"Copied last {count} transcript line(s) to clipboard.", ms=2000)
 
     def clear_transcript(self) -> None:
         self.transcript.clear()
@@ -1695,6 +1859,7 @@ class OverlayApp(QObject):
         self.diarizer.unload()
         gc.collect()
         self._on_state("off", "GPU Unloaded · Standby (Ctrl+Alt+S to load)")
+        self._sync_standby_watchdog(clear_cooldown=False)
 
     def toggle_logging(self) -> None:
         self.set_logging_enabled(not self.cfg.transcript_logging_enabled)
@@ -1717,12 +1882,7 @@ class OverlayApp(QObject):
                 saved_name = self.transcript.bound_filename
                 self.last_saved_transcript_path = last_path
                 self.transcript.unbind_session()
-                self.tray.showMessage(
-                    "Rhythm-ASR",
-                    f"Transcript saved to {saved_name}.",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    2200,
-                )
+                self._notify_tray(f"Transcript saved to {saved_name}.", ms=2200)
             self._sync_menus()
             if need_save_prompt:
                 self.prompt_save_transcript(reason="stop_logging")
@@ -1799,26 +1959,74 @@ class OverlayApp(QObject):
                 include_pending=bool(self.cfg.transcript_logging_enabled),
             )
             self.last_saved_transcript_path = saved
-            self.tray.showMessage(
-                "Rhythm-ASR",
-                f"Saved transcript to {saved.name}.",
-                QSystemTrayIcon.MessageIcon.Information,
-                2500,
-            )
+            self._notify_tray(f"Saved transcript to {saved.name}.", ms=2500)
         except Exception as exc:
             logger.exception("Failed to save transcript")
-            self.tray.showMessage(
-                "Rhythm-ASR",
-                f"Save failed: {exc}",
-                QSystemTrayIcon.MessageIcon.Warning,
-                3000,
-            )
+            self._notify_tray(f"Save failed: {exc}", QSystemTrayIcon.MessageIcon.Warning, 3000)
         self._sync_menus()
 
     def open_transcripts_folder(self) -> None:
         folder = self.transcript.target_dir(self.cfg)
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _on_idle_auto_stopped(self, silent_s: float, session_gen: int = 0) -> None:
+        """Pause cleanly after prolonged continuous silence, optionally releasing GPU VRAM."""
+        if self.worker.running or (session_gen and session_gen != self.worker.session_gen):
+            return
+        if self.cfg.transcript_logging_enabled:
+            flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+            if flushed is not None:
+                idx, line = flushed
+                if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.sync_transcript_view()
+        self.worker.stop(emit_state=False)
+        self.buffer.clear()
+        self.overlay.set_lines([])
+        unloaded = False
+        if self.cfg.auto_stop_unload_gpu and self.has_loaded_gpu_models():
+            self.worker.unload_engine()
+            self.refiner.unload()
+            self.diarizer.unload()
+            gc.collect()
+            unloaded = True
+        mins = max(1, int(round(silent_s / 60.0)))
+        if unloaded:
+            detail = f"GPU Unloaded · Auto-paused after {mins}m silence (Ctrl+Alt+S to resume)"
+        else:
+            detail = f"Auto-paused after {mins}m silence (Ctrl+Alt+S to resume)"
+        self._on_state("off", detail, reason="auto_idle_stop")
+        vram_note = " (GPU VRAM released)." if unloaded else "."
+        self._notify_tray(f"Auto-paused after {mins} min of silence{vram_note}", ms=4500)
+        self._sync_standby_watchdog(clear_cooldown=True)
+
+    def _on_standby_audio_reminder(self, device_label: str, sustained_s: float) -> None:
+        if self.worker.running or not self.cfg.standby_audio_remind_enabled:
+            return
+        secs = max(1, int(round(sustained_s)))
+        short_dev = device_label if len(device_label) <= 36 else f"{device_label[:33]}..."
+        if self.telemetry.enabled:
+            self.telemetry.emit(
+                "state_change",
+                state=self.last_state,
+                detail=f"Sustained audio detected on {device_label} ({secs}s)",
+                reason="standby_audio_reminder",
+            )
+        self._notify_tray(
+            f"Sustained audio on {short_dev} ({secs}s) - click or press Ctrl+Alt+S to start captions.",
+            ms=8000,
+            is_reminder=True,
+        )
+
+    def _on_tray_message_clicked(self) -> None:
+        if (
+            self._reminder_pending
+            and not self.worker.running
+            and (time.monotonic() - self._reminder_ts) <= 30.0
+        ):
+            self._reminder_pending = False
+            self._start_live_capture()
+            self._sync_menus()
 
     def toggle_live(self) -> None:
         if self.worker.running:
@@ -1831,13 +2039,14 @@ class OverlayApp(QObject):
             self.worker.stop()
             self.buffer.clear()
             self.overlay.set_lines([])
+            self._sync_standby_watchdog(clear_cooldown=True)
             self._sync_menus()
             if self.transcript.has_unsaved:
                 self.prompt_save_transcript(reason="pause")
             if self.cfg.summary_auto_open_on_stop and self.transcript.record_count > 0:
                 self.open_transcript_analyzer(reason="pause")
         else:
-            self.worker.start()
+            self._start_live_capture()
             self._sync_menus()
 
     def switch_models(self, reason: str = "model switch") -> None:
@@ -1887,7 +2096,9 @@ class OverlayApp(QObject):
 
         gc.collect()
         if was_running:
-            self.worker.start()
+            self._start_live_capture()
+        else:
+            self._sync_standby_watchdog(clear_cooldown=False)
         self._sync_menus()
 
     def toggle_lock(self) -> None:
@@ -1947,6 +2158,7 @@ class OverlayApp(QObject):
         if self.telemetry.enabled and not was_telem:
             self.telemetry.set_resource_sampling(self.last_state == "live")
             self._emit_telemetry_session_start()
+        self._sync_standby_watchdog(clear_cooldown=False)
         self.overlay.apply_config()
         self._render_buffer()
         self._sync_menus()
@@ -2093,7 +2305,7 @@ class OverlayApp(QObject):
                 self.settings_win.sync_transcript_view()
             self._maybe_submit_refine(idx, keep_tail_s=0.0)
 
-    def _on_state(self, state: str, detail: str) -> None:
+    def _on_state(self, state: str, detail: str, reason: str = "") -> None:
         self.last_state = state
         self.last_status = detail
         self.tray.setIcon(self._icons.get(state, self._icons["off"]))
@@ -2108,7 +2320,10 @@ class OverlayApp(QObject):
                 self._analyzer_dialog = None
         self.telemetry.set_resource_sampling(state == "live")
         if self.telemetry.enabled:
-            self.telemetry.emit("state_change", state=state, detail=detail)
+            fields = {"state": state, "detail": detail}
+            if reason:
+                fields["reason"] = reason
+            self.telemetry.emit("state_change", **fields)
         if state == "live":
             self._emit_telemetry_session_start()
         if state == "live" and self.cfg.refiner_enabled and self.refiner.is_available():
@@ -2150,6 +2365,7 @@ class OverlayApp(QObject):
         if self._analyzer_dialog is not None:
             self._analyzer_dialog.close()
             self._analyzer_dialog = None
+        self.standby_watchdog.stop()
         self.worker.stop()
         self.worker.unload_engine()
         self.diarizer.unload()

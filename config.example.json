@@ -70,6 +70,7 @@
   "right_frames": 8,
   "capture_block_ms": 10,
   "use_agc": true,
+  "enabled_vocab_packs": [],
   "custom_vocab": "# Example rules (heard => Replacement)\nin video => NVIDIA\ngit hub => GitHub\nopen ai => OpenAI\npie torch => PyTorch\nonx => ONNX",
   "refiner_enabled": true,
   "refiner_model": "cohere-2b",
@@ -79,5 +80,11 @@
   "provider": "cuda",
   "device": "",
   "autostart_live": true,
+  "auto_stop_idle_enabled": true,
+  "auto_stop_idle_min": 5,
+  "auto_stop_unload_gpu": true,
+  "standby_audio_remind_enabled": true,
+  "standby_audio_remind_s": 15,
+  "standby_audio_cooldown_min": 10,
   "telemetry_enabled": false
 }

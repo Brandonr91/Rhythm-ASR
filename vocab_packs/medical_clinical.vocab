@@ -1,0 +1,73 @@
+# Title: Medical & Clinical
+# Description: Clinical abbreviations, diagnostics, pharmacology, and healthcare systems
+
+# Diagnostics, labs & imaging
+mri => MRI
+mris => MRIs
+ct scan => CT scan
+ekg => EKG
+ecg => ECG
+eeg => EEG
+bmi => BMI
+cbc => CBC
+cmp => CMP
+hba1c => HbA1c
+a1c => A1C
+ldl => LDL
+hdl => HDL
+tsh => TSH
+psa => PSA
+gfr => GFR
+egfr => eGFR
+pcr => PCR
+
+# Care settings & emergency medicine
+icu => ICU
+nicu => NICU
+picu => PICU
+er visit => ER visit
+ems => EMS
+cpr => CPR
+aed => AED
+
+# Conditions & clinical acronyms
+copd => COPD
+gerd => GERD
+adhd => ADHD
+ptsd => PTSD
+ocd => OCD
+hiv => HIV
+hpv => HPV
+rsv => RSV
+mrsa => MRSA
+uti => UTI
+utis => UTIs
+dvt => DVT
+afib => AFib
+atrial fib => AFib
+
+# Regulatory, genetics & pharmacology
+fda => FDA
+cdc => CDC
+nih => NIH
+hipaa => HIPAA
+hippa => HIPAA
+emr => EMR
+ehr => EHR
+icd 10 => ICD-10
+cpt code => CPT code
+glp 1 => GLP-1
+glp1 => GLP-1
+m rna => mRNA
+mrna => mRNA
+dna => DNA
+rna => RNA
+nsaid => NSAID
+nsaids => NSAIDs
+ssri => SSRI
+ssris => SSRIs
+ozempic => Ozempic
+wegovy => Wegovy
+mounjaro => Mounjaro
+zepbound => Zepbound
+metformin => Metformin

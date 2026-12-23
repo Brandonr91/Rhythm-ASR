@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import gc
-import html
 import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QTextCursor
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -56,6 +55,18 @@ from ios_widgets import (
     make_vector_icon,
 )
 from speaker_id import SpeakerDiarizer, speaker_color
+from text_format import (
+    VOCAB_PACKS_DIR,
+    VocabPackInfo,
+    extract_log_speaker,
+    list_vocab_packs,
+    parse_vocab_entries,
+    render_highlighted_log_line_html,
+    resolve_effective_vocab_text,
+    sanitize_vocab_pack_id,
+    search_transcript_entries,
+    validate_vocab_pack_text,
+)
 from transcript_analyzer import (
     ANALYSIS_MODULES,
     AnalysisOptions,
@@ -79,7 +90,6 @@ if TYPE_CHECKING:
     from overlay_app import OverlayApp
 
 _LINE_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s+(.*)$")
-_TS_ONLY_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+(.*)$")
 
 _DOT_COLORS = {
     "live": "#7AE59B",
@@ -1070,6 +1080,11 @@ class SettingsWindow(QWidget):
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.setInterval(0)
         self._scroll_timer.timeout.connect(self._scroll_log_to_bottom)
+        self._search_hits: list[tuple[int, int]] = []  # [(full_entry_idx, local_span_idx), ...]
+        self._active_match_idx: int = -1
+        self._last_search_query: str = ""
+        self._last_search_speaker: str = ""
+        self._rendered_row_by_entry: dict[int, int] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1084,6 +1099,13 @@ class SettingsWindow(QWidget):
         root.addWidget(self.stack, 1)
 
         root.addWidget(self._build_footer())
+
+        self._sc_find = QShortcut(QKeySequence.StandardKey.Find, self)
+        self._sc_find.activated.connect(self._focus_log_search)
+        self._sc_next_hit = QShortcut(QKeySequence("F3"), self)
+        self._sc_next_hit.activated.connect(lambda: self._step_log_match(+1))
+        self._sc_prev_hit = QShortcut(QKeySequence("Shift+F3"), self)
+        self._sc_prev_hit.activated.connect(lambda: self._step_log_match(-1))
 
         self.apply_theme(self.ctrl.cfg.ui_theme)
         self.refresh()
@@ -1594,11 +1616,53 @@ class SettingsWindow(QWidget):
         col.addWidget(make_section_header("Vocabulary & Overlay"))
         sys_card = IOSCard()
 
+        packs_wrap = QWidget()
+        pl = QVBoxLayout(packs_wrap)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(6)
+        p_hdr = QHBoxLayout()
+        p_hdr.setContentsMargins(0, 0, 0, 0)
+        p_hdr.setSpacing(6)
+        p_title_col = QVBoxLayout()
+        p_title_col.setContentsMargins(0, 0, 0, 0)
+        p_title_col.setSpacing(1)
+        p_lbl = QLabel("Vocab Packs")
+        p_lbl.setObjectName("iosRowTitle")
+        self.vocab_packs_sub = QLabel("0 active")
+        self.vocab_packs_sub.setObjectName("iosRowSub")
+        p_title_col.addWidget(p_lbl)
+        p_title_col.addWidget(self.vocab_packs_sub)
+        btn_import_vocab = QPushButton("Import")
+        btn_import_vocab.setObjectName("compactPillBtn")
+        btn_import_vocab.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_import_vocab.setToolTip("Import a community or custom .vocab file into vocab_packs/")
+        btn_import_vocab.clicked.connect(self._on_import_vocab_pack)
+        btn_export_vocab = QPushButton("Export")
+        btn_export_vocab.setObjectName("compactPillBtn")
+        btn_export_vocab.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_export_vocab.setToolTip("Export your enabled packs and custom rules as a shareable .vocab file")
+        btn_export_vocab.clicked.connect(self._on_export_vocab_pack)
+        p_hdr.addLayout(p_title_col, 1)
+        p_hdr.addWidget(btn_import_vocab)
+        p_hdr.addWidget(btn_export_vocab)
+        pl.addLayout(p_hdr)
+
+        self._vocab_pack_grid_host = QWidget()
+        self._vocab_pack_grid = QGridLayout(self._vocab_pack_grid_host)
+        self._vocab_pack_grid.setContentsMargins(0, 0, 0, 0)
+        self._vocab_pack_grid.setHorizontalSpacing(6)
+        self._vocab_pack_grid.setVerticalSpacing(6)
+        self._vocab_pack_buttons: dict[str, IOSPillToggle] = {}
+        self._vocab_pack_infos: list[VocabPackInfo] = []
+        self._rebuild_vocab_pack_pills()
+        pl.addWidget(self._vocab_pack_grid_host)
+        sys_card.add_widget_row(packs_wrap)
+
         vocab_wrap = QWidget()
         vl = QVBoxLayout(vocab_wrap)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(6)
-        v_lbl = QLabel("Custom Vocab")
+        v_lbl = QLabel("Custom Vocab (overrides packs)")
         v_lbl.setObjectName("iosRowTitle")
         self.vocab_edit = QPlainTextEdit()
         self.vocab_edit.setObjectName("iosMonoEdit")
@@ -1635,6 +1699,44 @@ class SettingsWindow(QWidget):
 
         self.autostart_switch = self._new_switch(self._on_captions_changed)
         as_card.add_row("Auto-start live captions on launch", self.autostart_switch)
+
+        self.auto_stop_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Auto-stop after inactivity",
+            self.auto_stop_switch,
+            subtitle="Pauses capture after continuous silence",
+        )
+        self.auto_stop_min_spin = QSpinBox()
+        self.auto_stop_min_spin.setRange(1, 60)
+        self.auto_stop_min_spin.setSuffix(" min")
+        self.auto_stop_min_spin.valueChanged.connect(self._on_captions_changed)
+        as_card.add_row("Idle Timeout", self.auto_stop_min_spin)
+
+        self.auto_stop_unload_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Unload GPU on auto-stop",
+            self.auto_stop_unload_switch,
+            subtitle="Releases VRAM to 0 MB when idle-paused",
+        )
+
+        self.standby_remind_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Standby audio reminder",
+            self.standby_remind_switch,
+            subtitle="0-VRAM alert when audio resumes",
+        )
+        self.standby_remind_s_spin = QSpinBox()
+        self.standby_remind_s_spin.setRange(5, 120)
+        self.standby_remind_s_spin.setSuffix(" s")
+        self.standby_remind_s_spin.valueChanged.connect(self._on_captions_changed)
+        as_card.add_row("Sustained Audio", self.standby_remind_s_spin)
+
+        self.standby_cooldown_spin = QSpinBox()
+        self.standby_cooldown_spin.setRange(1, 60)
+        self.standby_cooldown_spin.setSuffix(" min")
+        self.standby_cooldown_spin.valueChanged.connect(self._on_captions_changed)
+        as_card.add_row("Reminder Cooldown", self.standby_cooldown_spin)
+
         self.telemetry_switch = self._new_switch(self._on_captions_changed)
         as_card.add_row(
             "Diagnostic Telemetry (.jsonl)",
@@ -1905,19 +2007,50 @@ class SettingsWindow(QWidget):
         self._pre_filter_follow_log: bool | None = None
         self._log_search_timer = QTimer(self)
         self._log_search_timer.setSingleShot(True)
-        self._log_search_timer.setInterval(120)
-        self._log_search_timer.timeout.connect(self.sync_transcript_view)
+        self._log_search_timer.setInterval(100)
+        self._log_search_timer.timeout.connect(self._on_log_search_debounced)
         self.log_search_edit = QLineEdit()
-        self.log_search_edit.setPlaceholderText("Filter log text...")
+        self.log_search_edit.setPlaceholderText("Search session log (Ctrl+F)...")
         self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.installEventFilter(self)
         self.log_search_edit.textChanged.connect(lambda _t: self._log_search_timer.start())
         self.log_speaker_filter = QComboBox()
         self.log_speaker_filter.addItem("All Speakers", "")
-        self._compact_combo(self.log_speaker_filter, 165)
-        self.log_speaker_filter.currentIndexChanged.connect(self.sync_transcript_view)
+        self._compact_combo(self.log_speaker_filter, 155)
+        self.log_speaker_filter.currentIndexChanged.connect(self._on_log_search_debounced)
         filter_row.addWidget(self.log_search_edit, 1)
         filter_row.addWidget(self.log_speaker_filter)
         col.addLayout(filter_row)
+
+        # Inline match navigation & Context/Filter mode bar (shown when searching)
+        self.log_search_nav = QWidget()
+        nav_row = QHBoxLayout(self.log_search_nav)
+        nav_row.setContentsMargins(2, 0, 2, 2)
+        nav_row.setSpacing(6)
+        self.log_match_lbl = QLabel("0 / 0")
+        self.log_match_lbl.setObjectName("iosRowSub")
+        self.btn_log_prev = QPushButton("Prev")
+        self.btn_log_prev.setObjectName("compactPillBtn")
+        self.btn_log_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log_prev.setToolTip("Previous match (Shift+Enter / Shift+F3)")
+        self.btn_log_prev.clicked.connect(lambda: self._step_log_match(-1))
+        self.btn_log_next = QPushButton("Next")
+        self.btn_log_next.setObjectName("compactPillBtn")
+        self.btn_log_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log_next.setToolTip("Next match (Enter / F3)")
+        self.btn_log_next.clicked.connect(lambda: self._step_log_match(+1))
+        self.btn_log_filter_mode = IOSPillToggle("Filter Only", tint=True)
+        self.btn_log_filter_mode.setToolTip(
+            "Off = Context mode (full surrounding turns with highlights). On = Filter matching lines only."
+        )
+        self.btn_log_filter_mode.toggled.connect(lambda _c: self.sync_transcript_view(scroll_to_active=True))
+        nav_row.addWidget(self.log_match_lbl)
+        nav_row.addWidget(self.btn_log_prev)
+        nav_row.addWidget(self.btn_log_next)
+        nav_row.addStretch(1)
+        nav_row.addWidget(self.btn_log_filter_mode)
+        self.log_search_nav.setVisible(False)
+        col.addWidget(self.log_search_nav)
 
         self.transcript_view = QTextEdit()
         self.transcript_view.setObjectName("iosLiveLog")
@@ -2102,32 +2235,72 @@ class SettingsWindow(QWidget):
         self.merge_target_combo.setCurrentIndex(0)
         self.btn_merge_sp.setEnabled(True)
 
-    def _format_log_line_html(self, line: str) -> str:
+    def _format_log_line_html(
+        self,
+        line: str,
+        *,
+        query: str = "",
+        active_local_occ: int = -1,
+    ) -> str:
         pal = get_palette(self.ctrl.cfg.ui_theme)
-        muted = pal["text_muted"]
-        fg = pal["text"]
-        m = _LINE_RE.match(line)
-        if m:
-            ts, sp_label, body = m.group(1), m.group(2), m.group(3)
-            sp_key = sp_label.rstrip(":")
-            sp_hex = QColor(speaker_color(sp_key)).name()
-            if self.ctrl.cfg.ui_theme == "Light":
-                sp_hex = pal["primary"]
-            return (
-                f'<div style="margin-bottom:6px;">'
-                f'<span style="color:{muted};">{html.escape(ts)}</span> '
-                f'<span style="color:{sp_hex};font-weight:600;">{html.escape(sp_label)}</span> '
-                f'<span style="color:{fg};">{html.escape(body)}</span></div>'
-            )
-        m2 = _TS_ONLY_RE.match(line)
-        if m2:
-            ts, body = m2.group(1), m2.group(2)
-            return (
-                f'<div style="margin-bottom:6px;">'
-                f'<span style="color:{muted};">{html.escape(ts)}</span> '
-                f'<span style="color:{fg};">{html.escape(body)}</span></div>'
-            )
-        return f'<div style="margin-bottom:6px;color:{fg};">{html.escape(line)}</div>'
+        is_light = self.ctrl.cfg.ui_theme == "Light"
+        sp_key = extract_log_speaker(line)
+        sp_hex = pal["primary"] if is_light else (QColor(speaker_color(sp_key)).name() if sp_key else pal["text"])
+        return render_highlighted_log_line_html(
+            line,
+            query=query,
+            active_local_occ=active_local_occ,
+            muted_color=pal["text_muted"],
+            speaker_color_hex=sp_hex,
+            text_color=pal["text"],
+            match_bg="#FCE99F" if is_light else "#5E4B18",
+            match_fg="#1C1C1E" if is_light else "#FFF3C4",
+            active_bg="#FF9500" if is_light else "#F5B82E",
+            active_fg="#FFFFFF" if is_light else "#111318",
+        )
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "log_search_edit", None) and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if self._log_search_timer.isActive():
+                    self._log_search_timer.stop()
+                    self._on_log_search_debounced()
+                else:
+                    step = -1 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1
+                    self._step_log_match(step)
+                return True
+            if key == Qt.Key.Key_Escape:
+                if self.log_search_edit.text():
+                    self.log_search_edit.clear()
+                    self._log_search_timer.stop()
+                    self._on_log_search_debounced()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _focus_log_search(self) -> None:
+        if self.stack.currentIndex() != 2:
+            self.seg_tabs.set_current_index(2, emit=True)
+        self.log_search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.log_search_edit.selectAll()
+
+    def _on_log_search_debounced(self) -> None:
+        self.sync_transcript_view(scroll_to_active=True)
+
+    def _step_log_match(self, delta: int) -> None:
+        if not self.log_search_edit.text().strip():
+            return
+        if self._log_search_timer.isActive():
+            self._log_search_timer.stop()
+            self.sync_transcript_view(scroll_to_active=False)
+        n = len(self._search_hits)
+        if n == 0:
+            return
+        if self._active_match_idx < 0:
+            self._active_match_idx = 0 if delta >= 0 else n - 1
+        else:
+            self._active_match_idx = (self._active_match_idx + delta) % n
+        self.sync_transcript_view(scroll_to_active=True)
 
     def _on_log_user_action(self, _action: int) -> None:
         if self._programmatic_scroll:
@@ -2135,7 +2308,8 @@ class SettingsWindow(QWidget):
         sb = self.transcript_view.verticalScrollBar()
         at_bottom = sb.sliderPosition() >= sb.maximum() - 12
         self._follow_log = at_bottom
-        self.btn_jump_latest.setVisible((not at_bottom) and self._rendered_log_count > 0)
+        has_q = bool(self.log_search_edit.text().strip())
+        self.btn_jump_latest.setVisible((not has_q) and (not at_bottom) and self._rendered_log_count > 0)
         QTimer.singleShot(0, self._sync_follow_from_scrollbar)
 
     def _on_log_slider_moved(self, pos: int) -> None:
@@ -2144,7 +2318,8 @@ class SettingsWindow(QWidget):
         sb = self.transcript_view.verticalScrollBar()
         at_bottom = pos >= sb.maximum() - 12
         self._follow_log = at_bottom
-        self.btn_jump_latest.setVisible((not at_bottom) and self._rendered_log_count > 0)
+        has_q = bool(self.log_search_edit.text().strip())
+        self.btn_jump_latest.setVisible((not has_q) and (not at_bottom) and self._rendered_log_count > 0)
 
     def _sync_follow_from_scrollbar(self) -> None:
         if self._programmatic_scroll:
@@ -2152,7 +2327,8 @@ class SettingsWindow(QWidget):
         sb = self.transcript_view.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 12
         self._follow_log = at_bottom
-        self.btn_jump_latest.setVisible((not at_bottom) and self._rendered_log_count > 0)
+        has_q = bool(self.log_search_edit.text().strip())
+        self.btn_jump_latest.setVisible((not has_q) and (not at_bottom) and self._rendered_log_count > 0)
 
     def _on_log_range_changed(self, _min_v: int, _max_v: int) -> None:
         if self._follow_log:
@@ -2207,12 +2383,15 @@ class SettingsWindow(QWidget):
         speakers: list[str] = []
         seen: set[str] = set()
         for ln in lines:
-            m = _LINE_RE.match(ln)
-            if m:
-                sp = m.group(2).rstrip(":").strip()
-                if sp and sp not in seen:
-                    seen.add(sp)
-                    speakers.append(sp)
+            sp = extract_log_speaker(ln)
+            if sp and sp not in seen:
+                seen.add(sp)
+                speakers.append(sp)
+        for _sp_id, label in self.ctrl.diarizer.list_speakers():
+            clean_lbl = label.strip()
+            if clean_lbl and clean_lbl not in seen:
+                seen.add(clean_lbl)
+                speakers.append(clean_lbl)
         prev = str(self.log_speaker_filter.currentData() or "")
         cur_items = [str(self.log_speaker_filter.itemData(i) or "") for i in range(1, self.log_speaker_filter.count())]
         if cur_items == speakers:
@@ -2262,53 +2441,130 @@ class SettingsWindow(QWidget):
                 break
         self.refresh_recording_status()
 
-    def sync_transcript_view(self) -> None:
+    def sync_transcript_view(self, scroll_to_active: bool = False) -> None:
         sb = self.transcript_view.verticalScrollBar()
         saved_val = sb.value()
-        all_visible = self.ctrl.transcript.tail_entries(self._max_log_lines)
-        self._refresh_log_speaker_filter(all_visible)
 
-        query = self.log_search_edit.text().strip().lower()
-        sp_filter = str(self.log_speaker_filter.currentData() or "").strip().lower()
+        query = self.log_search_edit.text().strip()
+        sp_filter = str(self.log_speaker_filter.currentData() or "").strip()
         is_filtered = bool(query or sp_filter)
+
         if is_filtered:
-            if self._pre_filter_follow_log is None:
-                self._pre_filter_follow_log = self._follow_log
-            visible: list[str] = []
-            for ln in all_visible:
-                if sp_filter:
-                    m = _LINE_RE.match(ln)
-                    if not m or m.group(2).rstrip(":").strip().lower() != sp_filter:
-                        continue
-                if query and query not in ln.lower():
-                    continue
-                visible.append(ln)
+            full_entries = self.ctrl.transcript.entries
+            self._refresh_log_speaker_filter(full_entries)
+            matches = search_transcript_entries(full_entries, query=query, speaker_filter=sp_filter)
+            if query:
+                if self._pre_filter_follow_log is None:
+                    self._pre_filter_follow_log = self._follow_log
+                self._follow_log = False
+                hits: list[tuple[int, int]] = []
+                for m in matches:
+                    for local_i in range(len(m.spans)):
+                        hits.append((m.entry_index, local_i))
+                query_changed = (query.lower() != self._last_search_query) or (sp_filter.lower() != self._last_search_speaker)
+                self._last_search_query = query.lower()
+                self._last_search_speaker = sp_filter.lower()
+                self._search_hits = hits
+                if not hits:
+                    self._active_match_idx = -1
+                elif query_changed or self._active_match_idx < 0:
+                    self._active_match_idx = 0
+                else:
+                    self._active_match_idx = min(self._active_match_idx, len(hits) - 1)
+
+                n_hits = len(hits)
+                self.log_match_lbl.setText(f"{self._active_match_idx + 1} / {n_hits}" if n_hits else "0 / 0")
+                self.btn_log_prev.setEnabled(n_hits > 0)
+                self.btn_log_next.setEnabled(n_hits > 0)
+                self.log_search_nav.setVisible(True)
+
+                active_entry_idx, active_local_occ = hits[self._active_match_idx] if n_hits else (-1, -1)
+                if self.btn_log_filter_mode.isChecked():
+                    display_pairs = [(m.entry_index, m.line) for m in matches]
+                else:
+                    if sp_filter:
+                        sp_low = sp_filter.lower()
+                        base_pairs = [
+                            (idx, ln)
+                            for idx, ln in enumerate(full_entries)
+                            if extract_log_speaker(ln).lower() == sp_low
+                        ]
+                    else:
+                        base_pairs = list(enumerate(full_entries))
+                    # Bound giant overnight logs (> 1,500 lines) to an 800-line context window
+                    if len(base_pairs) > 1500:
+                        if active_entry_idx >= 0:
+                            pos = next((i for i, (ei, _) in enumerate(base_pairs) if ei == active_entry_idx), 0)
+                            hi = min(len(base_pairs), max(800, pos + 400))
+                            lo = max(0, hi - 800)
+                            display_pairs = base_pairs[lo:hi]
+                        else:
+                            display_pairs = base_pairs[-800:]
+                    else:
+                        display_pairs = base_pairs
+            else:
+                if self._pre_filter_follow_log is not None:
+                    self._follow_log = self._pre_filter_follow_log
+                    self._pre_filter_follow_log = None
+                self._search_hits = []
+                self._active_match_idx = -1
+                self._last_search_query = ""
+                self._last_search_speaker = sp_filter.lower()
+                self.log_search_nav.setVisible(False)
+                active_entry_idx, active_local_occ = -1, -1
+                display_pairs = [(m.entry_index, m.line) for m in matches]
+                if len(display_pairs) > 1500:
+                    display_pairs = display_pairs[-800:]
         else:
             if self._pre_filter_follow_log is not None:
                 self._follow_log = self._pre_filter_follow_log
                 self._pre_filter_follow_log = None
-            visible = all_visible
+            self._search_hits = []
+            self._active_match_idx = -1
+            self._last_search_query = ""
+            self._last_search_speaker = ""
+            self.log_search_nav.setVisible(False)
+            active_entry_idx, active_local_occ = -1, -1
+            tail = self.ctrl.transcript.tail_entries(self._max_log_lines)
+            self._refresh_log_speaker_filter(tail)
+            display_pairs = list(enumerate(tail))
 
+        self._rendered_row_by_entry.clear()
         self._programmatic_scroll = True
         try:
-            if not visible:
+            if not display_pairs:
                 self.transcript_view.clear()
                 self._rendered_log_count = 0
                 if not is_filtered:
                     self._follow_log = True
                 self.btn_jump_latest.setVisible(False)
             else:
-                body = "".join(self._format_log_line_html(ln) for ln in visible)
-                self.transcript_view.setHtml(body)
-                self._rendered_log_count = len(visible)
-                if self._follow_log:
+                html_parts: list[str] = []
+                for row_i, (ei, ln) in enumerate(display_pairs):
+                    self._rendered_row_by_entry[ei] = row_i
+                    loc_occ = active_local_occ if (query and ei == active_entry_idx) else -1
+                    html_parts.append(self._format_log_line_html(ln, query=query, active_local_occ=loc_occ))
+                self.transcript_view.setHtml("".join(html_parts))
+                self._rendered_log_count = len(display_pairs)
+                if query and scroll_to_active and active_entry_idx in self._rendered_row_by_entry:
+                    target_row = self._rendered_row_by_entry[active_entry_idx]
+                    block = self.transcript_view.document().findBlockByNumber(target_row)
+                    if block.isValid():
+                        cur = QTextCursor(block)
+                        self.transcript_view.setTextCursor(cur)
+                        self.transcript_view.ensureCursorVisible()
+                        rect = self.transcript_view.cursorRect(cur)
+                        vp_h = max(1, self.transcript_view.viewport().height())
+                        delta_y = rect.center().y() - (vp_h // 2)
+                        sb.setValue(max(sb.minimum(), min(sb.maximum(), sb.value() + delta_y)))
+                elif self._follow_log:
                     sb.setValue(sb.maximum())
                 else:
                     sb.setValue(min(saved_val, sb.maximum()))
-                self.btn_jump_latest.setVisible(not self._follow_log and sb.maximum() > 0)
+                self.btn_jump_latest.setVisible((not query) and (not self._follow_log) and sb.maximum() > 0)
         finally:
             self._programmatic_scroll = False
-        if self._follow_log and self._rendered_log_count > 0:
+        if (not query) and self._follow_log and self._rendered_log_count > 0:
             self._scroll_timer.start()
         self.refresh_recording_status()
 
@@ -2417,9 +2673,20 @@ class SettingsWindow(QWidget):
         self.sp_detect_disc.set_summary(sp_state_txt)
         if self.vocab_edit.toPlainText() != cfg.custom_vocab:
             self.vocab_edit.setPlainText(cfg.custom_vocab)
+        self._sync_vocab_pack_pills()
 
         self.visible_switch.set_checked_instant(bool(cfg.visible))
         self.autostart_switch.set_checked_instant(bool(cfg.autostart_live))
+        self.auto_stop_switch.set_checked_instant(bool(cfg.auto_stop_idle_enabled))
+        self.auto_stop_min_spin.setValue(int(cfg.auto_stop_idle_min))
+        self.auto_stop_min_spin.setEnabled(bool(cfg.auto_stop_idle_enabled))
+        self.auto_stop_unload_switch.set_checked_instant(bool(cfg.auto_stop_unload_gpu))
+        self.auto_stop_unload_switch.setEnabled(bool(cfg.auto_stop_idle_enabled))
+        self.standby_remind_switch.set_checked_instant(bool(cfg.standby_audio_remind_enabled))
+        self.standby_remind_s_spin.setValue(int(cfg.standby_audio_remind_s))
+        self.standby_remind_s_spin.setEnabled(bool(cfg.standby_audio_remind_enabled))
+        self.standby_cooldown_spin.setValue(int(cfg.standby_audio_cooldown_min))
+        self.standby_cooldown_spin.setEnabled(bool(cfg.standby_audio_remind_enabled))
         self.telemetry_switch.set_checked_instant(bool(cfg.telemetry_enabled))
         idx_prov = self.provider_combo.findData(cfg.provider)
         if idx_prov >= 0:
@@ -2566,12 +2833,168 @@ class SettingsWindow(QWidget):
         cfg.collapse_stutters = self.stutter_switch.isChecked()
         cfg.visible = self.visible_switch.isChecked()
         cfg.autostart_live = self.autostart_switch.isChecked()
+        cfg.auto_stop_idle_enabled = self.auto_stop_switch.isChecked()
+        cfg.auto_stop_idle_min = self.auto_stop_min_spin.value()
+        cfg.auto_stop_unload_gpu = self.auto_stop_unload_switch.isChecked()
+        cfg.standby_audio_remind_enabled = self.standby_remind_switch.isChecked()
+        cfg.standby_audio_remind_s = self.standby_remind_s_spin.value()
+        cfg.standby_audio_cooldown_min = self.standby_cooldown_spin.value()
+        self.auto_stop_min_spin.setEnabled(cfg.auto_stop_idle_enabled)
+        self.auto_stop_unload_switch.setEnabled(cfg.auto_stop_idle_enabled)
+        self.standby_remind_s_spin.setEnabled(cfg.standby_audio_remind_enabled)
+        self.standby_cooldown_spin.setEnabled(cfg.standby_audio_remind_enabled)
         cfg.telemetry_enabled = self.telemetry_switch.isChecked()
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
         prov_short = "NVIDIA CUDA" if cfg.provider == "cuda" else "CPU"
         auto_short = " · Auto-start" if cfg.autostart_live else ""
         self.audio_sys_disc.set_summary(f"{dev_short} · {prov_short}{auto_short}")
         self.ctrl.apply_overlay_settings()
+
+    def _rebuild_vocab_pack_pills(self) -> None:
+        while self._vocab_pack_grid.count():
+            item = self._vocab_pack_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._vocab_pack_buttons.clear()
+        self._vocab_pack_infos = list_vocab_packs()
+        if not self._vocab_pack_infos:
+            empty_lbl = QLabel("No .vocab packs found in vocab_packs/")
+            empty_lbl.setObjectName("iosRowSub")
+            self._vocab_pack_grid.addWidget(empty_lbl, 0, 0, 1, 2)
+            self._vocab_pack_grid.setColumnStretch(0, 1)
+            self._vocab_pack_grid.setColumnStretch(1, 1)
+            return
+        for idx, pk in enumerate(self._vocab_pack_infos):
+            btn = IOSPillToggle(pk.title.replace("&", "&&"), tint=True)
+            tip = f"{pk.title} ({pk.rule_count} rules)"
+            if pk.description:
+                tip = f"{tip}\n{pk.description}"
+            btn.setToolTip(tip)
+            btn.toggled.connect(self._on_vocab_packs_toggled)
+            self._vocab_pack_buttons[pk.pack_id] = btn
+            self._vocab_pack_grid.addWidget(btn, idx // 2, idx % 2)
+        self._vocab_pack_grid.setColumnStretch(0, 1)
+        self._vocab_pack_grid.setColumnStretch(1, 1)
+
+    def _sync_vocab_pack_pills(self) -> None:
+        enabled = set(getattr(self.ctrl.cfg, "enabled_vocab_packs", ()) or ())
+        active_rules = 0
+        active_packs = 0
+        info_map = {pk.pack_id: pk for pk in self._vocab_pack_infos}
+        for pid, btn in self._vocab_pack_buttons.items():
+            on = pid in enabled
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(on)
+            finally:
+                btn.blockSignals(False)
+            if on:
+                active_packs += 1
+                pk = info_map.get(pid)
+                if pk is not None:
+                    active_rules += pk.rule_count
+        if active_packs:
+            noun = "pack" if active_packs == 1 else "packs"
+            self.vocab_packs_sub.setText(f"{active_packs} {noun} · {active_rules} rules")
+        else:
+            self.vocab_packs_sub.setText("0 active")
+
+    def _on_vocab_packs_toggled(self, _checked: bool = False) -> None:
+        if self._syncing:
+            return
+        selected = [
+            pk.pack_id
+            for pk in self._vocab_pack_infos
+            if (btn := self._vocab_pack_buttons.get(pk.pack_id)) is not None and btn.isChecked()
+        ]
+        self.ctrl.cfg.enabled_vocab_packs = selected
+        self._sync_vocab_pack_pills()
+        self.ctrl.apply_overlay_settings()
+
+    def _on_import_vocab_pack(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Vocab Pack",
+            str(VOCAB_PACKS_DIR),
+            "Vocab Packs (*.vocab *.txt);;All Files (*.*)",
+        )
+        if not chosen:
+            return
+        src = Path(chosen)
+        try:
+            raw_bytes = src.read_bytes()
+            needs_norm = raw_bytes.startswith(b"\xef\xbb\xbf") or (b"\r" in raw_bytes)
+            raw = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        except Exception as exc:
+            self.vocab_packs_sub.setText(f"Import failed: {exc}")
+            return
+        entries = parse_vocab_entries(raw)
+        if not entries:
+            self.vocab_packs_sub.setText("No valid 'heard => Replacement' rules found")
+            return
+        slug = sanitize_vocab_pack_id(src.name)
+        VOCAB_PACKS_DIR.mkdir(parents=True, exist_ok=True)
+        dst = VOCAB_PACKS_DIR / f"{slug}.vocab"
+        try:
+            if src.resolve() != dst.resolve() or needs_norm:
+                tmp = dst.with_suffix(".vocab.tmp")
+                with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(raw.rstrip("\n") + "\n")
+                tmp.replace(dst)
+        except Exception as exc:
+            self.vocab_packs_sub.setText(f"Could not save pack: {exc}")
+            return
+        if slug not in self.ctrl.cfg.enabled_vocab_packs:
+            self.ctrl.cfg.enabled_vocab_packs = [*self.ctrl.cfg.enabled_vocab_packs, slug]
+        self._rebuild_vocab_pack_pills()
+        self._sync_vocab_pack_pills()
+        self.ctrl.buffer.invalidate_vocab_cache()
+        self.ctrl.transcript.invalidate_vocab_cache()
+        self.ctrl.apply_overlay_settings()
+        warnings = validate_vocab_pack_text(raw)
+        warn_note = f" ({len(warnings)} hygiene warning(s))" if warnings else ""
+        self.vocab_packs_sub.setText(f"Imported {slug} ({len(entries)} rules){warn_note}")
+
+    def _on_export_vocab_pack(self) -> None:
+        export_dir = self.ctrl.transcript.target_dir(self.ctrl.cfg)
+        export_dir.mkdir(parents=True, exist_ok=True)
+        default_dst = str(export_dir / "custom_export.vocab")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Vocab Pack",
+            default_dst,
+            "Vocab Pack (*.vocab);;All Files (*.*)",
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        if target.suffix.lower() != ".vocab":
+            target = target.with_suffix(".vocab")
+        eff = resolve_effective_vocab_text(self.ctrl.cfg)
+        entries = parse_vocab_entries(eff)
+        if not entries:
+            self.vocab_packs_sub.setText("Nothing to export (no active rules)")
+            return
+        # Deduplicate keeping last-wins order (matches runtime precedence)
+        dedup: dict[str, tuple[str, str]] = {}
+        for src_k, dst_v in entries:
+            dedup[src_k.lower()] = (src_k, dst_v)
+        lines = [
+            f"# Title: {target.stem.replace('_', ' ').replace('-', ' ').title()}",
+            "# Description: Exported from Rhythm-ASR",
+            "",
+            *(f"{s} => {d}" for s, d in dedup.values()),
+        ]
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".vocab.tmp")
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines) + "\n")
+            tmp.replace(target)
+            self.vocab_packs_sub.setText(f"Exported {len(dedup)} rules to {target.name}")
+        except Exception as exc:
+            self.vocab_packs_sub.setText(f"Export failed: {exc}")
 
     def _on_vocab_changed(self) -> None:
         if self._syncing:

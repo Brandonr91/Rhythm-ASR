@@ -1,0 +1,80 @@
+# Title: Tech & AI
+# Description: AI labs, GPUs, programming languages, DevOps, and cloud platforms
+
+# AI labs, models & speech tooling
+open ai => OpenAI
+chat gpt => ChatGPT
+deep mind => DeepMind
+an thropic => Anthropic
+clod code => Claude Code
+hugging face => Hugging Face
+la ma => Llama
+q wen => Qwen
+co here => Cohere
+parakeet tdt => Parakeet TDT
+anti gravity => Antigravity
+co pilot => Copilot
+
+# GPU, ML & scientific Python
+in video => NVIDIA
+n vidia => NVIDIA
+kuda => CUDA
+onx => ONNX
+v ram => VRAM
+rtx => RTX
+tensor rt => TensorRT
+pie torch => PyTorch
+num pie => NumPy
+sci pie => SciPy
+fast api => FastAPI
+wasapi => WASAPI
+
+# Languages, frameworks & web
+git hub => GitHub
+git lab => GitLab
+type script => TypeScript
+java script => JavaScript
+next js => Next.js
+node js => Node.js
+graph ql => GraphQL
+web gpu => WebGPU
+web gl => WebGL
+web assembly => WebAssembly
+cloud flare => Cloudflare
+tail scale => Tailscale
+kube netes => Kubernetes
+k8s => Kubernetes
+post gres => Postgres
+post gre sql => PostgreSQL
+sqlite => SQLite
+redis => Redis
+
+# Acronyms & developer formats
+json l => JSONL
+yaml => YAML
+toml => TOML
+oauth => OAuth
+jwt => JWT
+ci cd => CI/CD
+dev ops => DevOps
+llm => LLM
+llms => LLMs
+mcp => MCP
+asr => ASR
+vad => VAD
+wer => WER
+rtf => RTF
+api => API
+apis => APIs
+sdk => SDK
+cli => CLI
+gui => GUI
+pwa => PWA
+gpu => GPU
+gpus => GPUs
+cpu => CPU
+cpus => CPUs
+ssd => SSD
+nvme => NVMe
+oled => OLED
+obs => OBS

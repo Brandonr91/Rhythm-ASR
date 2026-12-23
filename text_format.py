@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,6 +10,14 @@ from pathlib import Path
 from typing import Callable
 
 from gui_config import OverlayConfig
+
+VOCAB_PACKS_DIR = Path(__file__).resolve().parent / "vocab_packs"
+BANNED_VOCAB_COLLISIONS = frozenset(
+    {"school", "sure", "spiel", "benching", "tish", "tisch", "barack", "gomorrah", "nissan"}
+)
+_LOG_LINE_SPEAKER_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s+(.*)$")
+_LOG_LINE_TS_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+(.*)$")
+_SAFE_PACK_ID_RE = re.compile(r"[^a-z0-9_-]+")
 
 FILLERS = {"uh", "um", "uhm", "umm", "er", "erm", "ah", "hmm", "mm", "mhm"}
 _SENTENCE_END = re.compile(r"[.!?]['\"\)\]]*$")
@@ -182,16 +191,20 @@ class CustomVocabRules:
 _EMPTY_CUSTOM_VOCAB = CustomVocabRules(None, {}, 0)
 
 
-def parse_custom_vocab(raw: str) -> CustomVocabRules:
-    """Parse newline-separated 'heard => Replacement' (or 'heard -> Replacement') rules.
+@dataclass(frozen=True)
+class VocabPackInfo:
+    pack_id: str
+    title: str
+    description: str
+    path: Path
+    rule_count: int
 
-    Compiles all rules into one prefix-trie alternation regex so multi-word phrases
-    match longest-first in a single O(text_len) pass, and later duplicate keys override
-    earlier ones cleanly.
-    """
+
+def parse_vocab_entries(raw: str) -> list[tuple[str, str]]:
+    """Extract ordered (src, dst) pairs from a custom vocab or .vocab pack string."""
+    entries: list[tuple[str, str]] = []
     if not raw:
-        return _EMPTY_CUSTOM_VOCAB
-    mapping: dict[str, str] = {}
+        return entries
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -203,6 +216,130 @@ def parse_custom_vocab(raw: str) -> CustomVocabRules:
         src, dst = src.strip(), dst.strip()
         if not src or not dst:
             continue
+        entries.append((src, dst))
+    return entries
+
+
+def validate_vocab_pack_text(raw: str) -> list[str]:
+    """Return a list of hygiene/collision errors for a .vocab pack (empty list == clean)."""
+    errors: list[str] = []
+    if "\u2014" in raw:
+        errors.append("contains em dash (U+2014)")
+    seen: set[str] = set()
+    for src, dst in parse_vocab_entries(raw):
+        key = src.lower()
+        if key in seen:
+            errors.append(f"duplicate key: {src!r}")
+        seen.add(key)
+        if key == dst and dst == dst.lower():
+            errors.append(f"pure lowercase identity rule: {src!r} => {dst!r}")
+        if key in BANNED_VOCAB_COLLISIONS:
+            errors.append(f"banned common-English homophone collision: {src!r}")
+    return errors
+
+
+def sanitize_vocab_pack_id(name: str) -> str:
+    """Turn an arbitrary filename/title into a safe single-segment .vocab pack slug."""
+    stem = Path(name.strip()).stem.lower()
+    slug = _SAFE_PACK_ID_RE.sub("_", stem).strip("_-")
+    return slug or "custom_pack"
+
+
+def _is_safe_pack_id(pack_id: str) -> bool:
+    pid = pack_id.strip()
+    return (
+        bool(pid)
+        and "\x00" not in pid
+        and Path(pid).name == pid
+        and "/" not in pid
+        and "\\" not in pid
+        and ".." not in pid
+    )
+
+
+def list_vocab_packs(packs_dir: Path = VOCAB_PACKS_DIR) -> list[VocabPackInfo]:
+    """Discover all tracked and imported vocab_packs/*.vocab files sorted by pack_id."""
+    if not packs_dir.is_dir():
+        return []
+    packs: list[VocabPackInfo] = []
+    for p in sorted(packs_dir.glob("*.vocab"), key=lambda x: x.stem.lower()):
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        title = ""
+        desc = ""
+        for line in raw.splitlines()[:12]:
+            s = line.strip()
+            if not s:
+                continue
+            if not s.startswith("#"):
+                break
+            body = s.lstrip("#").strip()
+            low = body.lower()
+            if low.startswith("title:") and not title:
+                title = body.split(":", 1)[1].strip()
+            elif low.startswith("description:") and not desc:
+                desc = body.split(":", 1)[1].strip()
+        if not title:
+            title = p.stem.replace("_", " ").replace("-", " ").title()
+        packs.append(
+            VocabPackInfo(
+                pack_id=p.stem,
+                title=title,
+                description=desc,
+                path=p,
+                rule_count=len(parse_vocab_entries(raw)),
+            )
+        )
+    return packs
+
+
+def load_vocab_pack_text(pack_id: str, packs_dir: Path = VOCAB_PACKS_DIR) -> str:
+    """Safely load raw text of a vocab_packs/<pack_id>.vocab file, or '' if missing/invalid."""
+    if not _is_safe_pack_id(pack_id):
+        return ""
+    try:
+        path = packs_dir / f"{pack_id.strip()}.vocab"
+        if not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def resolve_effective_vocab_text(cfg: OverlayConfig, packs_dir: Path = VOCAB_PACKS_DIR) -> str:
+    """Merge enabled community vocab packs with personal cfg.custom_vocab (personal overrides last)."""
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for pid in getattr(cfg, "enabled_vocab_packs", ()) or ():
+        if not isinstance(pid, str):
+            continue
+        clean_id = pid.strip()
+        if not clean_id or clean_id in seen:
+            continue
+        seen.add(clean_id)
+        txt = load_vocab_pack_text(clean_id, packs_dir=packs_dir)
+        if txt.strip():
+            chunks.append(txt)
+    if cfg.custom_vocab and cfg.custom_vocab.strip():
+        chunks.append(cfg.custom_vocab)
+    return "\n".join(chunks)
+
+
+def parse_custom_vocab(raw: str) -> CustomVocabRules:
+    """Parse newline-separated 'heard => Replacement' (or 'heard -> Replacement') rules.
+
+    Compiles all rules into one prefix-trie alternation regex so multi-word phrases
+    match longest-first in a single O(text_len) pass, and later duplicate keys override
+    earlier ones cleanly.
+    """
+    if not raw:
+        return _EMPTY_CUSTOM_VOCAB
+    mapping: dict[str, str] = {}
+    for src, dst in parse_vocab_entries(raw):
         mapping[src.lower()] = dst
     if not mapping:
         return _EMPTY_CUSTOM_VOCAB
@@ -354,12 +491,18 @@ class CaptionBuffer:
         self.pending_speaker: str = ""
         self.pending: str = ""
         self.last_activity: float = 0.0
-        self._vocab_raw: str = ""
+        self._vocab_key: tuple[tuple[str, ...], str, int] | None = None
+        self._vocab_epoch: int = 0
         self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
         self._items_ver: int = 0
-        self._vocab_cache_key: tuple[int, str] | None = None
+        self._vocab_cache_key: tuple[int, tuple[str, ...], str, int] | None = None
         self._vocab_cached_prefix_norm: list[tuple[str, str]] = []
         self._vocab_cached_last_turn: tuple[str, list[str]] | None = None
+
+    def invalidate_vocab_cache(self) -> None:
+        self._vocab_epoch += 1
+        self._vocab_key = None
+        self._vocab_cache_key = None
 
     def clear(self) -> None:
         self.items.clear()
@@ -374,9 +517,11 @@ class CaptionBuffer:
         return self._next_seq
 
     def _get_vocab(self, cfg: OverlayConfig) -> CustomVocabRules:
-        if cfg.custom_vocab != self._vocab_raw:
-            self._vocab_raw = cfg.custom_vocab
-            self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
+        packs_key = tuple(getattr(cfg, "enabled_vocab_packs", ()) or ())
+        vkey = (packs_key, cfg.custom_vocab, self._vocab_epoch)
+        if vkey != self._vocab_key:
+            self._vocab_key = vkey
+            self._vocab_rules = parse_custom_vocab(resolve_effective_vocab_text(cfg))
         return self._vocab_rules
 
     def add(
@@ -537,7 +682,8 @@ class CaptionBuffer:
         rules = self._get_vocab(cfg)
         # Cache custom_vocab regex normalization for all completed committed turns so 80 ms
         # partial-word updates only re-run regexes on the active tail turn instead of all 6 lines.
-        cache_key = (self._items_ver, cfg.custom_vocab)
+        packs_key = tuple(getattr(cfg, "enabled_vocab_packs", ()) or ())
+        cache_key = (self._items_ver, packs_key, cfg.custom_vocab, self._vocab_epoch)
         if self._vocab_cache_key != cache_key:
             turns: list[tuple[str, list[str]]] = []
             for _, sp, w in self.items:
@@ -681,13 +827,20 @@ class TranscriptLogger:
         self._dirty: bool = False
         self._has_pending_snapshot: bool = False
         self._ephemeral_seq: int = -1
-        self._vocab_raw: str = ""
+        self._vocab_key: tuple[tuple[str, ...], str, int] | None = None
+        self._vocab_epoch: int = 0
         self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
 
+    def invalidate_vocab_cache(self) -> None:
+        self._vocab_epoch += 1
+        self._vocab_key = None
+
     def _get_vocab(self, cfg: OverlayConfig) -> CustomVocabRules:
-        if cfg.custom_vocab != self._vocab_raw:
-            self._vocab_raw = cfg.custom_vocab
-            self._vocab_rules = parse_custom_vocab(cfg.custom_vocab)
+        packs_key = tuple(getattr(cfg, "enabled_vocab_packs", ()) or ())
+        vkey = (packs_key, cfg.custom_vocab, self._vocab_epoch)
+        if vkey != self._vocab_key:
+            self._vocab_key = vkey
+            self._vocab_rules = parse_custom_vocab(resolve_effective_vocab_text(cfg))
         return self._vocab_rules
 
     @staticmethod
@@ -1025,3 +1178,146 @@ class TranscriptLogger:
         with tmp.open("w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
         tmp.replace(self.session_file)
+
+
+@dataclass(frozen=True)
+class LogSearchMatch:
+    entry_index: int
+    line: str
+    spans: tuple[tuple[int, int], ...]
+
+
+def extract_log_speaker(line: str) -> str:
+    """Extract Speaker name from '[HH:MM:SS] Speaker: text', or '' if unlabeled."""
+    m = _LOG_LINE_SPEAKER_RE.match(line)
+    return m.group(2).rstrip(":").strip() if m else ""
+
+
+def find_match_spans(text: str, query: str) -> tuple[tuple[int, int], ...]:
+    """Return all non-overlapping case-insensitive (start, end) spans of query in text."""
+    q = query.strip().lower()
+    if not q or not text:
+        return ()
+    low = text.lower()
+    spans: list[tuple[int, int]] = []
+    qlen = len(q)
+    pos = 0
+    while True:
+        idx = low.find(q, pos)
+        if idx < 0:
+            break
+        spans.append((idx, idx + qlen))
+        pos = idx + qlen
+    return tuple(spans)
+
+
+def search_transcript_entries(
+    entries: list[str],
+    query: str = "",
+    speaker_filter: str = "",
+) -> list[LogSearchMatch]:
+    """Search across an entire session's transcript entries with optional speaker filter."""
+    q = query.strip()
+    sp_f = speaker_filter.strip().lower()
+    results: list[LogSearchMatch] = []
+    for idx, line in enumerate(entries):
+        if sp_f:
+            if extract_log_speaker(line).lower() != sp_f:
+                continue
+        if q:
+            spans = find_match_spans(line, q)
+            if not spans:
+                continue
+            results.append(LogSearchMatch(entry_index=idx, line=line, spans=spans))
+        else:
+            results.append(LogSearchMatch(entry_index=idx, line=line, spans=()))
+    return results
+
+
+def render_highlighted_log_line_html(
+    line: str,
+    query: str = "",
+    *,
+    active_local_occ: int = -1,
+    muted_color: str = "#8E939E",
+    speaker_color_hex: str = "#5AC8FA",
+    text_color: str = "#EAEAEA",
+    match_bg: str = "#5E4B18",
+    match_fg: str = "#FFF3C4",
+    active_bg: str = "#F5B82E",
+    active_fg: str = "#111318",
+) -> str:
+    """Render one transcript log line as styled HTML with exact full-line query match highlights."""
+    m = _LOG_LINE_SPEAKER_RE.match(line)
+    if m:
+        ts_end = m.end(1)
+        sp_start, sp_end = m.start(2), m.end(2)
+        style_segs = [
+            (0, ts_end, muted_color, False),
+            (ts_end, sp_start, text_color, False),
+            (sp_start, sp_end, speaker_color_hex, True),
+            (sp_end, len(line), text_color, False),
+        ]
+    else:
+        m2 = _LOG_LINE_TS_RE.match(line)
+        if m2:
+            ts_end = m2.end(1)
+            style_segs = [
+                (0, ts_end, muted_color, False),
+                (ts_end, len(line), text_color, False),
+            ]
+        else:
+            style_segs = [(0, len(line), text_color, False)]
+
+    spans = find_match_spans(line, query)
+    if not spans:
+        parts = []
+        for s, e, col, bold in style_segs:
+            if e <= s:
+                continue
+            w = "font-weight:600;" if bold else ""
+            parts.append(f'<span style="color:{col};{w}">{html.escape(line[s:e])}</span>')
+        return f'<div style="margin-bottom:6px;">{"".join(parts)}</div>'
+
+    # Collect sorted cut boundaries across both style segments and match spans
+    cuts: set[int] = {0, len(line)}
+    for s, e, _, _ in style_segs:
+        cuts.add(s)
+        cuts.add(e)
+    for s, e in spans:
+        cuts.add(s)
+        cuts.add(e)
+    sorted_cuts = sorted(cuts)
+
+    def _style_at(pos: int) -> tuple[str, bool]:
+        for s, e, col, bold in style_segs:
+            if s <= pos < e:
+                return col, bold
+        return text_color, False
+
+    def _match_at(pos: int) -> int:
+        for occ_i, (s, e) in enumerate(spans):
+            if s <= pos < e:
+                return occ_i
+        return -1
+
+    parts: list[str] = []
+    for a, b in zip(sorted_cuts, sorted_cuts[1:]):
+        if b <= a:
+            continue
+        chunk = html.escape(line[a:b])
+        occ_i = _match_at(a)
+        if occ_i >= 0:
+            is_act = occ_i == active_local_occ
+            bg = active_bg if is_act else match_bg
+            fg = active_fg if is_act else match_fg
+            weight = "700" if is_act else "600"
+            parts.append(
+                f'<span style="background-color:{bg};color:{fg};font-weight:{weight};'
+                f'border-radius:3px;padding:0 1px;">{chunk}</span>'
+            )
+        else:
+            col, bold = _style_at(a)
+            w = "font-weight:600;" if bold else ""
+            parts.append(f'<span style="color:{col};{w}">{chunk}</span>')
+    return f'<div style="margin-bottom:6px;">{"".join(parts)}</div>'

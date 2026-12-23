@@ -85,7 +85,8 @@ class OverlayConfig:
     right_frames: int = 8             # 8=80ms Fast | 16=160ms Standard (aligned multiple of 8)
     capture_block_ms: int = 10        # 5 | 10 | 25 ms WASAPI capture block size
     use_agc: bool = True              # smooth RMS audio leveler
-    custom_vocab: str = ""            # newline-separated "heard => Replacement" rules
+    enabled_vocab_packs: list[str] = field(default_factory=list)  # toggle-able vocab_packs/*.vocab IDs
+    custom_vocab: str = ""            # newline-separated "heard => Replacement" rules (overrides packs)
     refiner_enabled: bool = True      # 2nd-pass offline GPU polish
     refiner_model: str = "tdt-v3"     # cohere-2b | cohere-nano | tdt-v2 | tdt-v3 | canary-1b
     refiner_precision: str = "fp32"   # fp32 | q4f16 | int8
@@ -96,6 +97,12 @@ class OverlayConfig:
     provider: str = "cuda"            # cuda | cpu
     device: str = ""                  # "" = Windows default output loopback
     autostart_live: bool = True
+    auto_stop_idle_enabled: bool = True         # auto-pause after prolonged continuous silence
+    auto_stop_idle_min: int = 5                 # 1..60 minutes of continuous silence
+    auto_stop_unload_gpu: bool = True           # unload GPU models to 0 MB VRAM on auto-stop
+    standby_audio_remind_enabled: bool = True   # 0-VRAM standby loopback reminder on sustained audio
+    standby_audio_remind_s: int = 15            # 5..120 seconds of sustained audio before toast
+    standby_audio_cooldown_min: int = 10        # 1..60 minutes anti-spam cooldown between reminders
     telemetry_enabled: bool = False   # opt-in JSONL diagnostic telemetry in telemetry/
 
 
@@ -391,6 +398,34 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             filtered["model_preset"] = normalize_model_preset(filtered["model_preset"])
         if "summary_modules" in filtered:
             filtered["summary_modules"] = normalize_summary_modules(filtered["summary_modules"])
+        if "enabled_vocab_packs" in filtered:
+            raw_packs = filtered["enabled_vocab_packs"]
+            if isinstance(raw_packs, list):
+                seen_packs: set[str] = set()
+                clean_packs: list[str] = []
+                for item in raw_packs:
+                    if isinstance(item, str):
+                        pid = item.strip()
+                        if pid and pid not in seen_packs:
+                            seen_packs.add(pid)
+                            clean_packs.append(pid)
+                filtered["enabled_vocab_packs"] = clean_packs
+            else:
+                filtered["enabled_vocab_packs"] = []
+        for key, lo, hi, default_val in (
+            ("auto_stop_idle_min", 1, 60, 5),
+            ("standby_audio_remind_s", 5, 120, 15),
+            ("standby_audio_cooldown_min", 1, 60, 10),
+        ):
+            if key in filtered:
+                val = filtered[key]
+                if isinstance(val, bool):
+                    filtered[key] = default_val
+                else:
+                    try:
+                        filtered[key] = max(lo, min(hi, int(val)))
+                    except (TypeError, ValueError):
+                        filtered[key] = default_val
         return OverlayConfig(**filtered)
     except Exception:
         return OverlayConfig()

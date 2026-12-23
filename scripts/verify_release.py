@@ -68,6 +68,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
         "setup.ps1", "launch.bat",
         "docs/spine/*.md", "docs/spine/*.json", "docs/schemas/*.json",
         "docs/*.jsonl", ".github/*.md", ".github/ISSUE_TEMPLATE/*.yml", ".github/workflows/*.yml",
+        "vocab_packs/*.vocab",
     ]
     checked_extra = 0
     for pattern in extra_globs:
@@ -133,11 +134,27 @@ def stage_3_contracts_tiers_vocab() -> None:
         assert cfg.provider == exp_prov, f"vram={vram}: got {cfg.provider!r}"
         assert cfg.refiner_enabled is exp_ref
 
-    # Non-destructive load_config on missing path
+    # Non-destructive load_config on missing path + malformed v1.1 fields normalization
     with tempfile.TemporaryDirectory() as td:
         missing_p = Path(td) / "no_such_config.json"
         _ = gui_config.load_config(missing_p)
         assert not missing_p.exists()
+
+        bad_p = Path(td) / "malformed.json"
+        bad_p.write_text(
+            json.dumps({
+                "enabled_vocab_packs": [" tech_ai ", "", "tech_ai", 123, "finance_macro"],
+                "auto_stop_idle_min": True,
+                "standby_audio_remind_s": 999,
+                "standby_audio_cooldown_min": "invalid",
+            }),
+            encoding="utf-8",
+        )
+        norm_cfg = gui_config.load_config(bad_p)
+        assert norm_cfg.enabled_vocab_packs == ["tech_ai", "finance_macro"]
+        assert norm_cfg.auto_stop_idle_min == 5
+        assert norm_cfg.standby_audio_remind_s == 120
+        assert norm_cfg.standby_audio_cooldown_min == 10
 
     # 3. setup.ps1 preset_map parity with gui_config.MODEL_PRESETS
     setup_txt = (REPO_ROOT / "setup.ps1").read_text(encoding="utf-8")
@@ -200,12 +217,56 @@ def stage_3_contracts_tiers_vocab() -> None:
     ms_per_call = (time.perf_counter() - t0) * 1000.0 / 500.0
     assert ms_per_call <= 0.05, f"Vocab matcher too slow: {ms_per_call:.4f} ms/call > 0.05 ms"
 
-    print(f"[ok] Contracts verified ({len(valid_keys)}/{len(valid_keys)} config keys, 6/6 VRAM tiers, {tier_status}, vocab={ms_per_call:.4f} ms/call)")
+    # 6. Community Vocab Packs (#8): hygiene, collision guard, path-traversal guard, override & speed
+    packs = text_format.list_vocab_packs()
+    pack_ids = {pk.pack_id for pk in packs}
+    required_packs = {
+        "tech_ai",
+        "finance_macro",
+        "yeshivish_torah",
+        "yiddish_conversational",
+        "medical_clinical",
+        "legal_policy",
+    }
+    assert required_packs.issubset(pack_ids), f"Missing required vocab packs: {required_packs - pack_ids}"
+    for pk in packs:
+        raw_pk = pk.path.read_text(encoding="utf-8")
+        errs = text_format.validate_vocab_pack_text(raw_pk)
+        assert not errs, f"Vocab pack {pk.pack_id} failed hygiene check: {errs}"
+        assert pk.rule_count >= 50, f"Vocab pack {pk.pack_id} unexpectedly small ({pk.rule_count} rules)"
+    # Verify validator catches duplicates, lowercase identities, em dashes, and banned homophones
+    assert len(text_format.validate_vocab_pack_text("school => Shul\nfoo => foo\nbar => Bar\nbar => Baz\n")) >= 3
+    assert text_format.load_vocab_pack_text("../config") == ""
+    assert text_format.load_vocab_pack_text("..\\config") == ""
+    assert text_format.load_vocab_pack_text("tech\x00ai") == ""
+    # Personal custom_vocab must override pack rules (last-wins) and combine fast across all packs
+    all_pack_cfg = gui_config.OverlayConfig(
+        enabled_vocab_packs=[pk.pack_id for pk in packs],
+        custom_vocab="in video => PersonalNVIDIA",
+    )
+    all_rules = text_format.parse_custom_vocab(text_format.resolve_effective_vocab_text(all_pack_cfg))
+    out_all = text_format.apply_custom_vocab(
+        "We discussed in video, open ai, s and p 500, baruch hashem, oy vay, mri, and scotus.",
+        all_rules,
+    )
+    assert "PersonalNVIDIA" in out_all and "OpenAI" in out_all and "S&P 500" in out_all
+    assert "Baruch Hashem" in out_all and "oy vey" in out_all and "MRI" in out_all and "SCOTUS" in out_all
+    t_pk = time.perf_counter()
+    for _ in range(500):
+        text_format.apply_custom_vocab(sample, all_rules)
+    packs_ms = (time.perf_counter() - t_pk) * 1000.0 / 500.0
+    assert packs_ms <= 0.05, f"All-packs combined vocab too slow: {packs_ms:.4f} ms/call > 0.05 ms"
+
+    print(
+        f"[ok] Contracts verified ({len(valid_keys)}/{len(valid_keys)} config keys, 6/6 VRAM tiers, "
+        f"{tier_status}, {len(packs)} vocab packs={packs_ms:.4f} ms/call)"
+    )
 
 
 def stage_4_unit_regressions() -> None:
     import analyze_telemetry
     import gui_config
+    import idle_watchdog
     import text_format
     import transcript_analyzer
 
@@ -257,14 +318,113 @@ def stage_4_unit_regressions() -> None:
             inner_classes = [n for n in ast.walk(node) if isinstance(n, ast.ClassDef)]
             assert not inner_classes, "Class definition inside HotkeyFilter.nativeEventFilter() causes ctypes RAM leak!"
 
-    # 5. CaptionBuffer completed-turn caching sanity
-    cfg = gui_config.OverlayConfig(custom_vocab="in video => NVIDIA")
+    # 5. CaptionBuffer & TranscriptLogger completed-turn caching + Vocab Pack toggle reactivity (#8)
+    cfg = gui_config.OverlayConfig(enabled_vocab_packs=["tech_ai"], custom_vocab="in video => OverrideGPU")
     buf = text_format.CaptionBuffer()
-    buf.add(["Hello", "in", "video."], "", cfg, now=1.0, speaker_id="Speaker 1")
+    buf.add(["Hello", "in", "video", "and", "open", "ai."], "", cfg, now=1.0, speaker_id="Speaker 1")
     lines = buf.display_lines(cfg)
-    assert any("NVIDIA" in dl.text for dl in lines)
+    assert any("OverrideGPU" in dl.text and "OpenAI" in dl.text for dl in lines)
+    cfg.enabled_vocab_packs = []
+    lines_off = buf.display_lines(cfg)
+    assert any("OverrideGPU" in dl.text and "open ai" in dl.text for dl in lines_off)
+    with tempfile.TemporaryDirectory() as td_tx:
+        tx = text_format.TranscriptLogger(Path(td_tx))
+        cfg.enabled_vocab_packs = ["finance_macro"]
+        tx.add_words(["We", "watch", "s", "and", "p", "500."], now=1.0, cfg=cfg, speaker_label="Speaker 1")
+        tx.force_flush(cfg, logging_enabled=True)
+        assert any("S&P 500" in ln for ln in tx.entries)
 
-    print("[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, HotkeyFilter leak guard, CaptionBuffer)")
+    # 6. Full-session Live Log search, speaker filter & HTML highlight safety (#1)
+    big_entries = [
+        f"[00:{i // 60:02d}:{i % 60:02d}] Speaker {(i % 2) + 1}: line {i} content"
+        for i in range(600)
+    ]
+    big_entries[5] = '[00:00:05] Speaker 1: Early Polymarket & <script> check Polymarket.'
+    big_entries[300] = '[00:05:00] Speaker 2: Mid-session polymarket update.'
+    big_entries[595] = '[00:09:55] Speaker 2: Late Polymarket wrap.'
+    hits_all = text_format.search_transcript_entries(big_entries, query="polymarket")
+    assert [m.entry_index for m in hits_all] == [5, 300, 595], f"Expected full-session hits [5,300,595], got {hits_all}"
+    assert len(hits_all[0].spans) == 2
+    hits_sp2 = text_format.search_transcript_entries(big_entries, query="polymarket", speaker_filter="Speaker 2")
+    assert [m.entry_index for m in hits_sp2] == [300, 595]
+    hl_html = text_format.render_highlighted_log_line_html(
+        big_entries[5],
+        query="polymarket",
+        active_local_occ=1,
+        match_bg="#5E4B18",
+        active_bg="#F5B82E",
+    )
+    assert "<script>" not in hl_html and "&lt;script&gt;" in hl_html
+    assert "background-color:#5E4B18" in hl_html and "background-color:#F5B82E" in hl_html
+    # Cross-boundary query spanning speaker label + body must highlight cleanly without losing speaker span
+    cross_html = text_format.render_highlighted_log_line_html(big_entries[300], query="Speaker 2: Mid", active_local_occ=0)
+    assert "background-color:#F5B82E" in cross_html
+
+    # 7. Inactivity Auto-Stop & 0-VRAM Standby Audio Watchdog state machine (#2)
+    assert idle_watchdog.should_auto_stop_idle(299.9, True, 5) is False
+    assert idle_watchdog.should_auto_stop_idle(300.0, True, 5) is True
+    assert idle_watchdog.should_auto_stop_idle(600.0, False, 5) is False
+    assert idle_watchdog.should_auto_stop_idle(60.0, True, 0) is True   # clamped min=1m
+    assert idle_watchdog.should_auto_stop_idle(3599.0, True, 99) is False  # clamped max=60m
+
+    trk = idle_watchdog.SustainedAudioTracker(remind_s=15.0, cooldown_s=600.0, rms_thresh=0.003, grace_gap_s=1.5)
+    t_now = 100.0
+    # 2 s notification chime + 2 s silence must NOT trigger and must reset sustained_s to 0
+    for _ in range(40):
+        t_now += 0.05
+        assert trk.update(0.05, 0.05, t_now) is False
+    for _ in range(40):
+        t_now += 0.05
+        assert trk.update(0.0005, 0.05, t_now) is False
+    assert trk.sustained_s == 0.0
+    # 10 s clip + 2 s silence must NOT trigger
+    for _ in range(200):
+        t_now += 0.05
+        assert trk.update(0.04, 0.05, t_now) is False
+    for _ in range(40):
+        t_now += 0.05
+        assert trk.update(0.0005, 0.05, t_now) is False
+    assert trk.sustained_s == 0.0
+    # 8 s speech + 1.0 s breath pause (<= 1.5 s grace) + 7 s speech => fires once at 15 s
+    fired = 0
+    for _ in range(160):
+        t_now += 0.05
+        fired += int(trk.update(0.04, 0.05, t_now))
+    for _ in range(20):
+        t_now += 0.05
+        fired += int(trk.update(0.0005, 0.05, t_now))
+    for _ in range(145):
+        t_now += 0.05
+        fired += int(trk.update(0.04, 0.05, t_now))
+    assert fired == 1, f"Expected exactly 1 reminder after 15s sustained audio, got {fired}"
+    # 30 s more audio inside 600 s cooldown must NOT double-fire
+    for _ in range(600):
+        t_now += 0.05
+        assert trk.update(0.04, 0.05, t_now) is False
+    # Jump past 600 s cooldown -> another 15 s sustained audio fires once more
+    t_now += 605.0
+    fired2 = 0
+    for _ in range(305):
+        t_now += 0.05
+        fired2 += int(trk.update(0.04, 0.05, t_now))
+    assert fired2 == 1, f"Expected 1 reminder after cooldown expired, got {fired2}"
+    # Guard NaN / Inf / negative dt and non-finite rms without corrupting state
+    trk.reset()
+    assert trk.update(0.05, float("nan"), t_now + 1.0) is False
+    assert trk.update(0.05, float("inf"), t_now + 1.0) is False
+    assert trk.update(0.05, -1.0, t_now + 1.0) is False
+    assert trk.update(float("nan"), 0.05, t_now + 1.0) is False
+    assert trk.sustained_s == 0.0
+
+    # Static guards: _notify_tray routes all OverlayApp tray toasts & Vocab Pack pills escape '&'
+    assert overlay_src.count("self.tray.showMessage(") == 1, "All OverlayApp tray notifications must go through _notify_tray()"
+    settings_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    assert 'pk.title.replace("&", "&&")' in settings_src, "Vocab pack pill titles must escape '&' as '&&'"
+
+    print(
+        "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
+        "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2)"
+    )
 
 
 def stage_5_audit_stamps() -> None:
