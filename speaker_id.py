@@ -44,6 +44,14 @@ SPEAKER_PALETTE = (
     "#FF90E0EF",  # Speaker 6: light cyan
     "#FFF4A261",  # Speaker 7: soft peach
     "#FFBDE0FE",  # Speaker 8: pale azure
+    "#FFC7F9CC",  # Speaker 9: light sage
+    "#FFFFCAD4",  # Speaker 10: blush pink
+    "#FFE9C46A",  # Speaker 11: golden sand
+    "#FFA2D2FF",  # Speaker 12: periwinkle
+    "#FFD8F3DC",  # Speaker 13: honeydew
+    "#FFF28482",  # Speaker 14: soft coral
+    "#FFD6CCC2",  # Speaker 15: warm stone
+    "#FFE0AAFF",  # Speaker 16: soft orchid
 )
 
 

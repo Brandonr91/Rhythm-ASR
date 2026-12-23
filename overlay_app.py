@@ -525,192 +525,231 @@ class CaptureWorker(QObject):
                 sp_load_failed = not sp_ready
                 sp_load_thread = None
 
-            with pyaudio.PyAudio() as p:
-                wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                default_out = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-
-                target = None
-                wanted = (self.cfg.device or "").strip().lower()
-                for dev in p.get_loopback_device_info_generator():
-                    name_l = str(dev["name"]).lower()
-                    if wanted:
-                        if wanted in name_l:
-                            target = dev
-                            break
-                    elif str(default_out["name"]).lower() in name_l:
-                        target = dev
-                        break
-
-                if target is None:
-                    raise RuntimeError(
-                        f"Loopback audio device not found ({self.cfg.device or default_out['name']})."
-                    )
-
-                sr = int(target["defaultSampleRate"])
-                ch = max(1, int(target["maxInputChannels"]))
-                raw_block_ms = int(self.cfg.capture_block_ms)
-                block_ms = raw_block_ms if raw_block_ms in (5, 10, 25) else 10
-                frames = max(1, int(round((block_ms / 1000.0) * sr)))
-                rs_qual = "QQ" if block_ms <= 10 else "LQ"
-                resampler = (
-                    soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32", quality=rs_qual)
-                    if sr != SAMPLE_RATE
-                    else None
-                )
-                label = str(target["name"])
-                ep_short = "GPU" if engine.active_provider == "CUDAExecutionProvider" else "CPU"
-                step_ms = int(engine.min_chunks) * 80
-                look_ms = int(engine.right_frames) * 10
-                sp_tag = ""
-                if sp_ready:
-                    sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
-                    sp_tag = f" + {sp_short}"
-                self._active_label = label
-                self._active_sp_tag = sp_tag
-                self._active_block_ms = block_ms
-                logger.info(
-                    "Capturing %s (%d ch @ %d Hz, %dms block) [%s %dms+%dms%s]",
-                    label, ch, sr, block_ms, ep_short, step_ms, look_ms, sp_tag,
-                )
-                self.state_changed.emit(
-                    "live",
-                    f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
-                )
-
-                last_sp_count = len(self.diarizer.list_speakers())
-                self.speakers_changed.emit()
-
-                stream = p.open(
-                    format=pyaudio.paFloat32,
-                    channels=ch,
-                    rate=sr,
-                    input=True,
-                    input_device_index=int(target["index"]),
-                    frames_per_buffer=frames,
-                )
-                silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
-                telem = getattr(self, "telemetry", None)
-                rollup_t0 = time.monotonic()
-                r_step_ms: list[float] = []
-                r_active_s = 0.0
-                r_silent_s = 0.0
-                r_rms_sum = 0.0
-                r_rms_cnt = 0
-                r_rms_peak = -96.0
-                r_clips = 0
+            telem = getattr(self, "telemetry", None)
+            reconnect_notified = False
+            while not self._stop_evt.is_set():
                 try:
-                    while not self._stop_evt.is_set():
-                        raw = stream.read(frames, exception_on_overflow=False)
-                        pcm = np.frombuffer(raw, dtype=np.float32)
-                        if ch > 1:
-                            pcm = pcm.reshape(-1, ch).mean(axis=1)
-                        if resampler is not None and pcm.size > 0:
-                            pcm_16k = resampler.resample_chunk(pcm).astype(np.float32, copy=False)
-                        else:
-                            pcm_16k = pcm.astype(np.float32, copy=False)
-                        if pcm_16k.size == 0:
-                            continue
+                    with pyaudio.PyAudio() as p:
+                        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                        default_idx = int(wasapi.get("defaultOutputDevice", -1))
+                        default_out = (
+                            p.get_device_info_by_index(default_idx)
+                            if default_idx >= 0
+                            else {"name": ""}
+                        )
 
-                        telem_on = telem is not None and telem.enabled
-                        chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
-                        if telem_on:
-                            peak_amp = float(np.max(np.abs(pcm_16k)))
-                            if peak_amp >= 0.995:
-                                r_clips += 1
-                            rms_val = float(np.sqrt(np.mean(pcm_16k * pcm_16k)))
-                            rms_db = 20.0 * math.log10(max(rms_val, 1e-5))
-                            r_rms_sum += rms_db
-                            r_rms_cnt += 1
-                            if rms_db > r_rms_peak:
-                                r_rms_peak = rms_db
+                        target = None
+                        default_loopback = None
+                        wanted = (self.cfg.device or "").strip().lower()
+                        default_name_l = str(default_out.get("name", "")).lower()
+                        for dev in p.get_loopback_device_info_generator():
+                            name_l = str(dev["name"]).lower()
+                            if default_loopback is None and default_name_l and default_name_l in name_l:
+                                default_loopback = dev
+                            if wanted and wanted in name_l:
+                                target = dev
+                                break
+                        if target is None:
+                            target = default_loopback
 
-                        action, feed_pcm = silence_gate.process(pcm_16k)
+                        if target is None:
+                            raise OSError(
+                                f"Loopback audio device unavailable ({self.cfg.device or default_out.get('name', 'default')})."
+                            )
 
-                        speaker_id = ""
-                        if self.cfg.speaker_id_enabled:
-                            if not sp_ready and not sp_load_failed:
-                                if sp_load_thread is not None:
-                                    if sp_load_done.is_set():
-                                        sp_ready = sp_load_ok[0]
-                                        sp_load_failed = not sp_ready
-                                        sp_load_thread = None
-                                        if sp_ready:
-                                            sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
-                                            self._active_sp_tag = f" + {sp_short}"
-                                            self.speakers_changed.emit()
-                                            self.state_changed.emit(
-                                                "live",
-                                                f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{self._active_sp_tag})",
-                                            )
+                        sr = int(target["defaultSampleRate"])
+                        ch = max(1, int(target["maxInputChannels"]))
+                        raw_block_ms = int(self.cfg.capture_block_ms)
+                        block_ms = raw_block_ms if raw_block_ms in (5, 10, 25) else 10
+                        frames = max(1, int(round((block_ms / 1000.0) * sr)))
+                        rs_qual = "QQ" if block_ms <= 10 else "LQ"
+                        resampler = (
+                            soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32", quality=rs_qual)
+                            if sr != SAMPLE_RATE
+                            else None
+                        )
+                        label = str(target["name"])
+                        ep_short = "GPU" if engine.active_provider == "CUDAExecutionProvider" else "CPU"
+                        step_ms = int(engine.min_chunks) * 80
+                        look_ms = int(engine.right_frames) * 10
+                        sp_tag = ""
+                        if sp_ready:
+                            sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
+                            sp_tag = f" + {sp_short}"
+
+                        # Open the WASAPI stream BEFORE marking live / clearing reconnect_notified
+                        # so a sleeping monitor whose endpoint still enumerates never flickers live->loading.
+                        stream = p.open(
+                            format=pyaudio.paFloat32,
+                            channels=ch,
+                            rate=sr,
+                            input=True,
+                            input_device_index=int(target["index"]),
+                            frames_per_buffer=frames,
+                        )
+                        self._active_label = label
+                        self._active_sp_tag = sp_tag
+                        self._active_block_ms = block_ms
+                        reconnect_notified = False
+                        logger.info(
+                            "Capturing %s (%d ch @ %d Hz, %dms block) [%s %dms+%dms%s]",
+                            label, ch, sr, block_ms, ep_short, step_ms, look_ms, sp_tag,
+                        )
+                        self.state_changed.emit(
+                            "live",
+                            f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
+                        )
+
+                        last_sp_count = len(self.diarizer.list_speakers())
+                        self.speakers_changed.emit()
+                        silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
+                        rollup_t0 = time.monotonic()
+                        r_step_ms: list[float] = []
+                        r_active_s = 0.0
+                        r_silent_s = 0.0
+                        r_rms_sum = 0.0
+                        r_rms_cnt = 0
+                        r_rms_peak = -96.0
+                        r_clips = 0
+                        try:
+                            while not self._stop_evt.is_set():
+                                raw = stream.read(frames, exception_on_overflow=False)
+                                pcm = np.frombuffer(raw, dtype=np.float32)
+                                if ch > 1:
+                                    pcm = pcm.reshape(-1, ch).mean(axis=1)
+                                if resampler is not None and pcm.size > 0:
+                                    pcm_16k = resampler.resample_chunk(pcm).astype(np.float32, copy=False)
                                 else:
-                                    sp_ready = self._ensure_diarizer()
-                                    sp_load_failed = not sp_ready
-                            if sp_ready:
-                                speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
-                                cur_count = len(self.diarizer.list_speakers())
-                                if cur_count != last_sp_count:
-                                    last_sp_count = cur_count
-                                    self.speakers_changed.emit()
-                        else:
-                            sp_load_failed = False
+                                    pcm_16k = pcm.astype(np.float32, copy=False)
+                                if pcm_16k.size == 0:
+                                    continue
 
-                        if action == "skip":
-                            if telem_on:
-                                r_silent_s += chunk_s
-                            # Clear any lingering pre-roll once prolonged silence exceeds PARAGRAPH_GAP_S (3.0 s)
-                            if silence_gate.silent_s >= 3.5 and self._utt_len > 0:
-                                self.clear_utterance_audio()
-                        elif action == "flush":
-                            if telem_on:
-                                r_active_s += chunk_s
-                            res = engine.flush()
-                            if res.committed or res.pending:
-                                self.caption_update.emit(res.committed, res.pending, speaker_id)
-                        else:
-                            if telem_on:
-                                r_active_s += chunk_s
-                            if self.cfg.refiner_enabled or self.cfg.speaker_id_enabled:
-                                self._push_utterance_audio(feed_pcm)
+                                telem_on = telem is not None and telem.enabled
+                                chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
+                                if telem_on:
+                                    peak_amp = float(np.max(np.abs(pcm_16k)))
+                                    if peak_amp >= 0.995:
+                                        r_clips += 1
+                                    rms_val = float(np.sqrt(np.mean(pcm_16k * pcm_16k)))
+                                    rms_db = 20.0 * math.log10(max(rms_val, 1e-5))
+                                    r_rms_sum += rms_db
+                                    r_rms_cnt += 1
+                                    if rms_db > r_rms_peak:
+                                        r_rms_peak = rms_db
 
-                            t_step = time.perf_counter() if telem_on else 0.0
-                            res = engine.feed(feed_pcm, sample_rate=SAMPLE_RATE)
-                            if telem_on:
-                                dt_step = (time.perf_counter() - t_step) * 1000.0
-                                if dt_step >= 0.25 or res.committed or res.pending:
-                                    r_step_ms.append(dt_step)
-                            if res.committed or res.pending:
-                                self.caption_update.emit(res.committed, res.pending, speaker_id)
+                                action, feed_pcm = silence_gate.process(pcm_16k)
 
-                        if telem_on:
-                            now_r = time.monotonic()
-                            if (now_r - rollup_t0) >= 10.0:
-                                rollup_t0 = now_r
-                                s_ms = sorted(r_step_ms)
-                                p50 = s_ms[int(round((len(s_ms) - 1) * 0.5))] if s_ms else 0.0
-                                p95 = s_ms[int(round((len(s_ms) - 1) * 0.95))] if s_ms else 0.0
-                                mx = s_ms[-1] if s_ms else 0.0
-                                telem.emit(
-                                    "audio_rollup",
-                                    active_s=round(r_active_s, 2),
-                                    silent_s=round(r_silent_s, 2),
-                                    step_count=len(s_ms),
-                                    step_p50_ms=round(p50, 2),
-                                    step_p95_ms=round(p95, 2),
-                                    step_max_ms=round(mx, 2),
-                                    rms_db_avg=round(r_rms_sum / max(1, r_rms_cnt), 1),
-                                    rms_db_peak=round(r_rms_peak, 1),
-                                    clip_frames=r_clips,
-                                )
-                                r_step_ms.clear()
-                                r_active_s = 0.0
-                                r_silent_s = 0.0
-                                r_rms_sum = 0.0
-                                r_rms_cnt = 0
-                                r_rms_peak = -96.0
-                                r_clips = 0
-                finally:
-                    stream.stop_stream()
-                    stream.close()
+                                speaker_id = ""
+                                if self.cfg.speaker_id_enabled:
+                                    if not sp_ready and not sp_load_failed:
+                                        if sp_load_thread is not None:
+                                            if sp_load_done.is_set():
+                                                sp_ready = sp_load_ok[0]
+                                                sp_load_failed = not sp_ready
+                                                sp_load_thread = None
+                                                if sp_ready:
+                                                    sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
+                                                    self._active_sp_tag = f" + {sp_short}"
+                                                    self.speakers_changed.emit()
+                                                    self.state_changed.emit(
+                                                        "live",
+                                                        f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{self._active_sp_tag})",
+                                                    )
+                                        else:
+                                            sp_ready = self._ensure_diarizer()
+                                            sp_load_failed = not sp_ready
+                                    if sp_ready:
+                                        speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
+                                        cur_count = len(self.diarizer.list_speakers())
+                                        if cur_count != last_sp_count:
+                                            last_sp_count = cur_count
+                                            self.speakers_changed.emit()
+                                else:
+                                    sp_load_failed = False
+
+                                if action == "skip":
+                                    if telem_on:
+                                        r_silent_s += chunk_s
+                                    # Clear any lingering pre-roll once prolonged silence exceeds PARAGRAPH_GAP_S (3.0 s)
+                                    if silence_gate.silent_s >= 3.5 and self._utt_len > 0:
+                                        self.clear_utterance_audio()
+                                elif action == "flush":
+                                    if telem_on:
+                                        r_active_s += chunk_s
+                                    res = engine.flush()
+                                    if res.committed or res.pending:
+                                        self.caption_update.emit(res.committed, res.pending, speaker_id)
+                                else:
+                                    if telem_on:
+                                        r_active_s += chunk_s
+                                    if self.cfg.refiner_enabled or self.cfg.speaker_id_enabled:
+                                        self._push_utterance_audio(feed_pcm)
+
+                                    t_step = time.perf_counter() if telem_on else 0.0
+                                    res = engine.feed(feed_pcm, sample_rate=SAMPLE_RATE)
+                                    if telem_on:
+                                        dt_step = (time.perf_counter() - t_step) * 1000.0
+                                        if dt_step >= 0.25 or res.committed or res.pending:
+                                            r_step_ms.append(dt_step)
+                                    if res.committed or res.pending:
+                                        self.caption_update.emit(res.committed, res.pending, speaker_id)
+
+                                if telem_on:
+                                    now_r = time.monotonic()
+                                    if (now_r - rollup_t0) >= 10.0:
+                                        rollup_t0 = now_r
+                                        s_ms = sorted(r_step_ms)
+                                        p50 = s_ms[int(round((len(s_ms) - 1) * 0.5))] if s_ms else 0.0
+                                        p95 = s_ms[int(round((len(s_ms) - 1) * 0.95))] if s_ms else 0.0
+                                        mx = s_ms[-1] if s_ms else 0.0
+                                        telem.emit(
+                                            "audio_rollup",
+                                            active_s=round(r_active_s, 2),
+                                            silent_s=round(r_silent_s, 2),
+                                            step_count=len(s_ms),
+                                            step_p50_ms=round(p50, 2),
+                                            step_p95_ms=round(p95, 2),
+                                            step_max_ms=round(mx, 2),
+                                            rms_db_avg=round(r_rms_sum / max(1, r_rms_cnt), 1),
+                                            rms_db_peak=round(r_rms_peak, 1),
+                                            clip_frames=r_clips,
+                                        )
+                                        r_step_ms.clear()
+                                        r_active_s = 0.0
+                                        r_silent_s = 0.0
+                                        r_rms_sum = 0.0
+                                        r_rms_cnt = 0
+                                        r_rms_peak = -96.0
+                                        r_clips = 0
+                        finally:
+                            try:
+                                stream.stop_stream()
+                            except Exception:
+                                pass
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                except (OSError, RuntimeError, LookupError) as exc:
+                    if self._stop_evt.is_set():
+                        break
+                    if not reconnect_notified:
+                        reconnect_notified = True
+                        logger.warning(
+                            "WASAPI loopback interrupted (%s); waiting to auto-reconnect...",
+                            exc,
+                        )
+                        self.state_changed.emit(
+                            "loading",
+                            "Audio endpoint disconnected (monitor sleep?); auto-reconnecting...",
+                        )
+                    self.clear_utterance_audio()
+                    try:
+                        engine.reset()
+                    except Exception:
+                        pass
+                    if self._stop_evt.wait(2.0):
+                        break
         except Exception as exc:
             logger.exception("Capture worker failed")
             self.running = False
@@ -728,7 +767,7 @@ class CaptionOverlay(QWidget):
     EDGE = 14
     MIN_WIDTH = 240
     FADE_IN_MS = 110
-    SCROLL_MS = 200
+    SCROLL_MS = 160
 
     def __init__(self, cfg: OverlayConfig) -> None:
         super().__init__(None)
@@ -1269,14 +1308,29 @@ class CaptionOverlay(QWidget):
             bg_col.setAlphaF(max(0.0, min(1.0, self.cfg.bg_opacity / 100.0)))
             p.fillPath(bg_path, bg_col)
 
-        animating = abs(shift_lines) >= 1e-6
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, animating)
+        # Snap to exact device pixels (including during roll-up) and keep SmoothPixmapTransform off
+        # so 6-line translucent UpdateLayeredWindow frames skip costly 7-pixmap bilinear resampling.
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         for pm, dx, dy in draw_items:
-            if not animating:
-                dx = round(dx * dpr) / dpr
-                dy = round(dy * dpr) / dpr
+            dx = round(dx * dpr) / dpr
+            dy = round(dy * dpr) / dpr
             p.drawPixmap(QPointF(dx, dy), pm)
         p.restore()
+
+
+class _WIN_MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint),
+        ("pt_x", ctypes.c_long),
+        ("pt_y", ctypes.c_long),
+    ]
+
+
+_WIN_MSG_PTR = ctypes.POINTER(_WIN_MSG)
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
@@ -1308,17 +1362,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
     def nativeEventFilter(self, event_type, message):
         if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
-            class MSG(ctypes.Structure):
-                _fields_ = [
-                    ("hwnd", ctypes.c_void_p),
-                    ("message", ctypes.c_uint),
-                    ("wParam", ctypes.c_size_t),
-                    ("lParam", ctypes.c_ssize_t),
-                    ("time", ctypes.c_uint),
-                    ("pt_x", ctypes.c_long),
-                    ("pt_y", ctypes.c_long),
-                ]
-            msg = ctypes.cast(int(message), ctypes.POINTER(MSG)).contents
+            msg = ctypes.cast(int(message), _WIN_MSG_PTR).contents
             if msg.message == WM_HOTKEY and msg.wParam in self.callbacks:
                 self.callbacks[msg.wParam]()
                 return True, 0
@@ -2049,6 +2093,8 @@ class OverlayApp(QObject):
             except RuntimeError:
                 self._analyzer_dialog = None
         self.telemetry.set_resource_sampling(state == "live")
+        if self.telemetry.enabled:
+            self.telemetry.emit("state_change", state=state, detail=detail)
         if state == "live":
             self._emit_telemetry_session_start()
         if state == "live" and self.cfg.refiner_enabled and self.refiner.is_available():

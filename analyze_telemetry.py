@@ -104,6 +104,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     sp_evals = by_ev["speaker_eval"]
     sp_merges = by_ev["speaker_merge"]
     ref_jobs = by_ev["refiner_job"]
+    ref_errors = by_ev["refiner_error"]
     resources = by_ev["resource_sample"]
 
     # Audio & Pass 1 latency (skip silent rollups with step_count == 0 when aggregating step latency)
@@ -153,6 +154,8 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     rss_vals = [v for r in resources if (v := _safe_float(r.get("rss_mb"))) is not None]
     vram_vals = [v for r in resources if (v := _safe_float(r.get("vram_used_mb"))) is not None]
     gpu_utils = [v for r in resources if (v := _safe_float(r.get("gpu_util_pct"))) is not None]
+    gc_objs = [_safe_int(r.get("gc_objects"), -1) for r in resources if r.get("gc_objects") is not None]
+    gc_objs = [v for v in gc_objs if v >= 0]
 
     return {
         "file": str(path),
@@ -174,6 +177,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "total": len(ref_jobs),
             "completed": len(ref_ok),
             "dropped": ref_dropped,
+            "errors": len(ref_errors),
             "changed_pct": round(100.0 * ref_changed / max(1, len(ref_ok)), 1),
             "infer_p50_ms": round(_pct(ref_infers, 0.5), 1),
             "infer_p95_ms": round(_pct(ref_infers, 0.95), 1),
@@ -200,6 +204,8 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "vram_end_mb": vram_vals[-1] if vram_vals else None,
             "vram_peak_mb": max(vram_vals) if vram_vals else None,
             "gpu_util_avg_pct": round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None,
+            "gc_objects_start": gc_objs[0] if gc_objs else None,
+            "gc_objects_end": gc_objs[-1] if gc_objs else None,
         },
     }
 
@@ -231,7 +237,7 @@ def format_scorecard(report: dict[str, Any]) -> str:
     r = report["refiner"]
     lines.append("\n2. PASS 2 REFINER & VOCAB DIFFS")
     lines.append(
-        f"   Jobs: {r['completed']} completed, {r['dropped']} dropped | Changed: {r['changed_pct']}% | "
+        f"   Jobs: {r['completed']} completed, {r['dropped']} dropped, {r.get('errors', 0)} errors | Changed: {r['changed_pct']}% | "
         f"Latency p50={r['infer_p50_ms']} ms, p95={r['infer_p95_ms']} ms | Avg RTF={r['avg_rtf']}"
     )
     if r["top_word_fixes"]:
@@ -259,6 +265,10 @@ def format_scorecard(report: dict[str, Any]) -> str:
             f"   GPU VRAM: start={res['vram_start_mb']} MB -> end={res['vram_end_mb']} MB "
             f"(peak={res['vram_peak_mb']} MB, avg util={res['gpu_util_avg_pct']}%)"
         )
+        if res.get("gc_objects_start") is not None:
+            lines.append(
+                f"   Python GC objects: start={res['gc_objects_start']:,} -> end={res['gc_objects_end']:,}"
+            )
     else:
         lines.append("   No resource samples recorded yet (sampled every 30 s while live).")
 

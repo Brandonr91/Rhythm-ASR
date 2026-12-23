@@ -223,11 +223,19 @@ class CaptionBuffer:
         self.last_activity: float = 0.0
         self._vocab_raw: str = ""
         self._vocab_rules: list[tuple[re.Pattern[str], str]] = []
+        self._items_ver: int = 0
+        self._vocab_cache_key: tuple[int, str] | None = None
+        self._vocab_cached_prefix_norm: list[tuple[str, str]] = []
+        self._vocab_cached_last_turn: tuple[str, list[str]] | None = None
 
     def clear(self) -> None:
         self.items.clear()
         self.pending_speaker = ""
         self.pending = ""
+        self._items_ver += 1
+        self._vocab_cache_key = None
+        self._vocab_cached_prefix_norm.clear()
+        self._vocab_cached_last_turn = None
 
     def current_seq(self) -> int:
         return self._next_seq
@@ -287,8 +295,11 @@ class CaptionBuffer:
             self.pending_speaker = sp
             changed = True
 
-        if len(self.items) > 240:
+        trimmed = len(self.items) > 240
+        if trimmed:
             self.items = self.items[-140:]
+        if accepted or trimmed:
+            self._items_ver += 1
         if changed and (accepted or cleaned_pending):
             self.last_activity = now
         return accepted
@@ -333,6 +344,7 @@ class CaptionBuffer:
         # Reuse monotonic sentinel seq_ids anchored at start_seq so ordering stays intact
         replacement = [(start_seq, sp, w) for w in new_words]
         self.items = [*self.items[:first_i], *replacement, *self.items[last_i + 1 :]]
+        self._items_ver += 1
         return True
 
     def relabel_span(
@@ -356,6 +368,7 @@ class CaptionBuffer:
                 updated.append((sid, cur_sp, word))
         if changed:
             self.items = updated
+            self._items_ver += 1
         return changed
 
     def remap_speaker(self, old_id: str, new_id: str) -> bool:
@@ -376,6 +389,7 @@ class CaptionBuffer:
                     updated.append((sid, cur_sp, word))
             if changed:
                 self.items = updated
+                self._items_ver += 1
         return changed
 
     def display_lines(
@@ -384,26 +398,53 @@ class CaptionBuffer:
         fits_px: Callable[[str], bool] | None = None,
         resolve_name: Callable[[str], str] | None = None,
     ) -> list[DisplayLine]:
-        seq = [(sp, w) for _, sp, w in self.items]
-        if self.pending:
-            seq.append((self.pending_speaker, self.pending))
-        if not seq:
+        if not self.items and not self.pending:
             return []
 
         rules = self._get_vocab(cfg)
-        # Group contiguous words by speaker and apply custom_vocab once per speaker turn
-        # so multi-word phrases match even across line wraps with zero double-expansion.
-        turns: list[tuple[str, list[str]]] = []
-        for sp, w in seq:
-            if turns and turns[-1][0] == sp:
-                turns[-1][1].append(w)
+        # Cache custom_vocab regex normalization for all completed committed turns so 80 ms
+        # partial-word updates only re-run regexes on the active tail turn instead of all 6 lines.
+        cache_key = (self._items_ver, cfg.custom_vocab)
+        if self._vocab_cache_key != cache_key:
+            turns: list[tuple[str, list[str]]] = []
+            for _, sp, w in self.items:
+                if turns and turns[-1][0] == sp:
+                    turns[-1][1].append(w)
+                else:
+                    turns.append((sp, [w]))
+            prefix_norm: list[tuple[str, str]] = []
+            if len(turns) > 1:
+                for sp, ws in turns[:-1]:
+                    text_turn = apply_custom_vocab(" ".join(ws), rules)
+                    for w in text_turn.split():
+                        prefix_norm.append((sp, w))
+            self._vocab_cached_prefix_norm = prefix_norm
+            self._vocab_cached_last_turn = turns[-1] if turns else None
+            self._vocab_cache_key = cache_key
+
+        normalized_seq = list(self._vocab_cached_prefix_norm)
+        last_turn = self._vocab_cached_last_turn
+        if last_turn is not None:
+            lt_sp, lt_words = last_turn
+            if self.pending and self.pending_speaker == lt_sp:
+                tail_text = apply_custom_vocab(" ".join([*lt_words, self.pending]), rules)
+                for w in tail_text.split():
+                    normalized_seq.append((lt_sp, w))
             else:
-                turns.append((sp, [w]))
-        normalized_seq: list[tuple[str, str]] = []
-        for sp, ws in turns:
-            text_turn = apply_custom_vocab(" ".join(ws), rules)
-            for w in text_turn.split():
-                normalized_seq.append((sp, w))
+                tail_text = apply_custom_vocab(" ".join(lt_words), rules)
+                for w in tail_text.split():
+                    normalized_seq.append((lt_sp, w))
+                if self.pending:
+                    p_text = apply_custom_vocab(self.pending, rules)
+                    for w in p_text.split():
+                        normalized_seq.append((self.pending_speaker, w))
+        elif self.pending:
+            p_text = apply_custom_vocab(self.pending, rules)
+            for w in p_text.split():
+                normalized_seq.append((self.pending_speaker, w))
+
+        if not normalized_seq:
+            return []
 
         show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
         max_chars = max(12, int(cfg.max_chars))

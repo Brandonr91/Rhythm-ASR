@@ -1851,7 +1851,7 @@ class SettingsWindow(QWidget):
         sm_lay.setContentsMargins(0, 0, 0, 0)
         sm_lay.setSpacing(6)
         self.sp_max_spin = QSpinBox()
-        self.sp_max_spin.setRange(2, 12)
+        self.sp_max_spin.setRange(2, 25)
         self.sp_max_spin.valueChanged.connect(self._on_speaker_changed)
         btn_reset_sp = QPushButton("Reset Session Speakers")
         btn_reset_sp.setObjectName("compactPillBtn")

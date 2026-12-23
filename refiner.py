@@ -419,3 +419,15 @@ class TranscriptRefiner:
                         pass
             except Exception as exc:
                 logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, exc)
+                if self.on_telemetry is not None:
+                    try:
+                        self.on_telemetry(
+                            "refiner_error",
+                            {
+                                "entry_idx": int(entry_idx),
+                                "trimmed_s": round(float(pcm_16k.size) / 16000.0, 2),
+                                "error": str(exc)[:200],
+                            },
+                        )
+                    except Exception:
+                        pass

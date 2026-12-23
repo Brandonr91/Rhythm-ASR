@@ -9,6 +9,7 @@ using a bounded queue so live audio capture and Qt UI rendering never block.
 from __future__ import annotations
 
 import ctypes
+import gc
 import json
 import logging
 import os
@@ -39,10 +40,10 @@ class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
     ]
 
 
-def sample_process_rss_mb() -> float | None:
-    """Return current process RSS (WorkingSetSize) in MiB on Windows via ctypes."""
+def sample_process_memory_mb() -> tuple[float | None, float | None]:
+    """Return `(rss_mb, peak_rss_mb)` in MiB on Windows via ctypes."""
     if sys.platform != "win32":
-        return None
+        return None, None
     try:
         kernel32 = ctypes.windll.kernel32
         psapi = ctypes.windll.psapi
@@ -54,10 +55,19 @@ def sample_process_rss_mb() -> float | None:
         handle = kernel32.GetCurrentProcess()
         ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb)
         if ok:
-            return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
+            return (
+                round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1),
+                round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 1),
+            )
     except Exception:
         pass
-    return None
+    return None, None
+
+
+def sample_process_rss_mb() -> float | None:
+    """Return current process RSS (WorkingSetSize) in MiB on Windows via ctypes."""
+    rss, _peak = sample_process_memory_mb()
+    return rss
 
 
 def sample_gpu_vram() -> dict[str, float] | None:
@@ -196,11 +206,14 @@ class TelemetryLogger:
             "t_s": round(max(0.0, time.monotonic() - self._session_start_mono), 3),
             "ev": "resource_sample",
             "threads": threading.active_count(),
+            "gc_objects": len(gc.get_objects()),
             "telemetry_dropped": self._dropped_events,
         }
-        rss = sample_process_rss_mb()
+        rss, peak_rss = sample_process_memory_mb()
         if rss is not None:
             rec["rss_mb"] = rss
+        if peak_rss is not None:
+            rec["peak_rss_mb"] = peak_rss
         gpu = sample_gpu_vram()
         if gpu:
             rec.update(gpu)
