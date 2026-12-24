@@ -5,7 +5,6 @@ interface SpeakersTabProps {
   speakers: SpeakerInfo[];
   savedVoiceprints: string[];
   config: OverlayConfig;
-  onPatchConfig: (patch: Partial<OverlayConfig>) => void;
   onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
 }
 
@@ -84,7 +83,6 @@ export function SpeakersTab({
   speakers,
   savedVoiceprints,
   config,
-  onPatchConfig,
   onAction,
 }: SpeakersTabProps): React.ReactElement {
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
@@ -540,152 +538,6 @@ export function SpeakersTab({
             ))}
           </div>
         )}
-      </div>
-
-      <div className="section-block">
-        <h3 className="section-title">Speaker detection tuning</h3>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <span className="setting-label">Enable local speaker ID</span>
-            <span className="setting-sub">
-              Identifies voices locally with ReDimNet2-B6, ResNet293-LM, or CAM++
-            </span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-label="Enable local speaker ID"
-            aria-checked={config.speaker_id_enabled}
-            className="switch-btn"
-            onClick={() => onPatchConfig({ speaker_id_enabled: !config.speaker_id_enabled })}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <label className="setting-label" htmlFor="sp-model-sel">
-              Speaker embedding model
-            </label>
-          </div>
-          <div className="setting-ctrl setting-ctrl-wide">
-            <select
-              id="sp-model-sel"
-              className="select"
-              value={config.speaker_model}
-              onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
-            >
-              <option value="redimnet2_b6">ReDimNet2-B6 (GPU, best)</option>
-              <option value="resnet293">ResNet293-LM (GPU)</option>
-              <option value="campplus">CAM++ (CPU lightweight)</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <label className="setting-label" htmlFor="sp-thresh">
-              Speaker match threshold
-            </label>
-            <span className="setting-sub">
-              Lower merges echoes more aggressively; higher separates similar voices
-            </span>
-          </div>
-          <div className="setting-ctrl setting-ctrl-wide">
-            <input
-              id="sp-thresh"
-              type="range"
-              min="0.35"
-              max="0.80"
-              step="0.01"
-              value={config.speaker_threshold}
-              onChange={(e) =>
-                onPatchConfig({ speaker_threshold: Number(e.target.value) })
-              }
-              style={{ flex: 1 }}
-            />
-            <span className="tabular" style={{ width: 42, textAlign: "right" }}>
-              {config.speaker_threshold.toFixed(2)}
-            </span>
-          </div>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <label className="setting-label" htmlFor="sp-max">
-              Maximum session speakers (2 to 50)
-            </label>
-          </div>
-          <div className="setting-ctrl">
-            <input
-              id="sp-max"
-              className="input tabular"
-              type="number"
-              min={2}
-              max={50}
-              style={{ width: 90 }}
-              value={config.speaker_max_count}
-              onChange={(e) => {
-                const n = Math.max(2, Math.min(50, Number(e.target.value) || 8));
-                onPatchConfig({ speaker_max_count: n });
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <span className="setting-label">Silero VAD + overlap guard</span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-label="Silero VAD and overlap guard"
-            aria-checked={config.speaker_use_vad}
-            className="switch-btn"
-            onClick={() => onPatchConfig({ speaker_use_vad: !config.speaker_use_vad })}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <span className="setting-label">Show speaker names on overlay</span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-label="Show speaker names on overlay"
-            aria-checked={config.speaker_show_on_overlay}
-            className="switch-btn"
-            onClick={() =>
-              onPatchConfig({ speaker_show_on_overlay: !config.speaker_show_on_overlay })
-            }
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
-            <span className="setting-label">Color-code speakers</span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-label="Color-code speakers"
-            aria-checked={config.speaker_colors_enabled}
-            className="switch-btn"
-            onClick={() =>
-              onPatchConfig({ speaker_colors_enabled: !config.speaker_colors_enabled })
-            }
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
       </div>
     </section>
   );

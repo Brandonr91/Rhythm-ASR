@@ -20,7 +20,7 @@ VOCAB_PACKS_DIR = Path(__file__).resolve().parent / "vocab_packs"
 BANNED_VOCAB_COLLISIONS = frozenset(
     {"school", "sure", "spiel", "benching", "tish", "tisch", "barack", "gomorrah", "nissan"}
 )
-_LOG_LINE_SPEAKER_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s+(.*)$")
+_LOG_LINE_SPEAKER_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,48}:)\s+(.*)$")
 _LOG_LINE_TS_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+(.*)$")
 _SAFE_PACK_ID_RE = re.compile(r"[^a-z0-9_-]+")
 
@@ -629,6 +629,15 @@ class CaptionBuffer:
         self.items = [*self.items[:first_i], *replacement, *self.items[last_i + 1 :]]
         self._items_ver += 1
         return True
+
+    def span_text(self, start_seq: int, end_seq: int, cfg: OverlayConfig) -> str:
+        """Return custom-vocab normalized text for words in [start_seq, end_seq) without mutating logs."""
+        if end_seq <= start_seq or not self.items:
+            return ""
+        words = [w for sid, _sp, w in self.items if start_seq <= sid < end_seq]
+        if not words:
+            return ""
+        return apply_custom_vocab(" ".join(words), self._get_vocab(cfg))
 
     def relabel_span(
         self,
@@ -1378,6 +1387,239 @@ def extract_log_speaker(line: str) -> str:
     """Extract Speaker name from '[HH:MM:SS] Speaker: text', or '' if unlabeled."""
     m = _LOG_LINE_SPEAKER_RE.match(line)
     return m.group(2).rstrip(":").strip() if m else ""
+
+
+def extract_log_body_offset(line: str) -> int:
+    """Return the character offset where spoken body text starts after '[HH:MM:SS] Speaker: '."""
+    if not line:
+        return 0
+    m = _LOG_LINE_SPEAKER_RE.match(line)
+    if m:
+        pos = m.end(2)
+        while pos < len(line) and line[pos] == " ":
+            pos += 1
+        return pos
+    m2 = _LOG_LINE_TS_RE.match(line)
+    if m2:
+        pos = m2.end(1)
+        while pos < len(line) and line[pos] == " ":
+            pos += 1
+        return pos
+    return 0
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def parse_keyword_watch_terms(raw: str) -> list[str]:
+    """Parse newline- or comma-separated keyword watch terms (# comment lines ignored, case-deduped)."""
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_line in raw.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        for part in s.split(","):
+            term = " ".join(part.split())
+            if not term:
+                continue
+            low = term.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(term)
+    return out
+
+
+class KeywordWatchMatcher:
+    """Single-pass O(text_len) prefix-trie keyword matcher with smart word/symbol boundaries."""
+
+    __slots__ = ("_pattern", "_canonical", "_terms")
+
+    def __init__(
+        self,
+        pattern: re.Pattern[str] | None,
+        canonical: dict[str, str],
+        terms: tuple[str, ...],
+    ) -> None:
+        self._pattern = pattern
+        self._canonical = canonical
+        self._terms = terms
+
+    def __len__(self) -> int:
+        return len(self._terms)
+
+    def __bool__(self) -> bool:
+        return bool(self._terms)
+
+    @property
+    def terms(self) -> tuple[str, ...]:
+        return self._terms
+
+    def find_matches(
+        self,
+        text: str,
+        *,
+        body_only: bool = True,
+    ) -> tuple[list[str], list[tuple[int, int]]]:
+        """Return (unique_matched_canonical_terms, [(start, end), ...]) in O(text_len)."""
+        if not text or self._pattern is None:
+            return [], []
+        start_pos = extract_log_body_offset(text) if body_only else 0
+        if start_pos >= len(text):
+            return [], []
+        matched_terms: list[str] = []
+        seen: set[str] = set()
+        spans: list[tuple[int, int]] = []
+        canonical = self._canonical
+        for m in self._pattern.finditer(text, start_pos):
+            s, e = m.start(), m.end()
+            if e <= s:
+                continue
+            spans.append((s, e))
+            raw_hit = m.group(0)
+            low = raw_hit.lower()
+            if low not in seen:
+                seen.add(low)
+                matched_terms.append(canonical.get(low, raw_hit))
+        return matched_terms, spans
+
+
+_EMPTY_KEYWORD_WATCH = KeywordWatchMatcher(None, {}, ())
+
+
+def compile_keyword_watch(raw: str) -> KeywordWatchMatcher:
+    """Compile newline/comma-separated watch terms into a single-pass prefix-trie regex."""
+    terms = parse_keyword_watch_terms(raw)
+    if not terms:
+        return _EMPTY_KEYWORD_WATCH
+    canonical: dict[str, str] = {t.lower(): t for t in terms}
+
+    # Partition roots ONLY by starts_with_word_char (True vs False are mutually exclusive at any index)
+    # and attach per-terminal (?!\w) guards inside the trie AFTER longer child continuations so shorter
+    # symbol/word prefixes (e.g. "C" vs "C++", "C++" vs "C++20") never shadow longer matches.
+    sw_buckets: dict[bool, list[str]] = {}
+    for low in canonical:
+        sw_buckets.setdefault(_is_word_char(low[0]), []).append(low)
+
+    def _kw_trie_to_regex(root: dict[str, object]) -> str:
+        def _collapse(node: dict[str, object]) -> tuple[str, dict[str, object]]:
+            parts_c: list[str] = []
+            cur = node
+            while len(cur) == 1 and "" not in cur:
+                ch, nxt = next(iter(cur.items()))
+                parts_c.append(re.escape(ch))
+                cur = nxt  # type: ignore[assignment]
+            return "".join(parts_c), cur
+
+        p0, n0 = _collapse(root)
+        stack: list[tuple[str, dict[str, object], list[str], list[str]]] = [
+            (p0, n0, sorted(k for k in n0 if k != ""), [])
+        ]
+        while True:
+            prefix, node, keys, branches = stack[-1]
+            if len(branches) < len(keys):
+                ch = keys[len(branches)]
+                cp, cn = _collapse(node[ch])  # type: ignore[arg-type]
+                stack.append((re.escape(ch) + cp, cn, sorted(k for k in cn if k != ""), []))
+                continue
+            has_end = "" in node
+            ew_end = bool(node.get("")) if has_end else False
+            end_guard = r"(?!\w)" if ew_end else ""
+            if not branches:
+                frag = prefix + end_guard
+            else:
+                child_alt = branches[0] if len(branches) == 1 else ("(?:" + "|".join(branches) + ")")
+                frag = f"{prefix}(?:{child_alt}|{end_guard})" if has_end else (prefix + child_alt)
+            stack.pop()
+            if not stack:
+                return frag
+            stack[-1][3].append(frag)
+
+    def _compile_trie() -> re.Pattern[str]:
+        parts: list[str] = []
+        for sw in (False, True):
+            keys = sw_buckets.get(sw)
+            if not keys:
+                continue
+            trie: dict[str, object] = {}
+            for k in keys:
+                node = trie
+                for ch in k:
+                    node = node.setdefault(ch, {})  # type: ignore[assignment]
+                node[""] = _is_word_char(k[-1])
+            body = _kw_trie_to_regex(trie)
+            pre = r"(?<!\w)" if sw else ""
+            parts.append(f"{pre}(?:{body})")
+        return re.compile("|".join(parts), re.IGNORECASE)
+
+    def _compile_flat() -> re.Pattern[str]:
+        # Global longest-first fallback with per-term boundary guards (zero cross-bucket shadowing)
+        branches: list[str] = []
+        for k in sorted(canonical, key=len, reverse=True):
+            pre = r"(?<!\w)" if _is_word_char(k[0]) else ""
+            post = r"(?!\w)" if _is_word_char(k[-1]) else ""
+            branches.append(f"{pre}{re.escape(k)}{post}")
+        return re.compile("|".join(branches), re.IGNORECASE)
+
+    try:
+        pattern = _compile_trie()
+    except (re.error, RecursionError):
+        try:
+            pattern = _compile_flat()
+        except (re.error, RecursionError):
+            return _EMPTY_KEYWORD_WATCH
+    return KeywordWatchMatcher(pattern, canonical, tuple(terms))
+
+
+class KeywordAlertTracker:
+    """Zero-spam turn deduplicator (Pass 1 -> Pass 2 safe) + per-keyword monotonic cooldown."""
+
+    MAX_FIRED_TURNS = 512
+
+    def __init__(self) -> None:
+        self._fired_turns: dict[tuple[int, str], None] = {}
+        self._last_alert_t: dict[str, float] = {}
+
+    def reset(self) -> None:
+        self._fired_turns.clear()
+        self._last_alert_t.clear()
+
+    def check_turn(
+        self,
+        entry_idx: int,
+        text: str,
+        *,
+        matcher: KeywordWatchMatcher,
+        cooldown_s: float,
+        now: float,
+        body_only: bool = True,
+    ) -> list[str]:
+        """Return newly triggered canonical keywords for entry_idx that pass turn-dedupe and cooldown."""
+        if not matcher or not text:
+            return []
+        hits, _spans = matcher.find_matches(text, body_only=body_only)
+        if not hits:
+            return []
+        cd = max(0.0, float(cooldown_s))
+        newly_triggered: list[str] = []
+        for term in hits:
+            low = term.lower()
+            turn_key = (int(entry_idx), low)
+            if turn_key in self._fired_turns:
+                continue
+            self._fired_turns[turn_key] = None
+            while len(self._fired_turns) > self.MAX_FIRED_TURNS:
+                oldest = next(iter(self._fired_turns))
+                self._fired_turns.pop(oldest, None)
+            prev_t = self._last_alert_t.get(low)
+            if prev_t is not None and (now - prev_t) < cd:
+                continue
+            self._last_alert_t[low] = float(now)
+            newly_triggered.append(term)
+        return newly_triggered
 
 
 def find_match_spans(text: str, query: str) -> tuple[tuple[int, int], ...]:

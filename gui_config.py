@@ -91,6 +91,10 @@ class OverlayConfig:
     replay_buffer_enabled: bool = False  # opt-in ShadowPlay rolling RAM audio buffer (0 bytes when OFF)
     replay_buffer_seconds: int = 60      # 15..120 s rolling RAM window (~1.83 MB at 60 s int16 16 kHz)
     recap_window_min: int = 5            # 1..15 min rolling window for "Catch Me Up" (Ctrl+Alt+R)
+    keyword_watch_enabled: bool = False  # opt-in live keyword watch & mention pings (#6)
+    keyword_watch_terms: str = ""        # newline or comma-separated trigger words/phrases
+    keyword_watch_cooldown_s: int = 30   # 5..300 s per-keyword anti-spam cooldown
+    keyword_watch_notify_tray: bool = True  # fire desktop tray alert on matched keyword
 
     # End-of-recording Transcript Analyzer (all modules toggle-able, never locked)
     summary_provider: str = "ollama"       # ollama | lmstudio | openai_compat
@@ -457,6 +461,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("web_bridge_port", 1024, 65535, 8765),
             ("replay_buffer_seconds", 15, 120, 60),
             ("recap_window_min", 1, 15, 5),
+            ("keyword_watch_cooldown_s", 5, 300, 30),
         ):
             if key in filtered:
                 val = filtered[key]

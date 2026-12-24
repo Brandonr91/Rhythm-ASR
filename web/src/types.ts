@@ -70,6 +70,10 @@ export interface OverlayConfig {
   replay_buffer_enabled: boolean;
   replay_buffer_seconds: number;
   recap_window_min: number;
+  keyword_watch_enabled: boolean;
+  keyword_watch_terms: string;
+  keyword_watch_cooldown_s: number;
+  keyword_watch_notify_tray: boolean;
   summary_provider: "ollama" | "lmstudio" | "openai_compat";
   summary_model: string;
   summary_base_url: string;

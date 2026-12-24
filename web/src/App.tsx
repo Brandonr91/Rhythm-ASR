@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnalyzerTab } from "./components/AnalyzerTab";
+import { maybeFireBrowserKeywordNotification } from "./lib/keywordWatch";
 import { MarkdownView } from "./lib/markdown";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
@@ -388,6 +389,18 @@ export function App(): React.ReactElement {
             );
             break;
           }
+          case "keyword_alert": {
+            const kws = Array.isArray(data.keywords)
+              ? data.keywords.filter((x): x is string => typeof x === "string")
+              : [];
+            const line = typeof data.line === "string" ? data.line : "";
+            if (kws.length > 0) {
+              const shortLine = line.length > 110 ? `${line.slice(0, 107)}...` : line;
+              notify(`Keyword match (${kws.join(", ")}): ${shortLine}`);
+              maybeFireBrowserKeywordNotification(kws, line);
+            }
+            break;
+          }
           default:
             break;
         }
@@ -624,6 +637,51 @@ export function App(): React.ReactElement {
     }
   }, [captionView.flowMode, captionView.visibleLines]);
 
+  const topbarStatus = useMemo(() => {
+    if (!snapshot) {
+      return { prefix: "", activeDeviceLabel: "", metaSuffix: "" };
+    }
+    const raw = snapshot.status || "";
+    const liveMatch = /^Listening:\s+(.+?)\s+(\((?:GPU|CPU)\b[^)]*\))$/.exec(raw);
+    if (liveMatch) {
+      return {
+        prefix: "Listening:",
+        activeDeviceLabel: liveMatch[1].trim(),
+        metaSuffix: liveMatch[2].trim(),
+      };
+    }
+    if (raw.startsWith("Listening:")) {
+      return {
+        prefix: "Listening:",
+        activeDeviceLabel: raw.slice("Listening:".length).trim(),
+        metaSuffix: "",
+      };
+    }
+    const trailingParen = /^(.+?)\s+(\([^()]+\))$/.exec(raw);
+    if (trailingParen) {
+      return {
+        prefix: trailingParen[1].trim(),
+        activeDeviceLabel: "",
+        metaSuffix: trailingParen[2].trim(),
+      };
+    }
+    return {
+      prefix: raw || (snapshot.running ? "Listening:" : "Paused"),
+      activeDeviceLabel: "",
+      metaSuffix: "",
+    };
+  }, [snapshot]);
+
+  const topbarDevices = useMemo(() => {
+    if (!snapshot) return [];
+    const list = [...snapshot.devices];
+    const cur = snapshot.config.device || "";
+    if (cur && !list.includes(cur)) {
+      list.unshift(cur);
+    }
+    return list;
+  }, [snapshot]);
+
   return (
     <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
       <div className="top-chrome">
@@ -638,9 +696,43 @@ export function App(): React.ReactElement {
                   data-state={wsReconnecting ? "loading" : snapshot.state}
                   aria-hidden="true"
                 />
-                <span className="status-text">
-                  {wsReconnecting ? "Reconnecting to Rhythm-ASR..." : snapshot.status}
-                </span>
+                {wsReconnecting ? (
+                  <span className="status-text">Reconnecting to Rhythm-ASR...</span>
+                ) : (
+                  <>
+                    <label
+                      className="status-label"
+                      htmlFor="topbar-audio-device"
+                      title={snapshot.status}
+                    >
+                      {topbarStatus.prefix}
+                    </label>
+                    <select
+                      id="topbar-audio-device"
+                      className="topbar-device-select"
+                      aria-label="Active audio output loopback source"
+                      title="Switch WASAPI audio output source"
+                      value={snapshot.config.device}
+                      onChange={(e) => void handlePatchConfig({ device: e.target.value })}
+                    >
+                      <option value="">
+                        {topbarStatus.activeDeviceLabel && !snapshot.config.device
+                          ? `Default: ${topbarStatus.activeDeviceLabel}`
+                          : "Windows Default Output"}
+                      </option>
+                      {topbarDevices.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
+                    {topbarStatus.metaSuffix ? (
+                      <span className="status-meta" title={topbarStatus.metaSuffix}>
+                        {topbarStatus.metaSuffix}
+                      </span>
+                    ) : null}
+                  </>
+                )}
               </div>
             ) : null}
           </div>
@@ -896,6 +988,8 @@ export function App(): React.ReactElement {
                 replayBufferSeconds={Number(snapshot.config.replay_buffer_seconds) || 60}
                 recapWindowMin={Number(snapshot.config.recap_window_min) || 5}
                 recapRunning={recapRunning}
+                keywordWatchEnabled={Boolean(snapshot.config.keyword_watch_enabled)}
+                keywordWatchTerms={snapshot.config.keyword_watch_terms || ""}
                 boundFilename={snapshot.bound_filename}
                 hasUnsaved={snapshot.has_unsaved}
                 speakers={snapshot.speakers}
@@ -919,7 +1013,6 @@ export function App(): React.ReactElement {
                 speakers={snapshot.speakers}
                 savedVoiceprints={snapshot.saved_voiceprints}
                 config={snapshot.config}
-                onPatchConfig={(p) => void handlePatchConfig(p)}
                 onAction={handleAction}
               />
             </div>
@@ -951,7 +1044,7 @@ export function App(): React.ReactElement {
                 config={snapshot.config}
                 lookPresets={snapshot.look_presets || []}
                 modelPresets={snapshot.model_presets || []}
-                devices={snapshot.devices || []}
+                devices={topbarDevices}
                 vocabPacks={snapshot.vocab_packs || []}
                 bridgeUrl={bridgeUrl}
                 onPatchConfig={(p) => void handlePatchConfig(p)}
@@ -967,7 +1060,7 @@ export function App(): React.ReactElement {
             <SetupWizard
               client={client}
               config={snapshot.config}
-              devices={snapshot.devices || []}
+              devices={topbarDevices}
               modelPresets={snapshot.model_presets || []}
               onPatchConfig={(p) => void handlePatchConfig(p)}
               onAction={handleAction}

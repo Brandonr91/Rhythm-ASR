@@ -1987,6 +1987,35 @@ class SettingsWindow(QWidget):
         vl.addWidget(self.vocab_edit)
         sys_card.add_widget_row(vocab_wrap)
 
+        self.kw_watch_switch = self._new_switch(self._on_captions_changed)
+        sys_card.add_row(
+            "Keyword Watch & Mention Pings",
+            self.kw_watch_switch,
+            subtitle="Highlight trigger words and alert on mentions",
+        )
+        self.kw_notify_switch = self._new_switch(self._on_captions_changed)
+        sys_card.add_row("Desktop tray alert on keyword match", self.kw_notify_switch)
+        self.kw_cooldown_spin = QSpinBox()
+        self.kw_cooldown_spin.setRange(5, 300)
+        self.kw_cooldown_spin.setSuffix(" s")
+        self.kw_cooldown_spin.valueChanged.connect(self._on_captions_changed)
+        sys_card.add_row("Keyword Cooldown", self.kw_cooldown_spin)
+
+        kw_wrap = QWidget()
+        kl = QVBoxLayout(kw_wrap)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.setSpacing(6)
+        k_lbl = QLabel("Watched Keywords (comma or newline separated)")
+        k_lbl.setObjectName("iosRowTitle")
+        self.kw_terms_edit = QPlainTextEdit()
+        self.kw_terms_edit.setObjectName("iosMonoEdit")
+        self.kw_terms_edit.setMaximumHeight(68)
+        self.kw_terms_edit.setPlaceholderText("@handle, $NVDA, NVIDIA\nproject name")
+        self.kw_terms_edit.textChanged.connect(self._on_keyword_terms_changed)
+        kl.addWidget(k_lbl)
+        kl.addWidget(self.kw_terms_edit)
+        sys_card.add_widget_row(kw_wrap)
+
         self.visible_switch = self._new_switch(self._on_captions_changed)
         sys_card.add_row("Show overlay (Ctrl+Alt+H)", self.visible_switch)
 
@@ -2652,9 +2681,10 @@ class SettingsWindow(QWidget):
         active_entry_idx: int,
         active_local_occ: int,
     ) -> None:
-        """Paint match highlights natively via QTextEdit.setExtraSelections (zero setHtml rebuild)."""
+        """Paint search and Keyword Watch highlights natively via QTextEdit.setExtraSelections (zero setHtml rebuild)."""
         q = query.strip()
-        if not q or not display_pairs:
+        kw_matcher = self.ctrl.get_keyword_matcher() if hasattr(self.ctrl, "get_keyword_matcher") else None
+        if (not q and not kw_matcher) or not display_pairs:
             self.transcript_view.setExtraSelections([])
             return
         is_light = self.ctrl.cfg.ui_theme == "Light"
@@ -2668,28 +2698,37 @@ class SettingsWindow(QWidget):
         active_fmt.setForeground(QColor("#FFFFFF" if is_light else "#111318"))
         active_fmt.setFontWeight(QFont.Weight.Bold)
 
-        all_hits: list[tuple[int, bool, int, int]] = []
+        kw_fmt = QTextCharFormat()
+        kw_fmt.setBackground(QColor("#CCFBF1" if is_light else "#113C4A"))
+        kw_fmt.setForeground(QColor("#0F766E" if is_light else "#7EE7FC"))
+        kw_fmt.setFontWeight(QFont.Weight.DemiBold)
+
+        all_hits: list[tuple[int, str, int, int]] = []
         active_pos = -1
         for row_i, (ei, ln) in enumerate(display_pairs):
-            spans = find_match_spans(ln, q)
-            if not spans:
-                continue
-            for local_i, (s, e) in enumerate(spans):
+            search_spans = find_match_spans(ln, q) if q else ()
+            for local_i, (s, e) in enumerate(search_spans):
                 is_act = (ei == active_entry_idx) and (local_i == active_local_occ)
                 if is_act:
                     active_pos = len(all_hits)
-                all_hits.append((row_i, is_act, s, e))
+                all_hits.append((row_i, "active" if is_act else "search", s, e))
+            if kw_matcher:
+                _kw_terms, kw_spans = kw_matcher.find_matches(ln, body_only=True)
+                for ks, ke in kw_spans:
+                    if any(not (ke <= ss or ks >= se) for ss, se in search_spans):
+                        continue
+                    all_hits.append((row_i, "kw", ks, ke))
 
         cap = self._max_extra_selections
         if len(all_hits) > cap:
-            center = active_pos if active_pos >= 0 else 0
+            center = active_pos if active_pos >= 0 else max(0, len(all_hits) - (cap // 2))
             hi = min(len(all_hits), max(cap, center + (cap // 2)))
             lo = max(0, hi - cap)
             all_hits = all_hits[lo:hi]
 
         doc = self.transcript_view.document()
         sels: list[QTextEdit.ExtraSelection] = []
-        for row_i, is_act, s, e in all_hits:
+        for row_i, kind, s, e in all_hits:
             blk = doc.findBlockByNumber(row_i)
             if not blk.isValid():
                 continue
@@ -2704,7 +2743,7 @@ class SettingsWindow(QWidget):
             cur.setPosition(base + e_clamped, QTextCursor.MoveMode.KeepAnchor)
             es = QTextEdit.ExtraSelection()
             es.cursor = cur
-            es.format = active_fmt if is_act else match_fmt
+            es.format = active_fmt if kind == "active" else (match_fmt if kind == "search" else kw_fmt)
             sels.append(es)
         self.transcript_view.setExtraSelections(sels)
 
@@ -3197,6 +3236,14 @@ class SettingsWindow(QWidget):
         if self.vocab_edit.toPlainText() != cfg.custom_vocab:
             self.vocab_edit.setPlainText(cfg.custom_vocab)
         self._sync_vocab_pack_pills()
+        self.kw_watch_switch.set_checked_instant(bool(cfg.keyword_watch_enabled))
+        self.kw_notify_switch.set_checked_instant(bool(cfg.keyword_watch_notify_tray))
+        self.kw_notify_switch.setEnabled(bool(cfg.keyword_watch_enabled))
+        self.kw_cooldown_spin.setValue(int(cfg.keyword_watch_cooldown_s))
+        self.kw_cooldown_spin.setEnabled(bool(cfg.keyword_watch_enabled))
+        if self.kw_terms_edit.toPlainText() != cfg.keyword_watch_terms:
+            self.kw_terms_edit.setPlainText(cfg.keyword_watch_terms)
+        self.kw_terms_edit.setEnabled(bool(cfg.keyword_watch_enabled))
 
         self.visible_switch.set_checked_instant(bool(cfg.visible))
         self.autostart_switch.set_checked_instant(bool(cfg.autostart_live))
@@ -3372,6 +3419,12 @@ class SettingsWindow(QWidget):
         cfg.replay_buffer_enabled = self.replay_buf_switch.isChecked()
         cfg.replay_buffer_seconds = self.replay_buf_s_spin.value()
         cfg.recap_window_min = self.recap_window_spin.value()
+        cfg.keyword_watch_enabled = self.kw_watch_switch.isChecked()
+        cfg.keyword_watch_notify_tray = self.kw_notify_switch.isChecked()
+        cfg.keyword_watch_cooldown_s = self.kw_cooldown_spin.value()
+        self.kw_notify_switch.setEnabled(cfg.keyword_watch_enabled)
+        self.kw_cooldown_spin.setEnabled(cfg.keyword_watch_enabled)
+        self.kw_terms_edit.setEnabled(cfg.keyword_watch_enabled)
         self.auto_stop_min_spin.setEnabled(cfg.auto_stop_idle_enabled)
         self.auto_stop_unload_switch.setEnabled(cfg.auto_stop_idle_enabled)
         self.standby_remind_s_spin.setEnabled(cfg.standby_audio_remind_enabled)
@@ -3535,6 +3588,12 @@ class SettingsWindow(QWidget):
         if self._syncing:
             return
         self.ctrl.cfg.custom_vocab = self.vocab_edit.toPlainText()
+        self.ctrl.apply_overlay_settings()
+
+    def _on_keyword_terms_changed(self) -> None:
+        if self._syncing:
+            return
+        self.ctrl.cfg.keyword_watch_terms = self.kw_terms_edit.toPlainText()
         self.ctrl.apply_overlay_settings()
 
     def _on_speaker_changed(self) -> None:

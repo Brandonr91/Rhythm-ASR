@@ -528,12 +528,13 @@ def stage_4_unit_regressions() -> None:
     _test_web_installer_v2()
     _test_replay_clip_v2_1()
     _test_catch_me_up_v2_1()
+    _test_keyword_watch_v2_1()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
         "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
-        "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5)"
+        "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5, Keyword Watch & Mention Pings #6)"
     )
 
 
@@ -860,7 +861,12 @@ def _test_web_bridge_v2_wave0() -> None:
                 {"summary_api_key_env": "sk-proj-raw-secret"},
                 {"summary_base_url": "file:///etc/passwd"},
                 {"font_size": 99999},
+                {"keyword_watch_cooldown_s": 1},
+                {"keyword_watch_cooldown_s": 999},
                 {"provider": "invalid"},
+                {"refiner_model": "invalid"},
+                {"refiner_precision": "invalid"},
+                {"speaker_model": "invalid"},
             ):
                 st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(bad_patch).encode("utf-8"))
                 assert st == 400, f"Expected 400 for bad patch {bad_patch}, got {st}"
@@ -1699,6 +1705,83 @@ def _test_catch_me_up_v2_1() -> None:
             cfg_p.write_text(json.dumps({"recap_window_min": raw_val}), encoding="utf-8")
             loaded = gui_config.load_config(cfg_p)
             assert loaded.recap_window_min == expected, f"Expected {expected} for {raw_val!r}, got {loaded.recap_window_min}"
+
+
+def _test_keyword_watch_v2_1() -> None:
+    import tempfile
+    import gui_config
+    import text_format
+
+    # 1. Parsing: comments, commas, newlines, whitespace collapse, case-dedupe preserving canonical casing
+    raw_terms = "# Watched terms\n@Brandonr91, $NVDA, NVIDIA\nnvidia, C++, AI, Parakeet ASR\n"
+    terms = text_format.parse_keyword_watch_terms(raw_terms)
+    assert terms == ["@Brandonr91", "$NVDA", "NVIDIA", "C++", "AI", "Parakeet ASR"], f"Unexpected terms: {terms}"
+
+    # 2. Smart word & symbol boundaries + body_only speaker-prefix exclusion
+    matcher = text_format.compile_keyword_watch(raw_terms + "Rachel\n")
+    assert len(matcher) == 7
+    # Speaker prefix "Rachel:" must NOT self-trigger "Rachel"; "rain" must NOT trigger "AI"; "@Brandonr9123" must NOT trigger "@Brandonr91"
+    no_hits, no_spans = matcher.find_matches("[12:00:00] Rachel: Heavy rain outside for @Brandonr9123.", body_only=True)
+    assert no_hits == [] and no_spans == [], f"Unexpected false-positive hits: {no_hits}"
+
+    line_hit = "[12:00:05] Bob: Hey @Brandonr91 and Rachel, check $NVDA, C++!, and AI on Parakeet ASR."
+    hits, spans = matcher.find_matches(line_hit, body_only=True)
+    assert hits == ["@Brandonr91", "Rachel", "$NVDA", "C++", "AI", "Parakeet ASR"], f"Unexpected hits: {hits}"
+    assert [line_hit[s:e] for s, e in spans] == ["@Brandonr91", "Rachel", "$NVDA", "C++", "AI", "Parakeet ASR"]
+
+    # Cross-boundary prefix-shadowing regression ("C, C++", "C++, C++20", Unicode Hebrew/accented words)
+    shadow_m = text_format.compile_keyword_watch("C, C++, C++20, AI, AI?, AI? Yes, שלום, café")
+    sh1, sp1 = shadow_m.find_matches("[12:00:06] LongSpeakerHandleName_38Chars_Test: I write C++20 and C++ and C code, AI? Yes, שלום at café!", body_only=True)
+    assert sh1 == ["C++20", "C++", "C", "AI? Yes", "שלום", "café"], f"Prefix shadowing regression: {sh1}"
+    assert len(sp1) == 6
+    # Verify non-ASCII whole-word boundary ("שלום" does not match inside "שלוםרב", "C" does not match "Cat")
+    sh_no, _ = shadow_m.find_matches("[12:00:07] Alice: Saw a Cat and שלוםרב and cafés.", body_only=True)
+    assert sh_no == [], f"Expected zero partial-word hits, got {sh_no}"
+
+    # 3. 60-keyword prefix-trie latency benchmark (< 0.05 ms/call CI ceiling; typically < 0.008 ms locally)
+    many_raw = "\n".join([f"keyword_topic_{i}" for i in range(55)] + ["@Brandonr91", "$NVDA", "NVIDIA", "Parakeet", "Cohere"])
+    many_matcher = text_format.compile_keyword_watch(many_raw)
+    assert len(many_matcher) == 60
+    bench_line = "[21:15:42] Speaker 1: Yesterday we compared Parakeet latency against other models while watching $NVDA."
+    t0 = time.perf_counter()
+    for _ in range(400):
+        b_hits, _ = many_matcher.find_matches(bench_line, body_only=True)
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 400.0
+    assert b_hits == ["Parakeet", "$NVDA"] and avg_ms < 0.05, f"KeywordWatchMatcher too slow: {avg_ms:.4f} ms/call"
+
+    # 4. Zero-spam Pass 1 -> Pass 2 turn dedupe + per-keyword monotonic cooldown
+    tracker = text_format.KeywordAlertTracker()
+    # Turn 10 Pass 1 hears "NVIDIA"
+    t1 = tracker.check_turn(10, "[12:01:00] Alice: Buying NVIDIA today.", matcher=matcher, cooldown_s=30.0, now=100.0)
+    assert t1 == ["NVIDIA"]
+    # Turn 10 Pass 2 polishes punctuation -> same keyword "NVIDIA" suppressed, newly refined "$NVDA" fires!
+    t1_p2 = tracker.check_turn(
+        10,
+        "[12:01:00] Alice: Buying NVIDIA ($NVDA) today!",
+        matcher=matcher,
+        cooldown_s=30.0,
+        now=100.2,
+    )
+    assert t1_p2 == ["$NVDA"], f"Expected only newly uncovered keyword on Pass 2, got {t1_p2}"
+    # Turn 11 10s later (< 30s cooldown) repeats "NVIDIA" -> suppressed by cooldown
+    t2 = tracker.check_turn(11, "[12:01:10] Bob: NVIDIA looks strong.", matcher=matcher, cooldown_s=30.0, now=110.0)
+    assert t2 == []
+    # Turn 12 31s after first alert -> fires again
+    t3 = tracker.check_turn(12, "[12:01:31] Bob: NVIDIA breaking out.", matcher=matcher, cooldown_s=30.0, now=131.0)
+    assert t3 == ["NVIDIA"]
+    tracker.reset()
+    t4 = tracker.check_turn(10, "[12:02:00] Alice: Buying NVIDIA again.", matcher=matcher, cooldown_s=30.0, now=132.0)
+    assert t4 == ["NVIDIA"]
+
+    # 5. Single tray.showMessage call-site invariant in overlay_app.py + load_config() clamping
+    ov_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+    assert ov_src.count("self.tray.showMessage(") == 1, "overlay_app.py must route all tray alerts through _notify_tray()"
+    with tempfile.TemporaryDirectory() as td:
+        for raw_val, expected in ((True, 30), (1, 5), (999, 300), ("bad", 30)):
+            cfg_p = Path(td) / "cfg_kw_test.json"
+            cfg_p.write_text(json.dumps({"keyword_watch_cooldown_s": raw_val}), encoding="utf-8")
+            loaded = gui_config.load_config(cfg_p)
+            assert loaded.keyword_watch_cooldown_s == expected, f"Expected {expected} for {raw_val!r}, got {loaded.keyword_watch_cooldown_s}"
 
 
 def stage_5_audit_stamps() -> None:

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
+import { compileKeywordWatch, matchLogLineKeywords } from "../lib/keywordWatch";
 import { downloadQuoteCardPng, formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteCard";
 import type { SpeakerInfo, TranscriptItem } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
@@ -13,6 +14,8 @@ interface VirtualLogProps {
   replayBufferSeconds: number;
   recapWindowMin: number;
   recapRunning: boolean;
+  keywordWatchEnabled: boolean;
+  keywordWatchTerms: string;
   boundFilename: string;
   hasUnsaved: boolean;
   speakers: SpeakerInfo[];
@@ -39,8 +42,8 @@ function fnv1a32(str: string): string {
   return (h >>> 0).toString(36);
 }
 
-function rowMeasureKey(item: TranscriptItem): string {
-  return `${item.index}:${item.line.length}:${item.spans.length}:${fnv1a32(item.line)}`;
+function rowMeasureKey(item: TranscriptItem, kwSig: string): string {
+  return `${item.index}:${item.line.length}:${item.spans.length}:${kwSig}:${fnv1a32(item.line)}`;
 }
 
 function estimateRowHeight(lineLen: number, viewportWidth: number): number {
@@ -68,11 +71,12 @@ function findRowAtOffset(offsets: Float64Array, targetY: number, count: number):
 function renderHighlightedLine(
   line: string,
   spans: [number, number][],
+  kwSpans: [number, number][],
   isActiveRow: boolean,
   speakerColors: Map<string, string>
 ): React.ReactNode {
   const tsMatch = /^(\[\d{2}:\d{2}:\d{2}\]\s*)([^:]{1,48}:\s*)?(.*)$/.exec(line);
-  if (!spans.length && tsMatch) {
+  if (!spans.length && !kwSpans.length && tsMatch) {
     const [, ts, sp, body] = tsMatch;
     const spName = sp ? sp.replace(/:\s*$/, "") : "";
     const color = spName ? speakerColors.get(spName) : undefined;
@@ -89,24 +93,65 @@ function renderHighlightedLine(
     );
   }
 
+  const tagged: { start: number; end: number; kind: "search" | "kw"; searchIdx: number }[] = [];
+  spans.forEach(([s, e], idx) => {
+    tagged.push({ start: s, end: e, kind: "search", searchIdx: idx });
+  });
+  for (const [ks, ke] of kwSpans) {
+    const overlapsSearch = spans.some(([ss, se]) => !(ke <= ss || ks >= se));
+    if (!overlapsSearch) {
+      tagged.push({ start: ks, end: ke, kind: "kw", searchIdx: -1 });
+    }
+  }
+  tagged.sort((a, b) => a.start - b.start || a.end - b.end);
+
   const parts: React.ReactNode[] = [];
   let cursor = 0;
-  spans.forEach(([start, end], idx) => {
-    const s = Math.max(cursor, Math.min(line.length, start));
-    const e = Math.max(s, Math.min(line.length, end));
+  if (tsMatch) {
+    const [, ts, sp] = tsMatch;
+    const prefixLen = ts.length + (sp ? sp.length : 0);
+    if (tagged.length > 0 && tagged[0].start >= prefixLen) {
+      const spName = sp ? sp.replace(/:\s*$/, "") : "";
+      const color = spName ? speakerColors.get(spName) : undefined;
+      parts.push(
+        <span key="p-ts" className="log-ts tabular">
+          {ts}
+        </span>
+      );
+      if (sp) {
+        parts.push(
+          <span key="p-sp" className="log-sp" style={color ? { color } : undefined}>
+            {sp}
+          </span>
+        );
+      }
+      cursor = prefixLen;
+    }
+  }
+  tagged.forEach((seg, idx) => {
+    const s = Math.max(cursor, Math.min(line.length, seg.start));
+    const e = Math.max(s, Math.min(line.length, seg.end));
     if (s > cursor) {
       parts.push(line.slice(cursor, s));
     }
     if (e > s) {
-      parts.push(
-        <mark
-          key={`m-${idx}`}
-          className="log-mark"
-          data-active={isActiveRow && idx === 0 ? "true" : "false"}
-        >
-          {line.slice(s, e)}
-        </mark>
-      );
+      if (seg.kind === "search") {
+        parts.push(
+          <mark
+            key={`m-${idx}`}
+            className="log-mark"
+            data-active={isActiveRow && seg.searchIdx === 0 ? "true" : "false"}
+          >
+            {line.slice(s, e)}
+          </mark>
+        );
+      } else {
+        parts.push(
+          <mark key={`kw-${idx}`} className="log-kw-mark">
+            {line.slice(s, e)}
+          </mark>
+        );
+      }
     }
     cursor = e;
   });
@@ -125,6 +170,8 @@ export function VirtualLog({
   replayBufferSeconds,
   recapWindowMin,
   recapRunning,
+  keywordWatchEnabled,
+  keywordWatchTerms,
   boundFilename,
   hasUnsaved,
   speakers,
@@ -211,6 +258,17 @@ export function VirtualLog({
     }
     return m;
   }, [speakers]);
+
+  const compiledKw = useMemo(
+    () => (keywordWatchEnabled ? compileKeywordWatch(keywordWatchTerms) : null),
+    [keywordWatchEnabled, keywordWatchTerms]
+  );
+  const kwSig = useMemo(() => (compiledKw ? fnv1a32(compiledKw.key) : "0"), [compiledKw]);
+
+  useEffect(() => {
+    measuredHeightsRef.current.clear();
+    setMeasureTick((t) => t + 1);
+  }, [kwSig]);
 
   const fetchWindow = useCallback(
     async (focusEntryIndex?: number) => {
@@ -357,11 +415,11 @@ export function VirtualLog({
     const cache = measuredHeightsRef.current;
     for (let i = 0; i < n; i += 1) {
       const it = items[i];
-      const h = cache.get(rowMeasureKey(it)) ?? estimateRowHeight(it.line.length, viewportWidth);
+      const h = cache.get(rowMeasureKey(it, kwSig)) ?? estimateRowHeight(it.line.length, viewportWidth);
       arr[i + 1] = arr[i] + h;
     }
     return { offsets: arr, totalHeight: arr[n] || 0 };
-  }, [items, measureTick, viewportWidth]);
+  }, [items, kwSig, measureTick, viewportWidth]);
 
   const scrollToEntryIndex = useCallback(
     (entryIndex: number): boolean => {
@@ -713,16 +771,32 @@ export function VirtualLog({
                 const isActive = item.index === activeEntryIdx;
                 const parsedRow = parseTranscriptLine(item.line);
                 const rowColor = parsedRow.speaker ? speakerColorMap.get(parsedRow.speaker) : undefined;
+                const kwHit = matchLogLineKeywords(item.line, compiledKw);
                 return (
                   <div
                     key={item.index}
-                    data-row-key={rowMeasureKey(item)}
+                    data-row-key={rowMeasureKey(item, kwSig)}
                     data-row-pos={startIdx + offset}
                     data-entry-index={item.index}
                     className="virtual-row"
                     data-active={isActive ? "true" : "false"}
+                    data-kw-match={kwHit.terms.length > 0 ? "true" : "false"}
                   >
-                    {renderHighlightedLine(item.line, item.spans, isActive, speakerColorMap)}
+                    {renderHighlightedLine(
+                      item.line,
+                      item.spans,
+                      kwHit.spans,
+                      isActive,
+                      speakerColorMap
+                    )}
+                    {kwHit.terms.length > 0 ? (
+                      <span
+                        className="log-kw-badge"
+                        title={`Matched watched keyword: ${kwHit.terms.join(", ")}`}
+                      >
+                        {kwHit.terms.join(", ")}
+                      </span>
+                    ) : null}
                     <div className="row-quote-actions">
                       <button
                         className="row-quote-btn"

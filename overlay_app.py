@@ -91,7 +91,17 @@ from settings_window import (
 )
 from speaker_id import SpeakerDiarizer, speaker_color
 from telemetry import TelemetryLogger
-from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
+from text_format import (
+    CaptionBuffer,
+    DisplayLine,
+    KeywordAlertTracker,
+    KeywordWatchMatcher,
+    TranscriptLogger,
+    apply_custom_vocab,
+    compile_keyword_watch,
+    extract_log_speaker,
+    format_polished_words,
+)
 from transcript_analyzer import (
     AnalysisOptions,
     run_catch_me_up,
@@ -1748,6 +1758,7 @@ class QtBridgeAdapter(QObject):
                             if c.settings_win and c.settings_win.isVisible():
                                 c.settings_win.sync_transcript_view()
                             c._publish_transcript_event("append")
+                            c._check_keyword_watch_turn(idx, line, body_only=True)
                 setattr(cfg, k, v)
                 if k in ("device", "provider", "speaker_model", "refiner_model", "refiner_precision", "refiner_enabled", "speaker_id_enabled"):
                     need_switch = True
@@ -1911,6 +1922,10 @@ class OverlayApp(QObject):
         self.cfg = load_config()
         self.buffer = CaptionBuffer()
         self.transcript = TranscriptLogger(TRANSCRIPTS_DIR)
+        self._kw_enabled_cached: bool = bool(self.cfg.keyword_watch_enabled)
+        self._kw_raw_cached: str = self.cfg.keyword_watch_terms
+        self._kw_matcher: KeywordWatchMatcher = compile_keyword_watch(self._kw_raw_cached)
+        self._kw_tracker = KeywordAlertTracker()
         self.diarizer = SpeakerDiarizer(
             threshold=self.cfg.speaker_threshold,
             max_speakers=self.cfg.speaker_max_count,
@@ -2636,6 +2651,7 @@ class OverlayApp(QObject):
 
     def clear_transcript(self) -> None:
         self.transcript.clear()
+        self._kw_tracker.reset()
         self._turn_spans.clear()
         self._turn_start_seq = self.buffer.current_seq()
         if self.settings_win:
@@ -2649,9 +2665,45 @@ class OverlayApp(QObject):
             or self.diarizer.is_loaded
         )
 
+    def _flush_trailing_before_stop(self) -> None:
+        """Flush any unfinalized tail utterance and evaluate Keyword Watch before clearing buffer."""
+        prev_start_seq = self._turn_start_seq
+        end_seq = self.buffer.current_seq()
+        if self.cfg.transcript_logging_enabled:
+            flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+            self.transcript.flush_disk_sync()
+            if flushed is not None:
+                idx, line = flushed
+                self._turn_start_seq = end_seq
+                if idx >= 0 and line:
+                    if self.settings_win and self.settings_win.isVisible():
+                        self.settings_win.sync_transcript_view()
+                    self._publish_transcript_event("append")
+                    self._check_keyword_watch_turn(idx, line, body_only=True)
+        else:
+            flushed = self.transcript.force_flush(self.cfg, logging_enabled=False)
+            if flushed is not None:
+                idx, _ = flushed
+                self._turn_start_seq = end_seq
+                if self.cfg.keyword_watch_enabled:
+                    eph_txt = self.buffer.span_text(prev_start_seq, end_seq, self.cfg)
+                    if eph_txt:
+                        sp_lbl = (
+                            self.diarizer.display_name(self.diarizer.current_speaker_id)
+                            if self.diarizer.current_speaker_id
+                            else ""
+                        )
+                        self._check_keyword_watch_turn(
+                            idx,
+                            eph_txt,
+                            fallback_speaker=sp_lbl,
+                            body_only=False,
+                        )
+
     def unload_gpu_models(self) -> None:
         """Release all loaded ONNX models from GPU VRAM while paused."""
         if self.worker.running:
+            self._flush_trailing_before_stop()
             self.worker.stop()
             self.buffer.clear()
             self._set_overlay_lines([])
@@ -2678,6 +2730,7 @@ class OverlayApp(QObject):
                     if self.settings_win and self.settings_win.isVisible():
                         self.settings_win.sync_transcript_view()
                     self._publish_transcript_event("append")
+                    self._check_keyword_watch_turn(idx, line, body_only=True)
             self.cfg.transcript_logging_enabled = False
             save_config(self.cfg)
             self._publish_config()
@@ -2780,15 +2833,7 @@ class OverlayApp(QObject):
         """Pause cleanly after prolonged continuous silence, optionally releasing GPU VRAM."""
         if self.worker.running or (session_gen and session_gen != self.worker.session_gen):
             return
-        if self.cfg.transcript_logging_enabled:
-            flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
-            self.transcript.flush_disk_sync()
-            if flushed is not None:
-                idx, line = flushed
-                if idx >= 0 and line:
-                    if self.settings_win and self.settings_win.isVisible():
-                        self.settings_win.sync_transcript_view()
-                    self._publish_transcript_event("append")
+        self._flush_trailing_before_stop()
         self.worker.stop(emit_state=False)
         self.buffer.clear()
         self._set_overlay_lines([])
@@ -2839,15 +2884,7 @@ class OverlayApp(QObject):
 
     def toggle_live(self) -> None:
         if self.worker.running:
-            if self.cfg.transcript_logging_enabled:
-                flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
-                self.transcript.flush_disk_sync()
-                if flushed is not None:
-                    idx, line = flushed
-                    if idx >= 0 and line:
-                        if self.settings_win and self.settings_win.isVisible():
-                            self.settings_win.sync_transcript_view()
-                        self._publish_transcript_event("append")
+            self._flush_trailing_before_stop()
             self.worker.stop()
             self.buffer.clear()
             self._set_overlay_lines([])
@@ -2979,6 +3016,7 @@ class OverlayApp(QObject):
             enabled=bool(self.cfg.replay_buffer_enabled),
             seconds=int(self.cfg.replay_buffer_seconds),
         )
+        self._sync_keyword_watch()
         self.overlay.apply_config()
         self._render_buffer()
         self._sync_menus()
@@ -3035,6 +3073,75 @@ class OverlayApp(QObject):
             if need_sp:
                 self.diarizer.submit_utterance(entry_idx, audio)
 
+    def get_keyword_matcher(self) -> KeywordWatchMatcher:
+        if not self.cfg.keyword_watch_enabled:
+            return compile_keyword_watch("")
+        if self.cfg.keyword_watch_terms != self._kw_raw_cached:
+            self._kw_raw_cached = self.cfg.keyword_watch_terms
+            self._kw_matcher = compile_keyword_watch(self._kw_raw_cached)
+        return self._kw_matcher
+
+    def _sync_keyword_watch(self) -> None:
+        changed = False
+        cur_en = bool(self.cfg.keyword_watch_enabled)
+        if cur_en != self._kw_enabled_cached:
+            self._kw_enabled_cached = cur_en
+            changed = True
+        if self.cfg.keyword_watch_terms != self._kw_raw_cached:
+            self._kw_raw_cached = self.cfg.keyword_watch_terms
+            self._kw_matcher = compile_keyword_watch(self._kw_raw_cached)
+            changed = True
+        if changed and self.settings_win and self.settings_win.isVisible():
+            self.settings_win.schedule_transcript_sync()
+
+    def _check_keyword_watch_turn(
+        self,
+        entry_idx: int,
+        line: str,
+        *,
+        now: float | None = None,
+        fallback_speaker: str = "",
+        body_only: bool = True,
+    ) -> None:
+        if not self.cfg.keyword_watch_enabled or not line:
+            return
+        matcher = self.get_keyword_matcher()
+        if not matcher:
+            return
+        t_now = time.monotonic() if now is None else float(now)
+        hits = self._kw_tracker.check_turn(
+            entry_idx,
+            line,
+            matcher=matcher,
+            cooldown_s=float(self.cfg.keyword_watch_cooldown_s),
+            now=t_now,
+            body_only=body_only,
+        )
+        if not hits:
+            return
+        if body_only:
+            full_line = line
+            stamp = line[1:9] if (len(line) >= 10 and line[0] == "[" and line[9] == "]") else ""
+            sp_name = extract_log_speaker(line) or fallback_speaker
+        else:
+            stamp = datetime.now().strftime("%H:%M:%S")
+            sp_name = fallback_speaker
+            prefix = f"{sp_name}: " if sp_name else ""
+            full_line = f"[{stamp}] {prefix}{line}"
+        if self.cfg.keyword_watch_notify_tray:
+            short_line = full_line if len(full_line) <= 160 else (full_line[:157] + "...")
+            self._notify_tray(f"Keyword match ({', '.join(hits)}): {short_line}", ms=4000)
+        self.web_bridge.publish(
+            "keyword_alert",
+            {
+                "entry_index": int(entry_idx),
+                "keywords": hits,
+                "line": full_line,
+                "stamp": stamp,
+                "speaker": sp_name,
+            },
+        )
+
     def _on_caption(self, committed: list[str], pending: str, speaker_id: str) -> None:
         now = time.monotonic()
         accepted = self.buffer.add(committed, pending, self.cfg, now=now, speaker_id=speaker_id)
@@ -3050,9 +3157,10 @@ class OverlayApp(QObject):
                 logging_enabled=logging_on,
             )
             if finalized:
+                prev_start_seq = self._turn_start_seq
                 end_seq = self.buffer.current_seq()
                 last_idx = finalized[-1][0]
-                self._turn_spans[last_idx] = (self._turn_start_seq, end_seq, speaker_id)
+                self._turn_spans[last_idx] = (prev_start_seq, end_seq, speaker_id)
                 if len(self._turn_spans) > 8:
                     oldest = next(iter(self._turn_spans))
                     self._turn_spans.pop(oldest, None)
@@ -3062,6 +3170,25 @@ class OverlayApp(QObject):
                     if self.settings_win and self.settings_win.isVisible():
                         self.settings_win.schedule_transcript_sync()
                     self._publish_transcript_event("append")
+                    for f_idx, f_line in finalized:
+                        if f_idx >= 0 and f_line:
+                            self._check_keyword_watch_turn(
+                                f_idx,
+                                f_line,
+                                now=now,
+                                fallback_speaker=sp_label,
+                                body_only=True,
+                            )
+                elif self.cfg.keyword_watch_enabled and last_idx < 0:
+                    eph_txt = self.buffer.span_text(prev_start_seq, end_seq, self.cfg)
+                    if eph_txt:
+                        self._check_keyword_watch_turn(
+                            last_idx,
+                            eph_txt,
+                            now=now,
+                            fallback_speaker=sp_label,
+                            body_only=False,
+                        )
                 self._maybe_submit_refine(last_idx)
 
     def _on_transcript_refined(self, entry_idx: int, polished_text: str) -> None:
@@ -3070,6 +3197,24 @@ class OverlayApp(QObject):
             if self.settings_win and self.settings_win.isVisible():
                 self.settings_win.schedule_transcript_sync()
             self._publish_transcript_event("update")
+            self._check_keyword_watch_turn(entry_idx, updated, body_only=True)
+        elif entry_idx < 0 and self.cfg.keyword_watch_enabled and polished_text:
+            sp_lbl = ""
+            if entry_idx in self._turn_spans and self._turn_spans[entry_idx][2]:
+                sp_lbl = self.diarizer.display_name(self._turn_spans[entry_idx][2])
+            words_fmt = format_polished_words(polished_text, self.cfg)
+            norm_txt = (
+                apply_custom_vocab(" ".join(words_fmt), self.transcript._get_vocab(self.cfg))
+                if words_fmt
+                else ""
+            )
+            if norm_txt:
+                self._check_keyword_watch_turn(
+                    entry_idx,
+                    norm_txt,
+                    fallback_speaker=sp_lbl,
+                    body_only=False,
+                )
         if self.cfg.overlay_polish_enabled and entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
@@ -3118,11 +3263,6 @@ class OverlayApp(QObject):
 
     def _on_tick(self) -> None:
         now = time.monotonic()
-        if (self.buffer.items or self.buffer.pending) and (
-            now - self.buffer.last_activity > self.cfg.clear_after_s
-        ):
-            self.buffer.clear()
-            self._set_overlay_lines([])
         flushed = self.transcript.flush_if_quiet(
             now=now,
             cfg=self.cfg,
@@ -3130,8 +3270,9 @@ class OverlayApp(QObject):
         )
         if flushed is not None:
             idx, line = flushed
+            prev_start_seq = self._turn_start_seq
             end_seq = self.buffer.current_seq()
-            self._turn_spans[idx] = (self._turn_start_seq, end_seq, self.diarizer.current_speaker_id)
+            self._turn_spans[idx] = (prev_start_seq, end_seq, self.diarizer.current_speaker_id)
             if len(self._turn_spans) > 8:
                 oldest = next(iter(self._turn_spans))
                 self._turn_spans.pop(oldest, None)
@@ -3140,7 +3281,28 @@ class OverlayApp(QObject):
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
                 self._publish_transcript_event("append")
+                self._check_keyword_watch_turn(idx, line, now=now, body_only=True)
+            elif idx < 0 and self.cfg.keyword_watch_enabled:
+                eph_txt = self.buffer.span_text(prev_start_seq, end_seq, self.cfg)
+                if eph_txt:
+                    sp_lbl = (
+                        self.diarizer.display_name(self.diarizer.current_speaker_id)
+                        if self.diarizer.current_speaker_id
+                        else ""
+                    )
+                    self._check_keyword_watch_turn(
+                        idx,
+                        eph_txt,
+                        now=now,
+                        fallback_speaker=sp_lbl,
+                        body_only=False,
+                    )
             self._maybe_submit_refine(idx, keep_tail_s=0.0)
+        if (self.buffer.items or self.buffer.pending) and (
+            now - self.buffer.last_activity > self.cfg.clear_after_s
+        ):
+            self.buffer.clear()
+            self._set_overlay_lines([])
 
     def _on_state(self, state: str, detail: str, reason: str = "") -> None:
         self.last_state = state

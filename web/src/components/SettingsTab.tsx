@@ -1,4 +1,9 @@
 import React, { useEffect, useState } from "react";
+import {
+  getBrowserKeywordNotifyPref,
+  parseKeywordWatchTerms,
+  setBrowserKeywordNotifyPref,
+} from "../lib/keywordWatch";
 import type { OverlayConfig, UiMode, VocabPackMeta } from "../types";
 
 interface SettingsTabProps {
@@ -14,6 +19,17 @@ interface SettingsTabProps {
   onOpenWizard: () => void;
   onDisconnect: () => void;
 }
+
+const REFINER_PRECISION_SPEC: Record<
+  string,
+  { allowed: ("fp32" | "q4f16" | "int8")[]; defaultPrec: "fp32" | "q4f16" | "int8" }
+> = {
+  "cohere-2b": { allowed: ["q4f16", "fp32"], defaultPrec: "q4f16" },
+  "cohere-nano": { allowed: ["fp32", "q4f16"], defaultPrec: "fp32" },
+  "tdt-v3": { allowed: ["fp32", "int8"], defaultPrec: "fp32" },
+  "tdt-v2": { allowed: ["fp32", "int8"], defaultPrec: "fp32" },
+  "canary-1b": { allowed: ["fp32"], defaultPrec: "fp32" },
+};
 
 export function SettingsTab({
   config,
@@ -31,6 +47,13 @@ export function SettingsTab({
   const [selectedLook, setSelectedLook] = useState(lookPresets[0] || "OLED Soft White");
   const [selectedModel, setSelectedModel] = useState(config.model_preset);
   const [vocabDraft, setVocabDraft] = useState(config.custom_vocab);
+  const [kwDraft, setKwDraft] = useState(config.keyword_watch_terms || "");
+  const [browserKwNotify, setBrowserKwNotify] = useState<boolean>(() =>
+    getBrowserKeywordNotifyPref()
+  );
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported"
+  );
 
   useEffect(() => {
     setSelectedModel(config.model_preset);
@@ -39,6 +62,36 @@ export function SettingsTab({
   useEffect(() => {
     setVocabDraft(config.custom_vocab);
   }, [config.custom_vocab]);
+
+  useEffect(() => {
+    setKwDraft(config.keyword_watch_terms || "");
+  }, [config.keyword_watch_terms]);
+
+  const handleToggleBrowserKwNotify = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    const isCurrentlyActive = browserKwNotify && Notification.permission === "granted";
+    if (!isCurrentlyActive) {
+      let perm = Notification.permission;
+      if (perm === "default") {
+        try {
+          perm = await Notification.requestPermission();
+        } catch {
+          perm = Notification.permission;
+        }
+      }
+      setNotifPerm(perm);
+      if (perm === "granted") {
+        setBrowserKeywordNotifyPref(true);
+        setBrowserKwNotify(true);
+      } else {
+        setBrowserKeywordNotifyPref(false);
+        setBrowserKwNotify(false);
+      }
+    } else {
+      setBrowserKeywordNotifyPref(false);
+      setBrowserKwNotify(false);
+    }
+  };
 
   const toggleVocabPack = (packId: string) => {
     const cur = new Set(config.enabled_vocab_packs);
@@ -321,6 +374,123 @@ export function SettingsTab({
 
         <div className="setting-row">
           <div className="setting-meta">
+            <span className="setting-label">Engine compute provider</span>
+            <span className="setting-sub">
+              Pass 1 streaming Parakeet 0.6B (FP32 ONNX) and speaker/refiner execution target
+            </span>
+          </div>
+          <div className="segmented" role="group" aria-label="Engine compute provider">
+            {(
+              [
+                ["cuda", "GPU (CUDA)"],
+                ["cpu", "CPU"],
+              ] as ["cuda" | "cpu", string][]
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={config.provider === val}
+                onClick={() => onPatchConfig({ provider: val })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="set-step-chunks">
+              Streaming step latency and lookahead
+            </label>
+            <span className="setting-sub">
+              Lower step and lookahead cut live caption delay; higher values stabilize noisy audio
+            </span>
+          </div>
+          <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
+            <select
+              id="set-step-chunks"
+              className="select"
+              aria-label="GPU step latency"
+              style={{ width: 170 }}
+              value={config.step_chunks}
+              onChange={(e) =>
+                onPatchConfig({
+                  step_chunks: [1, 2, 3].includes(Number(e.target.value))
+                    ? Number(e.target.value)
+                    : 1,
+                })
+              }
+            >
+              <option value={1}>80 ms Ultra-Fast</option>
+              <option value={2}>160 ms Fast</option>
+              <option value={3}>240 ms Balanced</option>
+            </select>
+            <div className="segmented" role="group" aria-label="Model lookahead">
+              {(
+                [
+                  [8, "80 ms lookahead"],
+                  [16, "160 ms lookahead"],
+                ] as [number, string][]
+              ).map(([rf, label]) => {
+                const activeRf = config.right_frames < 12 ? 8 : 16;
+                return (
+                  <button
+                    key={rf}
+                    type="button"
+                    aria-pressed={activeRf === rf}
+                    onClick={() => onPatchConfig({ right_frames: rf })}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">WASAPI capture block and auto-gain (AGC)</span>
+            <span className="setting-sub">
+              Native 10 ms capture block recommended; AGC lifts quiet X Spaces and YouTube voices
+            </span>
+          </div>
+          <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
+            <div className="segmented" role="group" aria-label="WASAPI capture block size">
+              {(
+                [
+                  [5, "5 ms"],
+                  [10, "10 ms"],
+                  [25, "25 ms"],
+                ] as [number, string][]
+              ).map(([ms, label]) => (
+                <button
+                  key={ms}
+                  type="button"
+                  aria-pressed={config.capture_block_ms === ms}
+                  onClick={() => onPatchConfig({ capture_block_ms: ms })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Enable audio auto-gain leveler"
+              aria-checked={config.use_agc}
+              className="switch-btn"
+              title="Audio Auto-Gain Leveler (AGC)"
+              onClick={() => onPatchConfig({ use_agc: !config.use_agc })}
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
             <span className="setting-label">2nd-pass GPU refiner</span>
             <span className="setting-sub">
               Polishes finished sentences asynchronously without blocking live captions
@@ -333,6 +503,101 @@ export function SettingsTab({
             aria-checked={config.refiner_enabled}
             className="switch-btn"
             onClick={() => onPatchConfig({ refiner_enabled: !config.refiner_enabled })}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="set-refiner-model">
+              Refiner model and quantization
+            </label>
+            <span className="setting-sub">
+              Cohere supports Q4F16/FP32; Parakeet TDT supports FP32/INT8; Canary 1B uses FP32
+            </span>
+          </div>
+          <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
+            <select
+              id="set-refiner-model"
+              className="select"
+              style={{ width: 205 }}
+              disabled={!config.refiner_enabled}
+              value={config.refiner_model}
+              onChange={(e) => {
+                const nextModel = e.target.value;
+                const spec = REFINER_PRECISION_SPEC[nextModel] || {
+                  allowed: ["fp32", "q4f16", "int8"],
+                  defaultPrec: "fp32",
+                };
+                const curPrec = config.refiner_precision as "fp32" | "q4f16" | "int8";
+                if (spec.allowed.includes(curPrec)) {
+                  onPatchConfig({ refiner_model: nextModel });
+                } else {
+                  onPatchConfig({
+                    refiner_model: nextModel,
+                    refiner_precision: spec.defaultPrec,
+                  });
+                }
+              }}
+            >
+              <option value="cohere-2b">Cohere 2B (Multi)</option>
+              <option value="cohere-nano">Cohere Nano (Multi)</option>
+              <option value="tdt-v3">Parakeet TDT v3 (0.6B Multi)</option>
+              <option value="tdt-v2">Parakeet TDT v2 (0.6B EN)</option>
+              <option value="canary-1b">Canary 1B v2 (Multi)</option>
+            </select>
+            <div className="segmented" role="group" aria-label="Refiner quantization">
+              {(
+                [
+                  ["fp32", "FP32"],
+                  ["q4f16", "Q4F16"],
+                  ["int8", "INT8"],
+                ] as ["fp32" | "q4f16" | "int8", string][]
+              ).map(([prec, label]) => {
+                const spec = REFINER_PRECISION_SPEC[config.refiner_model] || {
+                  allowed: ["fp32", "q4f16", "int8"],
+                  defaultPrec: "fp32",
+                };
+                const supported = spec.allowed.includes(prec);
+                return (
+                  <button
+                    key={prec}
+                    type="button"
+                    disabled={!config.refiner_enabled || !supported}
+                    aria-pressed={config.refiner_precision === prec}
+                    title={
+                      supported
+                        ? `Use ${label} precision for ${config.refiner_model}`
+                        : `${label} quantization is not available for ${config.refiner_model}`
+                    }
+                    onClick={() => onPatchConfig({ refiner_precision: prec })}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Retroactive overlay polish</span>
+            <span className="setting-sub">
+              Updates finished sentences live on the desktop overlay and web caption card
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Enable retroactive overlay polish"
+            aria-checked={config.overlay_polish_enabled}
+            disabled={!config.refiner_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({ overlay_polish_enabled: !config.overlay_polish_enabled })
+            }
           >
             <span className="switch-thumb" />
           </button>
@@ -465,6 +730,158 @@ export function SettingsTab({
       </div>
 
       <div className="section-block">
+        <h3 className="section-title">Speaker detection tuning</h3>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Enable local speaker ID</span>
+            <span className="setting-sub">
+              Identifies voices locally with ReDimNet2-B6, ResNet293-LM, or CAM++
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Enable local speaker ID"
+            aria-checked={config.speaker_id_enabled}
+            className="switch-btn"
+            onClick={() => onPatchConfig({ speaker_id_enabled: !config.speaker_id_enabled })}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="sp-model-sel">
+              Speaker embedding model
+            </label>
+          </div>
+          <div className="setting-ctrl setting-ctrl-wide">
+            <select
+              id="sp-model-sel"
+              className="select"
+              disabled={!config.speaker_id_enabled}
+              value={config.speaker_model}
+              onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
+            >
+              <option value="redimnet2_b6">ReDimNet2-B6 (GPU, best)</option>
+              <option value="resnet293">ResNet293-LM (GPU)</option>
+              <option value="campplus">CAM++ (CPU lightweight)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="sp-thresh">
+              Speaker match threshold
+            </label>
+            <span className="setting-sub">
+              Lower merges echoes more aggressively; higher separates similar voices
+            </span>
+          </div>
+          <div className="setting-ctrl setting-ctrl-wide">
+            <input
+              id="sp-thresh"
+              type="range"
+              min="0.35"
+              max="0.80"
+              step="0.01"
+              disabled={!config.speaker_id_enabled}
+              value={config.speaker_threshold}
+              onChange={(e) =>
+                onPatchConfig({ speaker_threshold: Number(e.target.value) })
+              }
+              style={{ flex: 1 }}
+            />
+            <span className="tabular" style={{ width: 42, textAlign: "right" }}>
+              {config.speaker_threshold.toFixed(2)}
+            </span>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="sp-max">
+              Maximum session speakers (2 to 50)
+            </label>
+          </div>
+          <div className="setting-ctrl">
+            <input
+              id="sp-max"
+              className="input tabular"
+              type="number"
+              min={2}
+              max={50}
+              style={{ width: 90 }}
+              disabled={!config.speaker_id_enabled}
+              value={config.speaker_max_count}
+              onChange={(e) => {
+                const n = Math.max(2, Math.min(50, Number(e.target.value) || 8));
+                onPatchConfig({ speaker_max_count: n });
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Silero VAD + overlap guard</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Silero VAD and overlap guard"
+            aria-checked={config.speaker_use_vad}
+            disabled={!config.speaker_id_enabled}
+            className="switch-btn"
+            onClick={() => onPatchConfig({ speaker_use_vad: !config.speaker_use_vad })}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Show speaker names on overlay</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Show speaker names on overlay"
+            aria-checked={config.speaker_show_on_overlay}
+            disabled={!config.speaker_id_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({ speaker_show_on_overlay: !config.speaker_show_on_overlay })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Color-code speakers</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Color-code speakers"
+            aria-checked={config.speaker_colors_enabled}
+            disabled={!config.speaker_id_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({ speaker_colors_enabled: !config.speaker_colors_enabled })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+      </div>
+
+      <div className="section-block">
         <h3 className="section-title">Community vocab packs and personal rules</h3>
         <div className="module-grid">
           {vocabPacks.map((pk) => {
@@ -506,6 +923,131 @@ export function SettingsTab({
               onClick={() => onPatchConfig({ custom_vocab: vocabDraft })}
             >
               Save personal vocab
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="section-block">
+        <h3 className="section-title">Keyword Watch and Mention Pings</h3>
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Enable live keyword watch</span>
+            <span className="setting-sub">
+              Highlights matching turns in Live Log and alerts on spoken trigger words (
+              {parseKeywordWatchTerms(kwDraft).length} active terms)
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Enable live keyword watch"
+            aria-checked={config.keyword_watch_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({
+                keyword_watch_enabled: !config.keyword_watch_enabled,
+              })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Desktop tray alert and per-keyword cooldown</span>
+            <span className="setting-sub">
+              Prevents duplicate pings across Pass 1 to Pass 2 polish and repeated mentions (5 to 300 s)
+            </span>
+          </div>
+          <div className="setting-ctrl">
+            <input
+              aria-label="Keyword cooldown seconds"
+              className="input tabular"
+              type="number"
+              min={5}
+              max={300}
+              style={{ width: 76 }}
+              disabled={!config.keyword_watch_enabled}
+              value={config.keyword_watch_cooldown_s}
+              onChange={(e) =>
+                onPatchConfig({
+                  keyword_watch_cooldown_s: Math.max(
+                    5,
+                    Math.min(300, Number(e.target.value) || 30)
+                  ),
+                })
+              }
+            />
+            <button
+              type="button"
+              role="switch"
+              aria-label="Desktop tray alert on keyword match"
+              aria-checked={config.keyword_watch_notify_tray}
+              disabled={!config.keyword_watch_enabled}
+              className="switch-btn"
+              onClick={() =>
+                onPatchConfig({
+                  keyword_watch_notify_tray: !config.keyword_watch_notify_tray,
+                })
+              }
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        </div>
+
+        {notifPerm !== "unsupported" ? (
+          <div className="setting-row">
+            <div className="setting-meta">
+              <span className="setting-label">Browser desktop notifications (opt-in)</span>
+              <span className="setting-sub">
+                {notifPerm === "denied"
+                  ? "Blocked by browser site permissions"
+                  : browserKwNotify && notifPerm === "granted"
+                    ? "Enabled for this browser when a watched keyword fires"
+                    : "Optional OS notification from this PWA tab when a keyword fires"}
+              </span>
+            </div>
+            <button
+              type="button"
+              className={browserKwNotify && notifPerm === "granted" ? "btn btn-primary" : "btn"}
+              disabled={notifPerm === "denied"}
+              onClick={() => void handleToggleBrowserKwNotify()}
+            >
+              {browserKwNotify && notifPerm === "granted" ? "Browser alerts ON" : "Enable browser alerts"}
+            </button>
+          </div>
+        ) : null}
+
+        <div style={{ marginTop: 12 }}>
+          <label className="field-label" htmlFor="set-kw-watch">
+            Watched keywords (comma or newline separated, # comments ignored)
+          </label>
+          <textarea
+            id="set-kw-watch"
+            className="textarea"
+            value={kwDraft}
+            onChange={(e) => setKwDraft(e.target.value)}
+            placeholder={"@handle, $NVDA, NVIDIA\nproject name"}
+          />
+          <div style={{ marginTop: 8 }}>
+            <button
+              className="btn btn-primary"
+              type="button"
+              disabled={kwDraft === (config.keyword_watch_terms || "")}
+              onClick={() =>
+                onPatchConfig({
+                  keyword_watch_terms: kwDraft,
+                  keyword_watch_enabled:
+                    parseKeywordWatchTerms(kwDraft).length > 0
+                      ? true
+                      : config.keyword_watch_enabled,
+                })
+              }
+            >
+              Save watched keywords
             </button>
           </div>
         </div>

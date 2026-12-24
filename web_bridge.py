@@ -212,6 +212,9 @@ _STRICT_ENUM_CONFIG: dict[str, frozenset[str]] = {
     "ui_mode": VALID_UI_MODES,
     "ui_theme": frozenset({"Dark", "OLED", "Light"}),
     "provider": frozenset({"cuda", "cpu"}),
+    "refiner_model": frozenset({"cohere-2b", "cohere-nano", "tdt-v2", "tdt-v3", "canary-1b"}),
+    "refiner_precision": frozenset({"fp32", "q4f16", "int8"}),
+    "speaker_model": frozenset({"redimnet2_b6", "resnet293", "campplus"}),
     "summary_provider": frozenset({"ollama", "lmstudio", "openai_compat"}),
     "align": frozenset({"left", "center", "right"}),
     "background": frozenset({"none", "line", "block"}),
@@ -231,6 +234,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "copy_lines_count": (1, 500),
     "replay_buffer_seconds": (15, 120),
     "recap_window_min": (1, 15),
+    "keyword_watch_cooldown_s": (5, 300),
     "speaker_max_count": (2, 50),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
