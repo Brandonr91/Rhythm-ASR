@@ -13,6 +13,8 @@ type ConfidenceTier = "high" | "possible" | "low";
 
 interface SuggestedMerge {
   pairKey: string;
+  ignoreKey: string;
+  isNamedPair: boolean;
   sourceId: string;
   sourceLabel: string;
   sourceColor: string;
@@ -23,6 +25,29 @@ interface SuggestedMerge {
   similarity: number;
   tier: ConfidenceTier;
   canSwap: boolean;
+}
+
+const SUGGESTED_MERGE_MIN_SIM = 0.50;
+const STORAGE_IGNORED_PAIRS = "rhythm_asr_ignored_merge_pairs_v1";
+
+function loadPersistedIgnoredPairs(): string[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_IGNORED_PAIRS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, 200);
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedIgnoredPairs(keys: string[]): void {
+  try {
+    window.localStorage.setItem(STORAGE_IGNORED_PAIRS, JSON.stringify(keys.slice(-200)));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function isAutoSpeakerLabel(label: string): boolean {
@@ -65,15 +90,27 @@ export function SpeakersTab({
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   const [mergeTargets, setMergeTargets] = useState<Record<string, string>>({});
   const [preferredSourceByPair, setPreferredSourceByPair] = useState<Record<string, string>>({});
+  const [persistedIgnored, setPersistedIgnored] = useState<string[]>(() =>
+    loadPersistedIgnoredPairs()
+  );
+  const [sessionIgnored, setSessionIgnored] = useState<string[]>([]);
   const [mergingKey, setMergingKey] = useState<string | null>(null);
   const mergingRef = useRef(false);
+
+  const ignoredSet = useMemo(
+    () => new Set([...persistedIgnored, ...sessionIgnored]),
+    [persistedIgnored, sessionIgnored]
+  );
 
   const { highFloor, possibleFloor } = useMemo(
     () => getConfidenceThresholds(config.speaker_threshold),
     [config.speaker_threshold]
   );
 
-  const suggestedMerges = useMemo<SuggestedMerge[]>(() => {
+  const { suggestedMerges, hiddenIgnoredCount } = useMemo<{
+    suggestedMerges: SuggestedMerge[];
+    hiddenIgnoredCount: number;
+  }>(() => {
     const byId = new Map<string, { speaker: SpeakerInfo; order: number }>();
     speakers.forEach((sp, idx) => byId.set(sp.id, { speaker: sp, order: idx }));
 
@@ -83,7 +120,7 @@ export function SpeakersTab({
       if (!Array.isArray(candidates) || candidates.length === 0) continue;
 
       for (const cand of candidates) {
-        if (!Number.isFinite(cand.similarity) || cand.similarity < possibleFloor) continue;
+        if (!Number.isFinite(cand.similarity) || cand.similarity < SUGGESTED_MERGE_MIN_SIM) continue;
         const tier = classifyConfidence(cand.similarity, highFloor, possibleFloor);
 
         let pairKey: string;
@@ -132,10 +169,17 @@ export function SpeakersTab({
           canSwap = true;
         }
 
+        const isNamedPair = !isAutoSpeakerLabel(sourceLabel) && !isAutoSpeakerLabel(targetLabel);
+        const ignoreKey = isNamedPair
+          ? `names::${[sourceLabel.trim().toLowerCase(), targetLabel.trim().toLowerCase()].sort().join("::")}`
+          : pairKey;
+
         const existing = bestByPair.get(pairKey);
         if (!existing || cand.similarity > existing.similarity) {
           bestByPair.set(pairKey, {
             pairKey,
+            ignoreKey,
+            isNamedPair,
             sourceId,
             sourceLabel,
             sourceColor,
@@ -151,13 +195,43 @@ export function SpeakersTab({
       }
     }
 
-    return Array.from(bestByPair.values())
-      .sort((a, b) => {
-        if (b.similarity !== a.similarity) return b.similarity - a.similarity;
-        return a.sourceLabel.localeCompare(b.sourceLabel);
-      })
-      .slice(0, 8);
-  }, [highFloor, possibleFloor, speakers]);
+    const allSorted = Array.from(bestByPair.values()).sort((a, b) => {
+      if (b.similarity !== a.similarity) return b.similarity - a.similarity;
+      return a.sourceLabel.localeCompare(b.sourceLabel);
+    });
+    let ignoredCount = 0;
+    const visible: SuggestedMerge[] = [];
+    for (const item of allSorted) {
+      if (ignoredSet.has(item.ignoreKey) || ignoredSet.has(item.pairKey)) {
+        ignoredCount += 1;
+        continue;
+      }
+      visible.push(item);
+    }
+    return {
+      suggestedMerges: visible.slice(0, 8),
+      hiddenIgnoredCount: ignoredCount,
+    };
+  }, [highFloor, ignoredSet, possibleFloor, speakers]);
+
+  const handleIgnoreSuggestion = (item: SuggestedMerge) => {
+    if (item.isNamedPair) {
+      setPersistedIgnored((prev) => {
+        if (prev.includes(item.ignoreKey)) return prev;
+        const next = [...prev, item.ignoreKey];
+        savePersistedIgnoredPairs(next);
+        return next;
+      });
+    } else {
+      setSessionIgnored((prev) => (prev.includes(item.pairKey) ? prev : [...prev, item.pairKey]));
+    }
+  };
+
+  const handleResetIgnored = () => {
+    setSessionIgnored([]);
+    setPersistedIgnored([]);
+    savePersistedIgnoredPairs([]);
+  };
 
   const executeMerge = async (key: string, sourceId: string, targetId: string) => {
     if (!sourceId || !targetId || sourceId === targetId || mergingRef.current) return;
@@ -173,7 +247,7 @@ export function SpeakersTab({
 
   return (
     <section className="panel" aria-label="Speakers and voiceprints">
-      {suggestedMerges.length > 0 ? (
+      {suggestedMerges.length > 0 || hiddenIgnoredCount > 0 ? (
         <div className="section-block">
           <div className="suggested-head">
             <div>
@@ -181,83 +255,102 @@ export function SpeakersTab({
                 Suggested merges ({suggestedMerges.length})
               </h2>
               <p className="setting-sub" style={{ margin: "3px 0 0" }}>
-                Calibrated to your {Math.round(config.speaker_threshold * 100)}% match threshold.
-                Review voice matches before combining.
+                Showing voice matches at 50% or higher. Ignore pairs that are different people.
               </p>
             </div>
+            {hiddenIgnoredCount > 0 ? (
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={handleResetIgnored}
+              >
+                Reset ignored ({hiddenIgnoredCount})
+              </button>
+            ) : null}
           </div>
 
-          <div className="suggested-list">
-            {suggestedMerges.map((item) => {
-              const preferredSrc = preferredSourceByPair[item.pairKey];
-              const isSwapped = item.canSwap && preferredSrc === item.targetId;
-              const srcId = isSwapped ? item.targetId : item.sourceId;
-              const srcLabel = isSwapped ? item.targetLabel : item.sourceLabel;
-              const srcColor = isSwapped ? item.targetColor : item.sourceColor;
-              const tgtId = isSwapped ? item.sourceId : item.targetId;
-              const tgtLabel = isSwapped ? item.sourceLabel : item.targetLabel;
-              const tgtColor = isSwapped ? item.sourceColor : item.targetColor;
-              const pct = formatSimilarityPct(item.similarity);
-              const tierLabel = item.tier === "high" ? "High" : "Possible";
+          {suggestedMerges.length > 0 ? (
+            <div className="suggested-list">
+              {suggestedMerges.map((item) => {
+                const preferredSrc = preferredSourceByPair[item.pairKey];
+                const isSwapped = item.canSwap && preferredSrc === item.targetId;
+                const srcId = isSwapped ? item.targetId : item.sourceId;
+                const srcLabel = isSwapped ? item.targetLabel : item.sourceLabel;
+                const srcColor = isSwapped ? item.targetColor : item.sourceColor;
+                const tgtId = isSwapped ? item.sourceId : item.targetId;
+                const tgtLabel = isSwapped ? item.sourceLabel : item.targetLabel;
+                const tgtColor = isSwapped ? item.sourceColor : item.targetColor;
+                const pct = formatSimilarityPct(item.similarity);
+                const tierLabel = item.tier === "high" ? "High" : "Possible";
 
-              return (
-                <div key={item.pairKey} className="suggested-item">
-                  <div className="suggested-pair">
-                    <span className="conf-pill tabular" data-tier={item.tier}>
-                      {pct}% {tierLabel}
-                    </span>
-                    <span className="suggested-names">
-                      <span
-                        className="speaker-swatch"
-                        style={{ backgroundColor: srcColor }}
-                        aria-hidden="true"
-                      />
-                      <span className="suggested-name">{srcLabel}</span>
-                      <span className="suggested-arrow" aria-hidden="true">
-                        -&gt;
+                return (
+                  <div key={item.pairKey} className="suggested-item">
+                    <div className="suggested-pair">
+                      <span className="conf-pill tabular" data-tier={item.tier}>
+                        {pct}% {tierLabel}
                       </span>
-                      <span
-                        className="speaker-swatch"
-                        style={{ backgroundColor: tgtColor }}
-                        aria-hidden="true"
-                      />
-                      <span className="suggested-name">
-                        {tgtLabel}
-                        {!isSwapped && item.targetIsSaved ? " (saved)" : ""}
+                      <span className="suggested-names">
+                        <span
+                          className="speaker-swatch"
+                          style={{ backgroundColor: srcColor }}
+                          aria-hidden="true"
+                        />
+                        <span className="suggested-name">{srcLabel}</span>
+                        <span className="suggested-arrow" aria-hidden="true">
+                          -&gt;
+                        </span>
+                        <span
+                          className="speaker-swatch"
+                          style={{ backgroundColor: tgtColor }}
+                          aria-hidden="true"
+                        />
+                        <span className="suggested-name">
+                          {tgtLabel}
+                          {!isSwapped && item.targetIsSaved ? " (saved)" : ""}
+                        </span>
                       </span>
-                    </span>
-                  </div>
+                    </div>
 
-                  <div className="suggested-actions">
-                    {item.canSwap ? (
+                    <div className="suggested-actions">
                       <button
                         className="btn btn-ghost"
                         type="button"
-                        aria-label={`Swap merge direction for ${srcLabel} and ${tgtLabel}`}
+                        aria-label={`Ignore merge suggestion for ${srcLabel} and ${tgtLabel}`}
                         disabled={mergingKey !== null}
-                        onClick={() =>
-                          setPreferredSourceByPair((prev) => ({
-                            ...prev,
-                            [item.pairKey]: tgtId,
-                          }))
-                        }
+                        onClick={() => handleIgnoreSuggestion(item)}
                       >
-                        Swap
+                        Ignore
                       </button>
-                    ) : null}
-                    <button
-                      className="btn btn-primary"
-                      type="button"
-                      disabled={mergingKey !== null}
-                      onClick={() => void executeMerge(item.pairKey, srcId, tgtId)}
-                    >
-                      Merge
-                    </button>
+                      {item.canSwap ? (
+                        <button
+                          className="btn btn-ghost"
+                          type="button"
+                          aria-label={`Swap merge direction for ${srcLabel} and ${tgtLabel}`}
+                          disabled={mergingKey !== null}
+                          onClick={() =>
+                            setPreferredSourceByPair((prev) => ({
+                              ...prev,
+                              [item.pairKey]: tgtId,
+                            }))
+                          }
+                        >
+                          Swap
+                        </button>
+                      ) : null}
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        disabled={mergingKey !== null}
+                        onClick={() => void executeMerge(item.pairKey, srcId, tgtId)}
+                      >
+                        Merge
+                      </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -522,7 +615,7 @@ export function SpeakersTab({
         <div className="setting-row">
           <div className="setting-meta">
             <label className="setting-label" htmlFor="sp-max">
-              Maximum session speakers (2 to 25)
+              Maximum session speakers (2 to 50)
             </label>
           </div>
           <div className="setting-ctrl">
@@ -531,11 +624,11 @@ export function SpeakersTab({
               className="input tabular"
               type="number"
               min={2}
-              max={25}
+              max={50}
               style={{ width: 90 }}
               value={config.speaker_max_count}
               onChange={(e) => {
-                const n = Math.max(2, Math.min(25, Number(e.target.value) || 8));
+                const n = Math.max(2, Math.min(50, Number(e.target.value) || 8));
                 onPatchConfig({ speaker_max_count: n });
               }}
             />

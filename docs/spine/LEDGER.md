@@ -1,12 +1,12 @@
 # Rhythm-ASR Master Schema Ledger
 
-**Canonical Stamp:** `doc_id=LEDGER | version=v1.5 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=LEDGER | version=v1.6 | updated=2026-12-24 | authority=git-main-canonical`
 
 **Canonical Source-of-Truth Policy (Git-Native Canonical Spine + GitHub Issues):**
 `docs/spine/` on `main` (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json`) is the sole active write layer for enforceable engineering rules, baselines, performance ceilings, and interface contracts. GitHub Issues on `Brandonr91/Rhythm-ASR` is the sole task and roadmap tracker (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2; never use Linear `RHY` for Rhythm-ASR). Self-hosted Hindsight (`laptop_hindsight`, bank `rhythm-asr-memory`) serves strictly as optional, non-blocking derived memory for 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas; on any conflict, Git `docs/spine/` and live repo code always win.
 
 **Current Production Baseline (Sole Canonical Home - 1x Write):**
-`main @ 887b7c5` | Release: `v2.0-wave1` (`#10` Bridge + `#11` Hosted/Local PWA + Optional Local GUI Complete, `https://asr.eudaemon.cloud`) | Hardware Ref: Windows 11 + RTX 5080 16 GB (scales to CPU-only laptops & 8-24+ GB RTX) | Soak Verified: `60.2 min` (`9aeedce`, `0` drops, `0` errors, Pass 1 `p95 = 20.71 ms`, Pass 2 `p50 = 136.1 ms`, `ReDimNet2-B6` `21.1 ms` flat, steady RSS `1,650.9 -> 597.8 MB`) | Vocab Engine: `0.0030 ms/call` (`6` packs, `746` rules) | Web Bridge & PWA: `web_bridge.py` (`0` extra Python deps) + `web/dist/` (`313.9 KiB` raw / `94.0 KiB` gzip, `82/82` config parity)
+`main @ 887b7c5` | Release: `v2.0-wave1` (`#10` Bridge + `#11` Hosted/Local PWA + Optional Local GUI Complete, `https://asr.eudaemon.cloud`) | Hardware Ref: Windows 11 + RTX 5080 16 GB (scales to CPU-only laptops & 8-24+ GB RTX) | Soak Verified: `60.2 min` (`9aeedce`, `0` drops, `0` errors, Pass 1 `p95 = 20.71 ms`, Pass 2 `p50 = 136.1 ms`, `ReDimNet2-B6` `21.1 ms` flat, steady RSS `1,650.9 -> 597.8 MB`) | Vocab Engine: `0.0030 ms/call` (`6` packs, `746` rules) | Web Bridge & PWA: `web_bridge.py` (`0` extra Python deps) + `web/dist/` (`315.1 KiB` raw / `94.5 KiB` gzip, `82/82` config parity)
 
 ---
 
@@ -16,7 +16,7 @@
 
 | ID | Document / Schema | Path | Scope Tag | Version | Last Updated | Status |
 |---|---|---|---|---|---|---|
-| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.5` | `2026-12-24` | Active |
+| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.6` | `2026-12-24` | Active |
 | `INV-CORE` | Operating Invariants & Issue/Closeout Templates | `docs/spine/INV-CORE.md` | `[GLOBAL]` + Scoped | `v1.0` | `2026-12-23` | Active |
 | `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.4` | `2026-12-24` | Active |
 | `SCH-STAMP` | Append-Only Audit Stamp JSON Schema | `docs/schemas/audit-stamp.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
@@ -29,7 +29,7 @@
 |---|---|---|---|
 | **Pass 1 Streaming ASR** | `[AUDIO-ASR]` | `verify_cuda.py`, `soak_telemetry_gate` | Step `p95 <= 40 ms` (80 ms budget), `clip_frames <= 10`, cold live `<= 5.0 s`, `RTF <= 0.35` |
 | **Pass 2 Async Refiner** | `[AUDIO-ASR]` | `bench_config.py`, `soak_telemetry_gate` | `dropped == 0`, `errors == 0`, `avg_rtf <= 0.15`, dynamic-shape CUDA arena shrink active |
-| **Speaker Diarization** | `[SPEAKER-ID]` | `bench_speaker_accuracy.py`, `audit_voiceprints.py` | `ReDimNet2-B6` `p95 <= 40 ms` (`0 ms` drift), X Spaces EER `<= 1.2%`, `<= 25` slots + LRU recycling |
+| **Speaker Diarization** | `[SPEAKER-ID]` | `bench_speaker_accuracy.py`, `audit_voiceprints.py` | `ReDimNet2-B6` `p95 <= 40 ms` (`0 ms` drift), X Spaces EER `<= 1.2%`, `<= 50` slots + tiered LRU recycling |
 | **Memory & Win32 Stability** | `[AUDIO-ASR]`, `[UI-PARITY]` | `verify_release.py` Stage 4 + soak | `0` `ctypes` leaks over 50k `HotkeyFilter` calls, steady RSS drift `<= +150 MB/hr`, GC `<= +5,000/hr` |
 | **Vocab & Text Pipeline** | `[VOCAB-TEXT]` | `verify_release.py` Stage 3 & 4 | `0` duplicates, `0` lowercase identities, `0` banned collisions in `vocab_packs/*.vocab`, `<= 0.05 ms/call` all packs combined, `0` `RecursionError` at 2k chars / 1.5k depth |
 | **Config, Tiers & Setup** | `[GLOBAL]`, `[RELEASE]` | `verify_release.py` Stage 2, 3 & 6 | `1:1` `OverlayConfig` <-> `config.example.json`, 6/6 VRAM cases, 5/5 `--tier` graphs, `0` PS 5.1 AST errors |
@@ -64,6 +64,7 @@
 
 ## 4. Ledger Version Changelog (Rolling 10-Version Window)
 
+* `2026-12-24 (v1.6):` Upgraded speaker retention and merge UX for long multi-speaker X Spaces: raised `speaker_max_count` cap to `50` across `gui_config.py`, `web_bridge.py`, `settings_window.py`, and `SpeakersTab.tsx`; upgraded `speaker_id.py` LRU eviction to retain established `3+`-turn unnamed speakers for `60 min` (`3600s`) while recycling brief `1-2`-turn glitches after `15 min` (`900s`) first; exposed every saved voiceprint from `voiceprints.json` in `rank_merge_targets()` so any speaker can always be merged into an existing voiceprint; filtered `Suggested merges` to `>= 50%` and added persistent `Ignore` + `Reset ignored` controls in `SpeakersTab.tsx`.
 * `2026-12-24 (v1.5):` Added ranked speaker merge confidence (`CONTRACTS@v1.4`), live-cc card settings parity, and wrapped Live Log virtualization: exposed `merge_candidates` (`[{id, label, similarity, is_saved}]`) from `SpeakerDiarizer.rank_merge_targets()` on `GET /api/state` and WS `speaker_update` in `overlay_app.py`, added a deduplicated threshold-calibrated Suggested Merges strip (with color-coded High/Possible pills, Swap, and 1-click Merge) plus wider `%`-first ranked dropdowns with live confidence pills and `(saved)` voiceprint support in `SpeakersTab.tsx`, wired live-cc card typography/align/flow/width and steady `max_lines` reserved height in `App.tsx`, and upgraded `VirtualLog.tsx` to flow-layout variable-height wrapped rows with zero ellipsis truncation.
 * `2026-12-24 (v1.4):` Upgraded Web/PWA onboarding to consumer 1-click desktop pairing (`CONTRACTS@v1.3`): added origin-gated `POST /api/pair/request`, `POST /api/pair/poll`, and `POST /api/pair/cancel` in `web_bridge.py` (single-active `409`, 5s deny cooldown `429`, 60s expiry, single-use token delivery with `404` replay rejection), themed non-blocking `PairApprovalDialog` in `settings_window.py` + `overlay_app.py`, scrubbed developer IP/token/secret-file jargon from `web/src/components/LandingPairView.tsx`, tucked Tailscale remote manual connect behind a collapsed disclosure, and added quiet 3s auto-detection on offline landing.
 * `2026-12-23 (v1.3):` Implemented `v2 Frontend` (`#11` dual-mode Vite + React 19 + TypeScript strict installable PWA in `web/`, `297.4 KiB` raw / `88.9 KiB` gzip pre-built in `web/dist/` for zero-Node local fallback at `http://127.0.0.1:8765`, Cloudflare Workers Static Assets config `web/wrangler.jsonc` targeting `https://asr.eudaemon.cloud`, 1-click `#pair=<token>&bridge=<origin>` hash pairing, Dark / True OLED `#000000` / Light WCAG 2.2 AA themes, virtualized 60 fps Live Log with full-session search, Speaker Manager, local-proxied Ollama Analyzer with XSS-safe Markdown renderer, First-Run Setup Wizard, Optional Local GUI toggle wired into system tray and `settings_window.py`, and RFC 6455 `_WS_MAGIC_GUID` golden-vector verification in `web_bridge.py`).

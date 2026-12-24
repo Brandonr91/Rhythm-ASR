@@ -781,9 +781,28 @@ def _test_web_bridge_v2_wave0() -> None:
                 d_test._custom_names["Saved:Miri"] = "Miri"
                 d_test._custom_names["Saved:Far"] = "Far"
                 ranked = d_test.rank_merge_targets("Speaker 1")
-                assert [r[0] for r in ranked] == ["Speaker 2", "Saved:Miri", "Speaker 3"], f"Unexpected ranked targets: {ranked}"
-                assert ranked[0][2] > ranked[1][2] and ranked[1][3] is True
-                assert ranked[2][2] == 0.0, f"NaN centroid must yield 0.0, got {ranked[2]}"
+                assert [r[0] for r in ranked] == ["Speaker 2", "Saved:Miri", "Saved:Far", "Speaker 3"], f"Unexpected ranked targets: {ranked}"
+                assert ranked[0][2] > ranked[1][2] > ranked[2][2] > 0.0
+                assert ranked[1][3] is True and ranked[2][3] is True
+                assert ranked[3][2] == 0.0, f"NaN centroid must yield 0.0, got {ranked[3]}"
+
+                # Verify tiered LRU retention: brief 1-2 turn glitches (15 min) evict before established
+                # 3+ turn speakers (60 min), 20-min established speakers stay safe, named & saved never evict
+                now_t = 10000.0
+                d_lru = sp_mod.SpeakerDiarizer(threshold=0.52, max_speakers=4, use_vad=False)
+                d_lru._profiles = [
+                    sp_mod.SpeakerProfile("Speaker 1", exemplars=[e_a], qualities=[1.0], centroid=e_a, seen_in_session=True, count=5, last_seen_t=now_t - 1200.0),  # 20m established -> keep
+                    sp_mod.SpeakerProfile("Speaker 2", exemplars=[e_b], qualities=[1.0], centroid=e_b, seen_in_session=True, count=1, last_seen_t=now_t - 960.0),   # 16m brief -> evict 1st
+                    sp_mod.SpeakerProfile("Speaker 3", exemplars=[e_a], qualities=[1.0], centroid=e_a, seen_in_session=True, count=6, last_seen_t=now_t - 3900.0),  # 65m established -> evict 2nd
+                    sp_mod.SpeakerProfile("Speaker 4", exemplars=[e_b], qualities=[1.0], centroid=e_b, seen_in_session=True, count=1, last_seen_t=now_t - 5400.0),  # 90m named -> never evict
+                    sp_mod.SpeakerProfile("Saved:Miri", exemplars=[e_saved_hi], qualities=[1.0], centroid=e_saved_hi, saved=True, seen_in_session=True, count=1, last_seen_t=now_t - 5400.0),
+                ]
+                d_lru._custom_names["Speaker 4"] = "Rachel"
+                assert d_lru._find_lru_evict_idx_locked(now_t) == 1
+                d_lru._profiles.pop(1)
+                assert d_lru._find_lru_evict_idx_locked(now_t) == 1  # now Speaker 3
+                d_lru._profiles.pop(1)
+                assert d_lru._find_lru_evict_idx_locked(now_t) is None  # Speaker 1 (20m), Rachel, Saved:Miri all protected
             st, _h, body = _raw_http(port, "GET", "/api/transcript?query=polymarket&speaker=Alice", headers=auth_hdr)
             assert st == 200
             tx_res = json.loads(body.decode("utf-8"))

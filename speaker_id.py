@@ -552,7 +552,9 @@ class SpeakerDiarizer:
     OVERLAP_SKIP_RATIO = 0.25
     MERGE_CENTROID_MARGIN = 0.08
     MERGE_EXEMPLAR_MARGIN = 0.10
-    LRU_EVICT_IDLE_S = 600.0  # recycle stale unnamed guest slots idle > 10 min when pool is full
+    LRU_EVICT_BRIEF_COUNT = 2       # 1-2 turn phantom/brief guest slots recycle faster
+    LRU_EVICT_BRIEF_IDLE_S = 900.0  # recycle brief 1-2 turn unnamed guests idle > 15 min
+    LRU_EVICT_IDLE_S = 3600.0       # retain established 3+ turn unnamed guests for 60 min
 
     def __init__(
         self,
@@ -1203,8 +1205,8 @@ class SpeakerDiarizer:
         """Return candidate merge targets sorted by live voice similarity descending.
 
         Returns `[(target_id, target_label, similarity_0_to_1, is_unseen_saved), ...]`.
-        Includes all active session speakers plus any unseen saved voiceprint scoring
-        at or above `max(threshold - 0.14, 0.35)` so split regulars are 1 click away.
+        Includes all active session speakers plus every saved voiceprint from
+        voiceprints.json so any speaker can always be merged into an existing voiceprint.
         """
         if not source_id:
             return []
@@ -1212,7 +1214,6 @@ class SpeakerDiarizer:
             src = next((p for p in self._profiles if p.speaker_id == source_id), None)
             if src is None:
                 return []
-            unseen_floor = max(self.threshold - 0.14, 0.35)
             ranked: list[tuple[str, str, float, bool]] = []
             for p in self._profiles:
                 if p.speaker_id == source_id:
@@ -1227,8 +1228,6 @@ class SpeakerDiarizer:
                         s_b = 0.0
                     sim = max(0.0, min(1.0, max(s_a, s_b)))
                 is_unseen_saved = bool(p.saved and not p.seen_in_session)
-                if is_unseen_saved and sim < unseen_floor:
-                    continue
                 label = self._custom_names.get(p.speaker_id, p.speaker_id)
                 ranked.append((p.speaker_id, label, sim, is_unseen_saved))
             ranked.sort(key=lambda item: (-item[2], item[3], item[1].lower()))
@@ -1722,18 +1721,25 @@ class SpeakerDiarizer:
             return self._active_id, []
 
     def _find_lru_evict_idx_locked(self, now_t: float) -> int | None:
-        """Find oldest idle unnamed guest slot eligible for LRU recycling when guest pool is full."""
+        """Find oldest idle unnamed guest slot eligible for LRU recycling when guest pool is full.
+
+        Brief 1-2 turn slots (likely noise/echo glitches) become eligible after 15 min and are
+        always evicted before established 3+ turn speakers, which are retained for 60 min.
+        Named speakers and saved voiceprints are never evicted.
+        """
         best_i: int | None = None
-        best_key: tuple[float, int] | None = None
+        best_key: tuple[int, float, int] | None = None
         for idx, p in enumerate(self._profiles):
             if p.saved or p.speaker_id in self._custom_names or p.speaker_id == self._active_id:
                 continue
             if p.last_seen_t <= 0.0:
                 continue
             idle_s = now_t - p.last_seen_t
-            if idle_s < self.LRU_EVICT_IDLE_S:
+            is_brief = p.count <= self.LRU_EVICT_BRIEF_COUNT
+            min_idle = self.LRU_EVICT_BRIEF_IDLE_S if is_brief else self.LRU_EVICT_IDLE_S
+            if idle_s < min_idle:
                 continue
-            key = (p.last_seen_t, p.count)
+            key = (0 if is_brief else 1, p.last_seen_t, p.count)
             if best_key is None or key < best_key:
                 best_key = key
                 best_i = idx

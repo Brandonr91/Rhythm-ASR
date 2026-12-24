@@ -105,7 +105,7 @@ class OverlayConfig:
     speaker_show_on_overlay: bool = True
     speaker_colors_enabled: bool = True
     speaker_threshold: float = 0.52   # cosine similarity threshold (0.35..0.80)
-    speaker_max_count: int = 8        # 2..12
+    speaker_max_count: int = 8        # 2..50
     speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | resnet293 (GPU) | campplus (CPU)
     speaker_use_vad: bool = True
 

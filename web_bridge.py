@@ -227,7 +227,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "width": (240, 5120),
     "fade_ms": (0, 2000),
     "copy_lines_count": (1, 500),
-    "speaker_max_count": (2, 25),
+    "speaker_max_count": (2, 50),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
     "step_chunks": frozenset({1, 2, 3}),
