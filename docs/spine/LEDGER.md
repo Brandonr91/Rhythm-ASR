@@ -6,7 +6,7 @@
 `docs/spine/` on `main` (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json`) is the sole active write layer for enforceable engineering rules, baselines, performance ceilings, and interface contracts. GitHub Issues on `Brandonr91/Rhythm-ASR` is the sole task and roadmap tracker (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2; never use Linear `RHY` for Rhythm-ASR). Self-hosted Hindsight (`laptop_hindsight`, bank `rhythm-asr-memory`) serves strictly as optional, non-blocking derived memory for 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas; on any conflict, Git `docs/spine/` and live repo code always win.
 
 **Current Production Baseline (Sole Canonical Home - 1x Write):**
-`main @ 5e96ae8` | Release: `v1.1.0-rc1` (`v1.1 Core Polish` Complete) | Hardware Ref: Windows 11 + RTX 5080 16 GB (scales to CPU-only laptops & 8-24+ GB RTX) | Soak Verified: `60.2 min` (`9aeedce`, `0` drops, `0` errors, Pass 1 `p95 = 20.71 ms`, Pass 2 `p50 = 136.1 ms`, `ReDimNet2-B6` `21.1 ms` flat, steady RSS `1,650.9 -> 597.8 MB`) | Vocab Engine: `0.0059 ms/call` (`433` rules, `138.6x` speedup)
+`main @ 54df2a0` | Release: `v2.0-wave0` (`#10` Local HTTP+WS Bridge Complete, Hosted PWA Origin `https://asr.eudaemon.cloud`) | Hardware Ref: Windows 11 + RTX 5080 16 GB (scales to CPU-only laptops & 8-24+ GB RTX) | Soak Verified: `60.2 min` (`9aeedce`, `0` drops, `0` errors, Pass 1 `p95 = 20.71 ms`, Pass 2 `p50 = 136.1 ms`, `ReDimNet2-B6` `21.1 ms` flat, steady RSS `1,650.9 -> 597.8 MB`) | Vocab Engine: `0.0030 ms/call` (`6` packs, `746` rules) | Web Bridge: `web_bridge.py` (`0` external deps, `82/82` config parity)
 
 ---
 
