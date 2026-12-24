@@ -495,18 +495,14 @@ input[type="range"]:disabled {
   transform: translateX(20px);
 }
 
-/* Live Monitor Row (Caption Strip + Side-by-Side Catch Me Up Card) */
+/* Live Monitor Row (Permanent Side-by-Side Caption Strip + Catch Me Up Card) */
 .live-monitor-row {
   flex: 0 0 auto;
   margin-top: 12px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
-}
-
-.live-monitor-row.live-monitor-split {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 
 .caption-strip {
@@ -1536,28 +1532,6 @@ input[type="range"]:disabled {
 }
 
 @media (max-width: 960px), (max-height: 760px) {
-  .app-shell.app-shell-fit[data-recap-open="true"] {
-    height: auto;
-    min-height: 100dvh;
-    padding-bottom: 24px;
-    overflow: visible;
-  }
-
-  .app-shell.app-shell-fit[data-recap-open="true"] .workspace-main.workspace-main-fit,
-  .app-shell.app-shell-fit[data-recap-open="true"] .tabpanel-fit,
-  .app-shell.app-shell-fit[data-recap-open="true"] .panel-log {
-    flex: 0 0 auto;
-    min-height: auto;
-  }
-
-  .app-shell.app-shell-fit[data-recap-open="true"] .virtual-viewport {
-    flex: 0 0 auto;
-    height: 360px;
-    min-height: 240px;
-  }
-}
-
-@media (max-width: 720px), (max-height: 600px), (max-width: 960px) and (max-height: 660px) {
   .app-shell.app-shell-fit {
     height: auto;
     min-height: 100dvh;
@@ -1574,7 +1548,7 @@ input[type="range"]:disabled {
 
   .virtual-viewport {
     flex: 0 0 auto;
-    height: 320px;
+    height: 360px;
     min-height: 240px;
   }
 }

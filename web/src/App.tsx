@@ -87,14 +87,13 @@ export function App(): React.ReactElement {
   const [anMarkdown, setAnMarkdown] = useState("");
   const [anError, setAnError] = useState("");
 
-  // Catch Me Up live recap WS stream state (#5)
-  const [recapOpen, setRecapOpen] = useState(false);
+  // Catch Me Up live recap WS stream state (#5, always visible side-by-side)
   const [recapRunning, setRecapRunning] = useState(false);
   const [recapStatus, setRecapStatus] = useState("");
   const [recapMarkdown, setRecapMarkdown] = useState("");
   const [recapError, setRecapError] = useState("");
   const [recapMeta, setRecapMeta] = useState<{ windowMin: number; span: string; turnCount: number }>({
-    windowMin: 5,
+    windowMin: 0,
     span: "",
     turnCount: 0,
   });
@@ -334,7 +333,6 @@ export function App(): React.ReactElement {
               setRecapMarkdown("");
               setRecapError("");
             }
-            setRecapOpen(true);
             setRecapRunning(true);
             if (typeof data.message === "string") setRecapStatus(data.message);
             setRecapMeta((prev) => ({
@@ -350,7 +348,6 @@ export function App(): React.ReactElement {
               break;
             }
             if (typeof data.token === "string") {
-              setRecapOpen(true);
               setRecapMarkdown((prev) => prev + data.token);
             }
             break;
@@ -360,7 +357,6 @@ export function App(): React.ReactElement {
             if (jid !== null && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
               break;
             }
-            setRecapOpen(true);
             setRecapRunning(false);
             setRecapStatus("Recap ready");
             if (typeof data.markdown === "string") {
@@ -378,7 +374,6 @@ export function App(): React.ReactElement {
             if (jid !== null && jid !== 0 && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
               break;
             }
-            setRecapOpen(true);
             setRecapRunning(false);
             if (typeof data.window_min === "number") {
               const wm = data.window_min;
@@ -550,7 +545,6 @@ export function App(): React.ReactElement {
           ? overrideMin
           : Number(snapshot?.config.recap_window_min) || 5;
       const winMin = Math.max(1, Math.min(30, Math.round(rawMin) || 5));
-      setRecapOpen(true);
       setRecapRunning(true);
       setRecapError("");
       setRecapMarkdown("");
@@ -704,10 +698,7 @@ export function App(): React.ReactElement {
   }, [snapshot]);
 
   return (
-    <div
-      className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}
-      data-recap-open={recapOpen ? "true" : "false"}
-    >
+    <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
       <div className="top-chrome">
         <header className="topbar">
           <div className="brand-group">
@@ -864,7 +855,7 @@ export function App(): React.ReactElement {
         />
       ) : (
         <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
-          <div className={recapOpen ? "live-monitor-row live-monitor-split" : "live-monitor-row"}>
+          <div className="live-monitor-row live-monitor-split">
             <section className="caption-strip" aria-label="Live captions monitor">
               <div className="caption-strip-head">
                 <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
@@ -980,101 +971,93 @@ export function App(): React.ReactElement {
               </div>
             </section>
 
-            {recapOpen ? (
-              <section
-                className="recap-drawer"
-                aria-label="Catch Me Up live recap"
-                aria-live="polite"
-              >
-                <div className="recap-drawer-head">
-                  <div className="recap-drawer-title-wrap">
-                    <strong className="recap-drawer-title">
-                      Catch Me Up (last {recapMeta.windowMin} min)
-                    </strong>
-                    <span className="recap-drawer-meta">
-                      {recapMeta.span ? `[${recapMeta.span}] | ` : ""}
-                      {recapStatus || (recapRunning ? "Streaming..." : "Ready")}
-                    </span>
-                  </div>
-                  <div className="recap-drawer-actions">
-                    {(() => {
-                      const activeMin = Math.max(
-                        1,
-                        Math.min(
-                          30,
-                          Number(recapMeta.windowMin) || Number(snapshot.config.recap_window_min) || 5
-                        )
-                      );
-                      const minOpts: number[] = [...RECAP_PRESET_MINUTES];
-                      if (!minOpts.includes(activeMin)) {
-                        minOpts.push(activeMin);
-                        minOpts.sort((a, b) => a - b);
-                      }
-                      return (
-                        <select
-                          id="recap-window-select"
-                          className="select recap-window-select tabular"
-                          aria-label="Catch Me Up recap duration"
-                          disabled={recapRunning}
-                          value={activeMin}
-                          onChange={(e) => handleRecapWindowSelect(Number(e.target.value))}
+            {(() => {
+              const activeMin = Math.max(
+                1,
+                Math.min(
+                  30,
+                  Number(recapMeta.windowMin) || Number(snapshot.config.recap_window_min) || 5
+                )
+              );
+              const minOpts: number[] = [...RECAP_PRESET_MINUTES];
+              if (!minOpts.includes(activeMin)) {
+                minOpts.push(activeMin);
+                minOpts.sort((a, b) => a - b);
+              }
+              return (
+                <section
+                  className="recap-drawer"
+                  aria-label="Catch Me Up live recap"
+                  aria-live="polite"
+                >
+                  <div className="recap-drawer-head">
+                    <div className="recap-drawer-title-wrap">
+                      <strong className="recap-drawer-title">
+                        Catch Me Up (last {activeMin} min)
+                      </strong>
+                      <span className="recap-drawer-meta">
+                        {recapMeta.span ? `[${recapMeta.span}] | ` : ""}
+                        {recapStatus || (recapRunning ? "Streaming..." : "Ready")}
+                      </span>
+                    </div>
+                    <div className="recap-drawer-actions">
+                      <select
+                        id="recap-window-select"
+                        className="select recap-window-select tabular"
+                        aria-label="Catch Me Up recap duration"
+                        disabled={recapRunning}
+                        value={activeMin}
+                        onChange={(e) => handleRecapWindowSelect(Number(e.target.value))}
+                      >
+                        {minOpts.map((m) => (
+                          <option key={m} value={m}>
+                            {m} min
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        disabled={!recapMarkdown.trim()}
+                        onClick={() => void handleCopyRecap()}
+                      >
+                        Copy
+                      </button>
+                      {recapRunning ? (
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={() => void handleCancelRecap()}
                         >
-                          {minOpts.map((m) => (
-                            <option key={m} value={m}>
-                              {m} min
-                            </option>
-                          ))}
-                        </select>
-                      );
-                    })()}
-                    <button
-                      className="btn btn-primary"
-                      type="button"
-                      disabled={!recapMarkdown.trim()}
-                      onClick={() => void handleCopyRecap()}
-                    >
-                      Copy
-                    </button>
-                    {recapRunning ? (
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() => void handleCancelRecap()}
-                      >
-                        Cancel
-                      </button>
-                    ) : (
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() => void handleStartRecap()}
-                      >
-                        Refresh
-                      </button>
-                    )}
-                    <button
-                      className="btn"
-                      type="button"
-                      aria-label="Dismiss Catch Me Up recap"
-                      onClick={() => setRecapOpen(false)}
-                    >
-                      Dismiss
-                    </button>
+                          Cancel
+                        </button>
+                      ) : (
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={() => void handleStartRecap()}
+                        >
+                          Refresh
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-                {recapError ? (
-                  <p className="recap-drawer-error">{recapError}</p>
-                ) : recapMarkdown ? (
-                  <div className="recap-drawer-body">
-                    <MarkdownView markdown={recapMarkdown} />
-                  </div>
-                ) : (
-                  <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
-                    Streaming 3-bullet recap without pausing live captions...
-                  </p>
-                )}
-              </section>
-            ) : null}
+                  {recapError ? (
+                    <p className="recap-drawer-error">{recapError}</p>
+                  ) : recapMarkdown ? (
+                    <div className="recap-drawer-body">
+                      <MarkdownView markdown={recapMarkdown} />
+                    </div>
+                  ) : (
+                    <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
+                      {recapRunning
+                        ? "Streaming 3-bullet recap without pausing live captions..."
+                        : "Click Refresh or press Ctrl+Alt+R for a 3-bullet recap without pausing live captions."}
+                    </p>
+                  )}
+                </section>
+              );
+            })()}
           </div>
 
           {activeTab === "transcript" ? (
