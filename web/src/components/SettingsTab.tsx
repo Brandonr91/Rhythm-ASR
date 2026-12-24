@@ -31,6 +31,30 @@ const REFINER_PRECISION_SPEC: Record<
   "canary-1b": { allowed: ["fp32"], defaultPrec: "fp32" },
 };
 
+const SUBTITLE_LANG_OPTIONS: [string, string][] = [
+  ["en", "English"],
+  ["he", "Hebrew"],
+  ["yi", "Yiddish"],
+  ["es", "Spanish"],
+  ["fr", "French"],
+  ["de", "German"],
+  ["ru", "Russian"],
+  ["ar", "Arabic"],
+  ["pt", "Portuguese"],
+  ["it", "Italian"],
+  ["zh", "Chinese"],
+  ["ja", "Japanese"],
+  ["ko", "Korean"],
+  ["uk", "Ukrainian"],
+  ["nl", "Dutch"],
+  ["pl", "Polish"],
+];
+
+const SOURCE_LANG_OPTIONS: [string, string][] = [
+  ["auto", "Auto-Detect (Multilingual)"],
+  ...SUBTITLE_LANG_OPTIONS,
+];
+
 export function SettingsTab({
   config,
   lookPresets,
@@ -605,6 +629,125 @@ export function SettingsTab({
 
         <div className="setting-row">
           <div className="setting-meta">
+            <label className="setting-label" htmlFor="set-source-lang">
+              Spoken source language
+            </label>
+            <span className="setting-sub">
+              Guides multilingual Pass 2 transcription on Cohere 2B/Nano and Canary 1B
+            </span>
+          </div>
+          <div className="setting-ctrl">
+            <select
+              id="set-source-lang"
+              className="select"
+              style={{ width: 225 }}
+              value={config.source_language || "en"}
+              onChange={(e) => onPatchConfig({ source_language: e.target.value })}
+            >
+              {SOURCE_LANG_OPTIONS.map(([code, name]) => (
+                <option key={code} value={code}>
+                  {name} ({code})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Live dual-language subtitles</span>
+            <span className="setting-sub">
+              Renders a warm-gold translated subtitle line beneath spoken text on Overlay, Web, and
+              OBS
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Enable live dual-language subtitles"
+            aria-checked={config.dual_subtitles_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({ dual_subtitles_enabled: !config.dual_subtitles_enabled })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <label className="setting-label" htmlFor="set-target-lang">
+              Subtitle target language and translator
+            </label>
+            <span className="setting-sub">
+              {config.dual_subtitles_enabled &&
+              config.dual_translator === "canary_ast" &&
+              (!config.refiner_enabled || config.refiner_model !== "canary-1b")
+                ? "Requires 2nd-pass GPU refiner enabled with Canary 1B v2 (Multi)"
+                : "Canary 1B translates EN <-> EU pairs natively (0 extra VRAM); Local LLM translates all 16 languages"}
+            </span>
+          </div>
+          <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
+            <select
+              id="set-target-lang"
+              className="select"
+              aria-label="Subtitle target language"
+              style={{ width: 175 }}
+              disabled={!config.dual_subtitles_enabled}
+              value={config.target_language || "en"}
+              onChange={(e) => onPatchConfig({ target_language: e.target.value })}
+            >
+              {SUBTITLE_LANG_OPTIONS.map(([code, name]) => (
+                <option key={code} value={code}>
+                  {name} ({code})
+                </option>
+              ))}
+            </select>
+            <select
+              id="set-dual-translator"
+              className="select"
+              aria-label="Subtitle translator engine"
+              style={{ width: 225 }}
+              disabled={!config.dual_subtitles_enabled}
+              value={config.dual_translator || "auto"}
+              onChange={(e) =>
+                onPatchConfig({
+                  dual_translator: e.target.value as OverlayConfig["dual_translator"],
+                })
+              }
+            >
+              <option value="auto">Auto (Canary AST / Local LLM)</option>
+              <option value="canary_ast">Canary-1B-v2 Native Speech AST</option>
+              <option value="local_llm">Local / Configured LLM</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Log translations in saved transcript</span>
+            <span className="setting-sub">
+              Appends [LANG: translation] to Live Log and saved .txt files
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Log translations in saved transcript"
+            aria-checked={config.dual_log_translations}
+            disabled={!config.dual_subtitles_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({ dual_log_translations: !config.dual_log_translations })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
             <span className="setting-label">Auto-stop after inactivity</span>
             <span className="setting-sub">
               Pauses capture after {config.auto_stop_idle_min} min of silence
@@ -707,7 +850,7 @@ export function SettingsTab({
           <div className="setting-meta">
             <span className="setting-label">Catch Me Up recap window (Ctrl+Alt+R)</span>
             <span className="setting-sub">
-              Minutes of recent speech summarized into 3 bullets without pausing (1 to 15 min)
+              Minutes of recent speech summarized into 3 bullets without pausing (1 to 30 min)
             </span>
           </div>
           <div className="setting-ctrl">
@@ -716,12 +859,12 @@ export function SettingsTab({
               className="input tabular"
               type="number"
               min={1}
-              max={15}
+              max={30}
               style={{ width: 76 }}
               value={config.recap_window_min}
               onChange={(e) =>
                 onPatchConfig({
-                  recap_window_min: Math.max(1, Math.min(15, Number(e.target.value) || 5)),
+                  recap_window_min: Math.max(1, Math.min(30, Number(e.target.value) || 5)),
                 })
               }
             />

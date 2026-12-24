@@ -36,6 +36,9 @@ from gui_config import (
     LOOK_PRESETS,
     MODEL_PRESETS,
     OverlayConfig,
+    VALID_DUAL_TRANSLATORS,
+    VALID_SOURCE_LANGUAGES,
+    VALID_TARGET_LANGUAGES,
     VALID_UI_MODES,
     detect_gpu_vram_mb,
     normalize_bridge_origins,
@@ -215,6 +218,9 @@ _STRICT_ENUM_CONFIG: dict[str, frozenset[str]] = {
     "refiner_model": frozenset({"cohere-2b", "cohere-nano", "tdt-v2", "tdt-v3", "canary-1b"}),
     "refiner_precision": frozenset({"fp32", "q4f16", "int8"}),
     "speaker_model": frozenset({"redimnet2_b6", "resnet293", "campplus"}),
+    "source_language": VALID_SOURCE_LANGUAGES,
+    "target_language": VALID_TARGET_LANGUAGES,
+    "dual_translator": VALID_DUAL_TRANSLATORS,
     "summary_provider": frozenset({"ollama", "lmstudio", "openai_compat"}),
     "align": frozenset({"left", "center", "right"}),
     "background": frozenset({"none", "line", "block"}),
@@ -233,7 +239,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "fade_ms": (0, 2000),
     "copy_lines_count": (1, 500),
     "replay_buffer_seconds": (15, 120),
-    "recap_window_min": (1, 15),
+    "recap_window_min": (1, 30),
     "keyword_watch_cooldown_s": (5, 300),
     "speaker_max_count": (2, 50),
 }
@@ -1762,12 +1768,12 @@ class LocalWebBridge:
         cfg = self.adapter.get_config()
         raw_min = params.get("window_min")
         if raw_min is None:
-            window_min = max(1, min(15, int(getattr(cfg, "recap_window_min", 5))))
+            window_min = max(1, min(30, int(getattr(cfg, "recap_window_min", 5))))
         elif isinstance(raw_min, bool):
             return 400, {"ok": False, "error": "invalid_window_min"}
         else:
             try:
-                window_min = max(1, min(15, int(raw_min)))
+                window_min = max(1, min(30, int(raw_min)))
             except (TypeError, ValueError):
                 return 400, {"ok": False, "error": "invalid_window_min"}
 

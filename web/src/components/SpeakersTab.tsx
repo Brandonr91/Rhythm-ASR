@@ -9,6 +9,29 @@ interface SpeakersTabProps {
 }
 
 type ConfidenceTier = "high" | "possible" | "low";
+type SpeakerSortMode = "order" | "name";
+
+const STORAGE_SPEAKER_SORT = "rhythm_asr_speaker_sort_v1";
+
+function loadSpeakerSortMode(): SpeakerSortMode {
+  try {
+    return window.localStorage.getItem(STORAGE_SPEAKER_SORT) === "name" ? "name" : "order";
+  } catch {
+    return "order";
+  }
+}
+
+function saveSpeakerSortMode(mode: SpeakerSortMode): void {
+  try {
+    window.localStorage.setItem(STORAGE_SPEAKER_SORT, mode);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function normalizeSpeakerSortKey(label: string): string {
+  return label.trim().replace(/^@+/, "").trim();
+}
 
 interface SuggestedMerge {
   pairKey: string;
@@ -92,8 +115,42 @@ export function SpeakersTab({
     loadPersistedIgnoredPairs()
   );
   const [sessionIgnored, setSessionIgnored] = useState<string[]>([]);
+  const [sortMode, setSortMode] = useState<SpeakerSortMode>(() => loadSpeakerSortMode());
   const [mergingKey, setMergingKey] = useState<string | null>(null);
   const mergingRef = useRef(false);
+
+  const handleSortModeChange = (nextMode: SpeakerSortMode) => {
+    setSortMode(nextMode);
+    saveSpeakerSortMode(nextMode);
+  };
+
+  const sortedSessionSpeakers = useMemo(() => {
+    if (sortMode === "order") return speakers;
+    return [...speakers].sort((a, b) => {
+      const aAuto = isAutoSpeakerLabel(a.label);
+      const bAuto = isAutoSpeakerLabel(b.label);
+      // Named speakers A-Z at top; unnamed "Speaker N" placeholders at bottom
+      if (aAuto !== bAuto) {
+        return aAuto ? 1 : -1;
+      }
+      const cmp = normalizeSpeakerSortKey(a.label).localeCompare(
+        normalizeSpeakerSortKey(b.label),
+        undefined,
+        { numeric: true, sensitivity: "base" }
+      );
+      if (cmp !== 0) return cmp;
+      return a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: "base" });
+    });
+  }, [sortMode, speakers]);
+
+  const sortedSavedVoiceprints = useMemo(() => {
+    return [...savedVoiceprints].sort((a, b) =>
+      normalizeSpeakerSortKey(a).localeCompare(normalizeSpeakerSortKey(b), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      })
+    );
+  }, [savedVoiceprints]);
 
   const ignoredSet = useMemo(
     () => new Set([...persistedIgnored, ...sessionIgnored]),
@@ -366,13 +423,35 @@ export function SpeakersTab({
           <h2 className="panel-heading" style={{ margin: 0 }}>
             Session speakers
           </h2>
-          <button
-            className="btn btn-danger"
-            type="button"
-            onClick={() => void onAction("reset_speakers")}
-          >
-            Reset session speakers
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {speakers.length > 1 ? (
+              <div className="segmented" role="group" aria-label="Sort session speakers">
+                <button
+                  type="button"
+                  aria-pressed={sortMode === "order"}
+                  title="Order speakers by arrival in session"
+                  onClick={() => handleSortModeChange("order")}
+                >
+                  Order
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={sortMode === "name"}
+                  title="Sort named speakers A-Z first, unnamed speakers at bottom"
+                  onClick={() => handleSortModeChange("name")}
+                >
+                  By name
+                </button>
+              </div>
+            ) : null}
+            <button
+              className="btn btn-danger"
+              type="button"
+              onClick={() => void onAction("reset_speakers")}
+            >
+              Reset session speakers
+            </button>
+          </div>
         </div>
 
         {speakers.length === 0 ? (
@@ -381,7 +460,7 @@ export function SpeakersTab({
           </p>
         ) : (
           <div className="speaker-list">
-            {speakers.map((sp) => {
+            {sortedSessionSpeakers.map((sp) => {
               const hasRanked = Array.isArray(sp.merge_candidates);
               const candidates: MergeCandidate[] = hasRanked
                 ? sp.merge_candidates!
@@ -518,13 +597,13 @@ export function SpeakersTab({
 
       <div className="section-block">
         <h3 className="section-title">Saved voiceprints</h3>
-        {savedVoiceprints.length === 0 ? (
+        {sortedSavedVoiceprints.length === 0 ? (
           <p style={{ margin: 0, color: "var(--text-muted)" }}>
             No persistent voiceprints saved yet.
           </p>
         ) : (
           <div className="speaker-list">
-            {savedVoiceprints.map((name) => (
+            {sortedSavedVoiceprints.map((name) => (
               <div key={name} className="speaker-item">
                 <span style={{ fontWeight: 600 }}>{name}</span>
                 <button

@@ -153,9 +153,11 @@ export function compileKeywordWatch(raw: string): CompiledKeywordWatch | null {
   }
 }
 
+const TR_TAG_OPENER_RE = /\[[A-Z]{2,4}:\s/g;
+
 export function extractLogBodyOffset(line: string): number {
   if (!line) return 0;
-  const spMatch = /^\[\d{2}:\d{2}:\d{2}\]\s+[^:\r\n]{1,48}:\s*/.exec(line);
+  const spMatch = /^\[\d{2}:\d{2}:\d{2}\]\s+[^:\[\]\r\n]{1,48}:\s*/.exec(line);
   if (spMatch) return spMatch[0].length;
   const tsMatch = /^\[\d{2}:\d{2}:\d{2}\]\s*/.exec(line);
   if (tsMatch) return tsMatch[0].length;
@@ -169,6 +171,15 @@ export function matchLogLineKeywords(
   if (!line || !compiled) return { terms: [], spans: [] };
   const startOffset = extractLogBodyOffset(line);
   if (startOffset >= line.length) return { terms: [], spans: [] };
+
+  const openerRanges: [number, number][] = [];
+  if (line.indexOf("[", startOffset) !== -1) {
+    TR_TAG_OPENER_RE.lastIndex = startOffset;
+    let om: RegExpExecArray | null;
+    while ((om = TR_TAG_OPENER_RE.exec(line)) !== null) {
+      openerRanges.push([om.index, om.index + om[0].length]);
+    }
+  }
 
   const terms: string[] = [];
   const seen = new Set<string>();
@@ -184,6 +195,12 @@ export function matchLogLineKeywords(
     }
     const s = m.index;
     const e = s + hit.length;
+    if (
+      openerRanges.length > 0 &&
+      openerRanges.some(([os, oe]) => !(e <= os || s >= oe))
+    ) {
+      continue;
+    }
     spans.push([s, e]);
     const low = hit.toLowerCase();
     if (!seen.has(low)) {

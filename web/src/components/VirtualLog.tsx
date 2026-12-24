@@ -68,6 +68,72 @@ function findRowAtOffset(offsets: Float64Array, targetY: number, count: number):
   return lo;
 }
 
+type TaggedHighlightSpan = {
+  start: number;
+  end: number;
+  kind: "search" | "kw";
+  searchIdx: number;
+};
+
+const TR_BADGE_RE = /\[[A-Z]{2,4}:\s+[^\]]+\]/g;
+
+function findTranslationBadgeRanges(line: string, fromIndex: number): [number, number][] {
+  if (line.indexOf("[", fromIndex) === -1) return [];
+  TR_BADGE_RE.lastIndex = fromIndex;
+  const out: [number, number][] = [];
+  let m: RegExpExecArray | null;
+  while ((m = TR_BADGE_RE.exec(line)) !== null) {
+    out.push([m.index, m.index + m[0].length]);
+  }
+  return out;
+}
+
+function renderHighlightedSlice(
+  line: string,
+  sliceStart: number,
+  sliceEnd: number,
+  tagged: TaggedHighlightSpan[],
+  isActiveRow: boolean,
+  keyPrefix: string
+): React.ReactNode {
+  if (sliceEnd <= sliceStart) return null;
+  const parts: React.ReactNode[] = [];
+  let cursor = sliceStart;
+  for (let idx = 0; idx < tagged.length; idx += 1) {
+    const seg = tagged[idx];
+    if (seg.end <= sliceStart || seg.start >= sliceEnd) continue;
+    const s = Math.max(cursor, seg.start);
+    const e = Math.min(sliceEnd, Math.max(s, seg.end));
+    if (s > cursor) {
+      parts.push(line.slice(cursor, s));
+    }
+    if (e > s) {
+      if (seg.kind === "search") {
+        parts.push(
+          <mark
+            key={`${keyPrefix}-m-${idx}`}
+            className="log-mark"
+            data-active={isActiveRow && seg.searchIdx === 0 ? "true" : "false"}
+          >
+            {line.slice(s, e)}
+          </mark>
+        );
+      } else {
+        parts.push(
+          <mark key={`${keyPrefix}-kw-${idx}`} className="log-kw-mark">
+            {line.slice(s, e)}
+          </mark>
+        );
+      }
+    }
+    cursor = e;
+  }
+  if (cursor < sliceEnd) {
+    parts.push(line.slice(cursor, sliceEnd));
+  }
+  return parts.length === 1 ? parts[0] : parts;
+}
+
 function renderHighlightedLine(
   line: string,
   spans: [number, number][],
@@ -75,11 +141,34 @@ function renderHighlightedLine(
   isActiveRow: boolean,
   speakerColors: Map<string, string>
 ): React.ReactNode {
-  const tsMatch = /^(\[\d{2}:\d{2}:\d{2}\]\s*)([^:]{1,48}:\s*)?(.*)$/.exec(line);
+  const tsMatch = /^(\[\d{2}:\d{2}:\d{2}\]\s*)([^:\[\]\r\n]{1,48}:\s*)?(.*)$/.exec(line);
+  const prefixLen = tsMatch ? tsMatch[1].length + (tsMatch[2] ? tsMatch[2].length : 0) : 0;
+  const badgeRanges = findTranslationBadgeRanges(line, prefixLen);
+
   if (!spans.length && !kwSpans.length && tsMatch) {
     const [, ts, sp, body] = tsMatch;
     const spName = sp ? sp.replace(/:\s*$/, "") : "";
     const color = spName ? speakerColors.get(spName) : undefined;
+    let bodyNode: React.ReactNode = body;
+    if (badgeRanges.length > 0) {
+      const bParts: React.ReactNode[] = [];
+      let cur = prefixLen;
+      badgeRanges.forEach(([bs, be], bi) => {
+        if (bs > cur) {
+          bParts.push(line.slice(cur, bs));
+        }
+        bParts.push(
+          <span key={`tr-${bi}`} className="log-tr-suffix">
+            {line.slice(bs, be)}
+          </span>
+        );
+        cur = be;
+      });
+      if (cur < line.length) {
+        bParts.push(line.slice(cur));
+      }
+      bodyNode = bParts;
+    }
     return (
       <>
         <span className="log-ts tabular">{ts}</span>
@@ -88,12 +177,12 @@ function renderHighlightedLine(
             {sp}
           </span>
         ) : null}
-        <span>{body}</span>
+        <span>{bodyNode}</span>
       </>
     );
   }
 
-  const tagged: { start: number; end: number; kind: "search" | "kw"; searchIdx: number }[] = [];
+  const tagged: TaggedHighlightSpan[] = [];
   spans.forEach(([s, e], idx) => {
     tagged.push({ start: s, end: e, kind: "search", searchIdx: idx });
   });
@@ -109,7 +198,6 @@ function renderHighlightedLine(
   let cursor = 0;
   if (tsMatch) {
     const [, ts, sp] = tsMatch;
-    const prefixLen = ts.length + (sp ? sp.length : 0);
     if (tagged.length > 0 && tagged[0].start >= prefixLen) {
       const spName = sp ? sp.replace(/:\s*$/, "") : "";
       const color = spName ? speakerColors.get(spName) : undefined;
@@ -128,35 +216,20 @@ function renderHighlightedLine(
       cursor = prefixLen;
     }
   }
-  tagged.forEach((seg, idx) => {
-    const s = Math.max(cursor, Math.min(line.length, seg.start));
-    const e = Math.max(s, Math.min(line.length, seg.end));
-    if (s > cursor) {
-      parts.push(line.slice(cursor, s));
+  badgeRanges.forEach(([bs, be], bi) => {
+    if (bs < cursor) return;
+    if (bs > cursor) {
+      parts.push(renderHighlightedSlice(line, cursor, bs, tagged, isActiveRow, `pre-${bi}`));
     }
-    if (e > s) {
-      if (seg.kind === "search") {
-        parts.push(
-          <mark
-            key={`m-${idx}`}
-            className="log-mark"
-            data-active={isActiveRow && seg.searchIdx === 0 ? "true" : "false"}
-          >
-            {line.slice(s, e)}
-          </mark>
-        );
-      } else {
-        parts.push(
-          <mark key={`kw-${idx}`} className="log-kw-mark">
-            {line.slice(s, e)}
-          </mark>
-        );
-      }
-    }
-    cursor = e;
+    parts.push(
+      <span key={`trh-${bi}`} className="log-tr-suffix">
+        {renderHighlightedSlice(line, bs, be, tagged, isActiveRow, `in-${bi}`)}
+      </span>
+    );
+    cursor = be;
   });
   if (cursor < line.length) {
-    parts.push(line.slice(cursor));
+    parts.push(renderHighlightedSlice(line, cursor, line.length, tagged, isActiveRow, "tail"));
   }
   return parts;
 }

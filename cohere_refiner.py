@@ -165,11 +165,37 @@ def _split_long_audio(pcm_16k: np.ndarray) -> list[np.ndarray]:
     return [c for c in chunks if c.size > 0]
 
 
+DEFAULT_COHERE_TRAINED_LANGS: frozenset[str] = frozenset(
+    {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
+)
+
+
 class _CohereTokenizer:
     """Minimal pure-Python decoder for Cohere Transcribe 2 tokenizer.json."""
 
     def __init__(self, tokenizer_path: Path) -> None:
         raw = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+        self.supported_langs: frozenset[str] = DEFAULT_COHERE_TRAINED_LANGS
+        proc_path = tokenizer_path.parent / "processor_config.json"
+        if proc_path.is_file():
+            try:
+                proc_raw = json.loads(proc_path.read_text(encoding="utf-8"))
+                lang_slot = (proc_raw.get("prompt_slots") or {}).get("language") or {}
+                vals = lang_slot.get("values")
+                if isinstance(vals, (list, tuple, set)):
+                    parsed = frozenset(
+                        str(v).strip().lower() for v in vals if str(v).strip()
+                    ) - {"unklang", "auto"}
+                    if parsed:
+                        self.supported_langs = parsed
+                elif isinstance(vals, dict):
+                    parsed = frozenset(
+                        str(k).strip().lower() for k in vals.keys() if str(k).strip()
+                    ) - {"unklang", "auto"}
+                    if parsed:
+                        self.supported_langs = parsed
+            except Exception:
+                pass
         vocab = raw.get("model", {}).get("vocab", {})
         self.tok_to_id: dict[str, int] = {}
         self.id_to_tok: dict[int, str] = {}
@@ -197,13 +223,20 @@ class _CohereTokenizer:
         self.nospeech_id = self.tok_to_id.get("<|nospeech|>", 1)
 
     def build_prompt_ids(self, language: str = "en", mode: str = "clean", pnc: bool = True) -> list[int]:
+        lang_norm = (language or "").strip().lower()
+        if not lang_norm or lang_norm == "auto" or lang_norm not in self.supported_langs:
+            lang_tok = "<|unklang|>"
+        else:
+            lang_tok = f"<|{lang_norm}|>"
+            if lang_tok not in self.tok_to_id:
+                lang_tok = "<|unklang|>"
         tokens = [
             "\u2581",
             "<|startofcontext|>",
             "<|startoftranscript|>",
             "<|pnc|>" if pnc else "<|nopnc|>",
             f"<|{mode}|>",
-            f"<|{language}|>" if language else "<|unklang|>",
+            lang_tok,
         ]
         ids: list[int] = []
         for t in tokens:
@@ -391,7 +424,21 @@ class CohereTranscribeOnnx:
         self._shrink_next = False
         self.active_provider = ""
 
-    def _recognize_chunk_cpu(self, feats: np.ndarray, max_new_tokens: int) -> str:
+    def _resolve_prompt_ids(self, language: str | None = None) -> list[int]:
+        assert self._tok is not None
+        if language is None:
+            return self._prompt_ids
+        lang_norm = language.strip().lower()
+        if lang_norm == (self.language or "").strip().lower():
+            return self._prompt_ids
+        return self._tok.build_prompt_ids(language=lang_norm, mode=self.transcript_mode, pnc=True)
+
+    def _recognize_chunk_cpu(
+        self,
+        feats: np.ndarray,
+        max_new_tokens: int,
+        prompt_ids: list[int] | None = None,
+    ) -> str:
         assert self._enc is not None and self._dec is not None and self._tok is not None
         enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats})[0]
         if enc_hidden.dtype != self._dec_enc_dtype:
@@ -404,7 +451,8 @@ class CohereTranscribeOnnx:
         }
 
         generated: list[int] = []
-        input_ids = np.array([self._prompt_ids], dtype=np.int64)
+        pids = prompt_ids if prompt_ids is not None else self._prompt_ids
+        input_ids = np.array([pids], dtype=np.int64)
         eos_id = self._tok.eos_id
         nospeech_id = self._tok.nospeech_id
 
@@ -426,7 +474,12 @@ class CohereTranscribeOnnx:
 
         return self._tok.decode(generated)
 
-    def _recognize_chunk_cuda_iobinding(self, feats: np.ndarray, max_new_tokens: int) -> str:
+    def _recognize_chunk_cuda_iobinding(
+        self,
+        feats: np.ndarray,
+        max_new_tokens: int,
+        prompt_ids: list[int] | None = None,
+    ) -> str:
         """Keep encoder_hidden_states and KV caches GPU-resident across all decode tokens.
 
         Uses dedicated prefill + ping-pong decode IOBindings so no IOBinding's outputs
@@ -474,7 +527,8 @@ class CohereTranscribeOnnx:
 
             # 2. Step 0 (prefill): compute initial logits + decoder KV + constant encoder KV on CUDA
             io_prefill = self._dec.io_binding()
-            prompt_arr = np.ascontiguousarray(np.array([self._prompt_ids], dtype=np.int64))
+            pids = prompt_ids if prompt_ids is not None else self._prompt_ids
+            prompt_arr = np.ascontiguousarray(np.array([pids], dtype=np.int64))
             io_prefill.bind_cpu_input("input_ids", prompt_arr)
             io_prefill.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
 
@@ -547,7 +601,7 @@ class CohereTranscribeOnnx:
 
         return self._tok.decode(generated)
 
-    def _recognize_chunk(self, pcm_16k: np.ndarray) -> str:
+    def _recognize_chunk(self, pcm_16k: np.ndarray, prompt_ids: list[int] | None = None) -> str:
         assert self._enc is not None and self._dec is not None and self._tok is not None
         feats = extract_cohere_features(pcm_16k)
         if feats.shape[1] == 0:
@@ -557,15 +611,22 @@ class CohereTranscribeOnnx:
         max_new_tokens = min(448, max(64, int(dur_s * 12) + 32))
 
         if self.active_provider == "CUDAExecutionProvider" and self._ort is not None:
-            return self._recognize_chunk_cuda_iobinding(feats, max_new_tokens)
-        return self._recognize_chunk_cpu(feats, max_new_tokens)
+            return self._recognize_chunk_cuda_iobinding(feats, max_new_tokens, prompt_ids=prompt_ids)
+        return self._recognize_chunk_cpu(feats, max_new_tokens, prompt_ids=prompt_ids)
 
-    def recognize(self, pcm_16k: np.ndarray, sample_rate: int = SAMPLE_RATE) -> str:
+    def recognize(
+        self,
+        pcm_16k: np.ndarray,
+        sample_rate: int = SAMPLE_RATE,
+        *,
+        language: str | None = None,
+    ) -> str:
         if self._enc is None:
             self.load()
         audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if audio.size == 0:
             return ""
+        pids = self._resolve_prompt_ids(language)
         chunks = _split_long_audio(audio)
-        parts = [self._recognize_chunk(c) for c in chunks]
+        parts = [self._recognize_chunk(c, prompt_ids=pids) for c in chunks]
         return " ".join(p for p in parts if p).strip()

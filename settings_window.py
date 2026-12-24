@@ -46,6 +46,8 @@ from PySide6.QtWidgets import (
 from gui_config import (
     LOOK_PRESETS,
     MODEL_PRESETS,
+    SOURCE_LANGUAGES,
+    SUBTITLE_LANGUAGES,
     apply_look_preset,
     apply_model_preset,
     save_config,
@@ -1911,6 +1913,53 @@ class SettingsWindow(QWidget):
             self.overlay_polish_switch,
             subtitle="Refines finished sentences right on screen",
         )
+
+        self.src_lang_combo = QComboBox()
+        for code, name in SOURCE_LANGUAGES:
+            self.src_lang_combo.addItem(f"{name} ({code})", code)
+        self._compact_combo(self.src_lang_combo, 200)
+        self.src_lang_combo.setMinimumWidth(165)
+        self.src_lang_combo.currentIndexChanged.connect(self._on_captions_changed)
+        mod_card.add_row(
+            "Spoken Source Language",
+            self.src_lang_combo,
+            subtitle="Used by Cohere Multi & Canary-1B Pass 2",
+        )
+
+        self.dual_sub_switch = self._new_switch(self._on_captions_changed)
+        mod_card.add_row(
+            "Dual-Language Subtitles",
+            self.dual_sub_switch,
+            subtitle="Show warm-gold translated line beneath spoken text",
+        )
+
+        self.tgt_lang_combo = QComboBox()
+        for code, name in SUBTITLE_LANGUAGES:
+            self.tgt_lang_combo.addItem(f"{name} ({code})", code)
+        self._compact_combo(self.tgt_lang_combo, 200)
+        self.tgt_lang_combo.setMinimumWidth(165)
+        self.tgt_lang_combo.currentIndexChanged.connect(self._on_captions_changed)
+        mod_card.add_row("Subtitle Target Language", self.tgt_lang_combo)
+
+        self.dual_trans_combo = QComboBox()
+        self.dual_trans_combo.addItem("Auto (Canary AST / Local LLM)", "auto")
+        self.dual_trans_combo.addItem("Canary-1B-v2 Native Speech AST", "canary_ast")
+        self.dual_trans_combo.addItem("Local / Configured LLM", "local_llm")
+        self._compact_combo(self.dual_trans_combo, 220)
+        self.dual_trans_combo.setMinimumWidth(175)
+        self.dual_trans_combo.currentIndexChanged.connect(self._on_captions_changed)
+        _, self.dual_trans_sub_lbl = mod_card.add_row(
+            "Subtitle Translator",
+            self.dual_trans_combo,
+            subtitle="Auto uses Canary-1B AST when loaded, otherwise Analyzer LLM",
+        )
+
+        self.dual_log_switch = self._new_switch(self._on_captions_changed)
+        mod_card.add_row(
+            "Log Translations in Transcript",
+            self.dual_log_switch,
+            subtitle="Appends [LANG: translation] to saved transcript turns",
+        )
         col.addWidget(mod_card)
 
         # TEXT FORMATTING
@@ -2093,7 +2142,7 @@ class SettingsWindow(QWidget):
         as_card.add_row("Replay Window", self.replay_buf_s_spin)
 
         self.recap_window_spin = QSpinBox()
-        self.recap_window_spin.setRange(1, 15)
+        self.recap_window_spin.setRange(1, 30)
         self.recap_window_spin.setSuffix(" min")
         self.recap_window_spin.valueChanged.connect(self._on_captions_changed)
         as_card.add_row(
@@ -3188,6 +3237,21 @@ class SettingsWindow(QWidget):
         idx_rp = self.refiner_prec_combo.findData(cfg.refiner_precision)
         if idx_rp >= 0:
             self.refiner_prec_combo.setCurrentIndex(idx_rp)
+        idx_sl = self.src_lang_combo.findData(cfg.source_language)
+        if idx_sl >= 0:
+            self.src_lang_combo.setCurrentIndex(idx_sl)
+        self.dual_sub_switch.set_checked_instant(bool(cfg.dual_subtitles_enabled))
+        idx_tl = self.tgt_lang_combo.findData(cfg.target_language)
+        if idx_tl >= 0:
+            self.tgt_lang_combo.setCurrentIndex(idx_tl)
+        idx_dt = self.dual_trans_combo.findData(cfg.dual_translator)
+        if idx_dt >= 0:
+            self.dual_trans_combo.setCurrentIndex(idx_dt)
+        self.dual_log_switch.set_checked_instant(bool(cfg.dual_log_translations))
+        self.tgt_lang_combo.setEnabled(bool(cfg.dual_subtitles_enabled))
+        self.dual_trans_combo.setEnabled(bool(cfg.dual_subtitles_enabled))
+        self.dual_log_switch.setEnabled(bool(cfg.dual_subtitles_enabled))
+        self._sync_dual_trans_subtitle(cfg)
         if self.refiner_sub_lbl is not None:
             m_lbl = {
                 "cohere-2b": "Cohere Transcribe 2 (2B, Multi)",
@@ -3388,12 +3452,35 @@ class SettingsWindow(QWidget):
         gc.collect()
         self.refresh()
 
+    def _sync_dual_trans_subtitle(self, cfg: OverlayConfig) -> None:
+        lbl = getattr(self, "dual_trans_sub_lbl", None)
+        if lbl is None:
+            return
+        if cfg.dual_translator == "canary_ast":
+            if not cfg.refiner_enabled or cfg.refiner_model != "canary-1b":
+                lbl.setText("Requires 2nd-Pass GPU Polish enabled with Canary 1B v2 (Multi)")
+            else:
+                lbl.setText("0 extra VRAM GPU speech translation (EN <-> 25 European languages)")
+        elif cfg.dual_translator == "local_llm":
+            lbl.setText("Uses Analyzer LLM endpoint for all 16 languages (incl. Hebrew & Yiddish)")
+        else:
+            lbl.setText("Auto uses Canary-1B AST when loaded, otherwise Analyzer LLM")
+
     def _on_captions_changed(self) -> None:
         if self._syncing:
             return
         cfg = self.ctrl.cfg
         cfg.refiner_enabled = self.refiner_switch.isChecked()
         cfg.overlay_polish_enabled = self.overlay_polish_switch.isChecked()
+        cfg.source_language = str(self.src_lang_combo.currentData() or "en")
+        cfg.dual_subtitles_enabled = self.dual_sub_switch.isChecked()
+        cfg.target_language = str(self.tgt_lang_combo.currentData() or "en")
+        cfg.dual_translator = str(self.dual_trans_combo.currentData() or "auto")
+        cfg.dual_log_translations = self.dual_log_switch.isChecked()
+        self.tgt_lang_combo.setEnabled(cfg.dual_subtitles_enabled)
+        self.dual_trans_combo.setEnabled(cfg.dual_subtitles_enabled)
+        self.dual_log_switch.setEnabled(cfg.dual_subtitles_enabled)
+        self._sync_dual_trans_subtitle(cfg)
         if not cfg.refiner_enabled:
             self.ctrl.refiner.unload()
             gc.collect()

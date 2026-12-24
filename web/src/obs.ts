@@ -282,8 +282,9 @@ function computeEffectiveStyle(
   const align: "left" | "center" | "right" =
     ov.align ??
     (cfg.align === "left" || cfg.align === "right" ? cfg.align : "center");
+  const minObsLines = cfg.dual_subtitles_enabled ? 2 : 1;
   const maxLines =
-    ov.maxLines ?? Math.max(1, Math.min(12, Math.round(Number(cfg.max_lines) || 3)));
+    ov.maxLines ?? Math.max(minObsLines, Math.min(12, Math.round(Number(cfg.max_lines) || 3)));
 
   const flowMode = cfg.flow_mode === "pop" ? "pop" : "rollup";
   const animateRollup =
@@ -330,7 +331,7 @@ function computeEffectiveStyle(
 }
 
 function lineSignature(ln: CaptionLine): string {
-  return `${ln.speaker_id}|${ln.text}`;
+  return `${ln.is_translation ? 1 : 0}|${ln.speaker_id}|${ln.text}`;
 }
 
 function didLinesRoll(
@@ -457,13 +458,15 @@ function bootObsOverlay(): void {
       }
 
       const glyphs = document.createElement("span");
-      glyphs.className = "obs-glyphs";
+      glyphs.className = ln.is_translation
+        ? "obs-glyphs obs-glyphs-translation"
+        : "obs-glyphs";
       if (style.shadowCss !== "none") {
         glyphs.style.filter = style.shadowCss;
       }
 
       let prefixText = "";
-      if (style.showSpeakers) {
+      if (style.showSpeakers && !ln.is_translation) {
         if (ln.speaker_prefix) {
           prefixText = ln.speaker_prefix;
         } else if (

@@ -105,6 +105,7 @@ from text_format import (
 from transcript_analyzer import (
     AnalysisOptions,
     run_catch_me_up,
+    translate_utterance_llm,
     validate_catch_me_up_lines,
 )
 from ui_theme import UI_THEMES, build_stylesheet
@@ -168,9 +169,10 @@ def _setup_logging() -> None:
     threading.excepthook = _log_thread_exc
 
 
-def _make_font(cfg: OverlayConfig) -> QFont:
+def _make_font(cfg: OverlayConfig, scale: float = 1.0) -> QFont:
     font = QFont(cfg.font_family)
-    font.setPixelSize(max(12, int(cfg.font_size)))
+    px = max(11, int(round(int(cfg.font_size) * float(scale))))
+    font.setPixelSize(px)
     font.setBold(cfg.bold)
     font.setItalic(cfg.italic)
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
@@ -206,7 +208,8 @@ def _gaussian_blur_alpha(alpha_2d: np.ndarray, sigma_px: float) -> np.ndarray:
 
 def _block_height(cfg: OverlayConfig) -> int:
     fm = QFontMetricsF(_make_font(cfg))
-    lines = max(1, int(cfg.max_lines))
+    min_lines = 2 if getattr(cfg, "dual_subtitles_enabled", False) else 1
+    lines = max(min_lines, int(cfg.max_lines))
     return int(
         fm.height()
         + (lines - 1) * fm.height() * cfg.line_spacing
@@ -1044,8 +1047,11 @@ class CaptionOverlay(QWidget):
 
         self.apply_config(initial=True)
 
-    def make_fits_fn(self):
-        fm = self._cached_fm or QFontMetricsF(_make_font(self.cfg))
+    def make_fits_fn(self, *, scale: float = 1.0):
+        if scale < 0.99:
+            fm = getattr(self, "_cached_tr_fm", None) or QFontMetricsF(_make_font(self.cfg, scale=scale))
+        else:
+            fm = self._cached_fm or QFontMetricsF(_make_font(self.cfg))
         avail = max(120.0, float(self.width()) - 2.0 * (_effect_margin(self.cfg) + self.cfg.padding_x))
         upper = self.cfg.uppercase
         return lambda text: fm.horizontalAdvance(text.upper() if upper else text) <= avail
@@ -1144,6 +1150,8 @@ class CaptionOverlay(QWidget):
         self._line_cache.clear()
         self._cached_font = _make_font(self.cfg)
         self._cached_fm = QFontMetricsF(self._cached_font)
+        self._cached_tr_font = _make_font(self.cfg, scale=0.86)
+        self._cached_tr_fm = QFontMetricsF(self._cached_tr_font)
         w = max(self.MIN_WIDTH, int(self.cfg.width))
         h = _block_height(self.cfg)
         if self.cfg.x is None or self.cfg.y is None or not self._on_any_screen(self.cfg.x, self.cfg.y, w, h):
@@ -1345,8 +1353,10 @@ class CaptionOverlay(QWidget):
         fm: QFontMetricsF,
         margin: float,
         dpr: float,
+        *,
+        is_translation: bool = False,
     ) -> tuple[QPixmap, float, float]:
-        key = (prefix, body, sp_hex, self._style_cache_key(dpr))
+        key = (prefix, body, sp_hex, is_translation, self._style_cache_key(dpr))
         cached = self._line_cache.get(key)
         if cached is not None:
             self._line_cache.move_to_end(key)
@@ -1404,12 +1414,13 @@ class CaptionOverlay(QWidget):
         if outline_pen is not None:
             p.strokePath(combined_path, outline_pen)
 
+        fill_color = QColor("#FFFFD580") if is_translation else QColor(self.cfg.text_color)
         if has_colored_prefix and prefix_path is not None and body_path is not None:
             p.fillPath(prefix_path, QColor(sp_hex))
             if body:
-                p.fillPath(body_path, QColor(self.cfg.text_color))
+                p.fillPath(body_path, fill_color)
         else:
-            p.fillPath(combined_path, QColor(self.cfg.text_color))
+            p.fillPath(combined_path, fill_color)
 
         # True separable Gaussian drop shadow composited BEHIND the foreground using its exact alpha silhouette
         shadow = QColor(self.cfg.shadow_color)
@@ -1488,6 +1499,8 @@ class CaptionOverlay(QWidget):
         p.setOpacity(opacity)
         font = self._cached_font or _make_font(self.cfg)
         fm = self._cached_fm or QFontMetricsF(font)
+        tr_font = getattr(self, "_cached_tr_font", None) or _make_font(self.cfg, scale=0.86)
+        tr_fm = getattr(self, "_cached_tr_fm", None) or QFontMetricsF(tr_font)
         step = fm.height() * self.cfg.line_spacing
         margin = _effect_margin(self.cfg)
         dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -1504,8 +1517,24 @@ class CaptionOverlay(QWidget):
             body = dl.text.upper() if self.cfg.uppercase else dl.text
             if not (prefix or body):
                 continue
-            sp_hex = speaker_color(dl.speaker_id) if (prefix and self.cfg.speaker_colors_enabled and dl.speaker_id) else ""
-            pm, w, pad_x = self._get_line_pixmap(prefix, body, sp_hex, font, fm, margin, dpr)
+            is_tr = bool(dl.is_translation)
+            line_font = tr_font if is_tr else font
+            line_fm = tr_fm if is_tr else fm
+            sp_hex = (
+                speaker_color(dl.speaker_id)
+                if (prefix and not is_tr and self.cfg.speaker_colors_enabled and dl.speaker_id)
+                else ""
+            )
+            pm, w, pad_x = self._get_line_pixmap(
+                prefix,
+                body,
+                sp_hex,
+                line_font,
+                line_fm,
+                margin,
+                dpr,
+                is_translation=is_tr,
+            )
 
             baseline = last_baseline - (len(lines) - 1 - i) * step
             if self.cfg.align == "left":
@@ -1515,7 +1544,7 @@ class CaptionOverlay(QWidget):
             else:
                 x = (left + right - w) / 2.0
 
-            top = baseline - fm.ascent()
+            top = baseline - line_fm.ascent()
             draw_items.append((pm, x - pad_x, top - margin))
             if self.cfg.background in ("line", "block"):
                 boxes.append(
@@ -1523,7 +1552,7 @@ class CaptionOverlay(QWidget):
                         x - self.cfg.padding_x,
                         top - self.cfg.padding_y,
                         w + 2 * self.cfg.padding_x,
-                        fm.height() + 2 * self.cfg.padding_y,
+                        line_fm.height() + 2 * self.cfg.padding_y,
                     )
                 )
 
@@ -1913,6 +1942,7 @@ class QtBridgeAdapter(QObject):
 
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str)
+    transcript_translated = Signal(int, str, str)
     speaker_polished = Signal(int, str)
     speaker_merged = Signal(str, str)
 
@@ -1940,7 +1970,13 @@ class OverlayApp(QObject):
             provider=self.cfg.provider,
             model_kind=self.cfg.refiner_model,
             precision=self.cfg.refiner_precision,
+            source_language=self.cfg.source_language,
+            dual_subtitles_enabled=self.cfg.dual_subtitles_enabled,
+            target_language=self.cfg.target_language,
+            dual_translator=self.cfg.dual_translator,
             on_refined=self.transcript_refined.emit,
+            on_translated=self.transcript_translated.emit,
+            llm_translate_fn=self._translate_via_llm,
         )
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
@@ -1985,6 +2021,7 @@ class OverlayApp(QObject):
         self.worker.idle_auto_stopped.connect(self._on_idle_auto_stopped)
         self.standby_watchdog.audio_reminder.connect(self._on_standby_audio_reminder)
         self.transcript_refined.connect(self._on_transcript_refined)
+        self.transcript_translated.connect(self._on_transcript_translated)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
 
@@ -2080,6 +2117,7 @@ class OverlayApp(QObject):
                     "speaker_prefix": dl.speaker_prefix,
                     "color": raw_sp_color if use_colors else "",
                     "speaker_color": raw_sp_color,
+                    "is_translation": bool(dl.is_translation),
                 }
             )
         return out
@@ -2156,6 +2194,7 @@ class OverlayApp(QObject):
             self.cfg,
             fits_px=self.overlay.make_fits_fn(),
             resolve_name=self.diarizer.display_name,
+            fits_tr_px=self.overlay.make_fits_fn(scale=0.86),
         )
         self._set_overlay_lines(dlines)
 
@@ -2528,7 +2567,7 @@ class OverlayApp(QObject):
 
     def trigger_catch_me_up(self, window_min: int | None = None) -> None:
         """Open compact native Catch Me Up popup and mirror live recap stream to Web PWA without pausing."""
-        w_min = max(1, min(15, int(window_min if window_min is not None else self.cfg.recap_window_min)))
+        w_min = max(1, min(30, int(window_min if window_min is not None else self.cfg.recap_window_min)))
         self._cancel_desktop_recap()
 
         if self._recap_dialog is None:
@@ -2650,6 +2689,7 @@ class OverlayApp(QObject):
         th.start()
 
     def clear_transcript(self) -> None:
+        self.refiner.bump_epoch()
         self.transcript.clear()
         self._kw_tracker.reset()
         self._turn_spans.clear()
@@ -2918,6 +2958,10 @@ class OverlayApp(QObject):
             provider=cfg.provider,
             model_kind=cfg.refiner_model,
             precision=cfg.refiner_precision,
+            source_language=cfg.source_language,
+            dual_subtitles_enabled=cfg.dual_subtitles_enabled,
+            target_language=cfg.target_language,
+            dual_translator=cfg.dual_translator,
         )
 
         # Unload speaker model if disabled, model changed, or provider changed
@@ -3016,6 +3060,12 @@ class OverlayApp(QObject):
             enabled=bool(self.cfg.replay_buffer_enabled),
             seconds=int(self.cfg.replay_buffer_seconds),
         )
+        self.refiner.configure(
+            source_language=self.cfg.source_language,
+            dual_subtitles_enabled=bool(self.cfg.dual_subtitles_enabled),
+            target_language=self.cfg.target_language,
+            dual_translator=self.cfg.dual_translator,
+        )
         self._sync_keyword_watch()
         self.overlay.apply_config()
         self._render_buffer()
@@ -3051,27 +3101,64 @@ class OverlayApp(QObject):
                 self._analyzer_dialog = None
         self._publish_config()
 
+    def _translate_via_llm(
+        self,
+        text: str,
+        src_lang: str,
+        tgt_lang: str,
+        cancel_evt: threading.Event | None = None,
+    ) -> str:
+        return translate_utterance_llm(
+            text,
+            source_lang=src_lang,
+            target_lang=tgt_lang,
+            provider=self.cfg.summary_provider,
+            model=self.cfg.summary_model,
+            base_url=self.cfg.summary_base_url,
+            api_key_env=self.cfg.summary_api_key_env,
+            keep_alive="5m",
+            timeout=12.0,
+            cancel_evt=cancel_evt,
+        )
+
+    def _get_turn_pass1_text(self, entry_idx: int) -> str:
+        if 0 <= entry_idx < len(self.transcript._records):
+            return self.transcript._records[entry_idx].text
+        if entry_idx in self._turn_spans:
+            s_seq, e_seq, _ = self._turn_spans[entry_idx]
+            return self.buffer.span_text(s_seq, e_seq, self.cfg)
+        return ""
+
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
         need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
+        need_dual = bool(self.cfg.dual_subtitles_enabled)
+        if not need_ref and not need_sp and not need_dual:
+            return
+        p1_text = self._get_turn_pass1_text(entry_idx)
         if not need_ref and not need_sp:
+            if need_dual and p1_text:
+                self.refiner.submit_text_translation(entry_idx, p1_text)
             return
         trim_s = CaptureWorker.MID_STREAM_TRIM_TAIL_S if keep_tail_s > 0.0 else 0.0
         audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
         if audio.size >= SAMPLE_RATE:
             if need_ref:
                 ref_audio = CaptureWorker.trim_refiner_silence(audio)
-                p1_text = ""
-                if self.telemetry.enabled and 0 <= entry_idx < len(self.transcript._records):
-                    p1_text = self.transcript._records[entry_idx].text
-                self.refiner.submit(
+                submitted = self.refiner.submit(
                     entry_idx,
                     ref_audio,
                     raw_s=float(audio.size) / float(SAMPLE_RATE),
                     pass1_text=p1_text,
                 )
+                if not submitted and need_dual and p1_text:
+                    self.refiner.submit_text_translation(entry_idx, p1_text)
+            elif need_dual and p1_text:
+                self.refiner.submit_text_translation(entry_idx, p1_text)
             if need_sp:
                 self.diarizer.submit_utterance(entry_idx, audio)
+        elif need_dual and p1_text:
+            self.refiner.submit_text_translation(entry_idx, p1_text)
 
     def get_keyword_matcher(self) -> KeywordWatchMatcher:
         if not self.cfg.keyword_watch_enabled:
@@ -3218,6 +3305,39 @@ class OverlayApp(QObject):
         if self.cfg.overlay_polish_enabled and entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
+                self._render_buffer()
+
+    def _on_transcript_translated(self, entry_idx: int, translated_text: str, lang_code: str) -> None:
+        if not self.cfg.dual_subtitles_enabled or not translated_text:
+            return
+        updated: str | None = None
+        if self.cfg.dual_log_translations:
+            updated = self.transcript.set_entry_translation(
+                entry_idx,
+                translated_text,
+                lang_code,
+                self.cfg,
+            )
+            if updated:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event("update")
+        if self.cfg.keyword_watch_enabled:
+            if updated:
+                self._check_keyword_watch_turn(entry_idx, updated, body_only=True)
+            else:
+                sp_lbl = ""
+                if entry_idx in self._turn_spans and self._turn_spans[entry_idx][2]:
+                    sp_lbl = self.diarizer.display_name(self._turn_spans[entry_idx][2])
+                self._check_keyword_watch_turn(
+                    entry_idx,
+                    translated_text,
+                    fallback_speaker=sp_lbl,
+                    body_only=False,
+                )
+        if entry_idx in self._turn_spans:
+            start_seq, end_seq, _sp_id = self._turn_spans[entry_idx]
+            if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
                 self._render_buffer()
 
     def _on_speaker_polished(self, entry_idx: int, speaker_id: str) -> None:

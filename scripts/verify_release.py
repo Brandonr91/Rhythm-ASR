@@ -529,12 +529,14 @@ def stage_4_unit_regressions() -> None:
     _test_replay_clip_v2_1()
     _test_catch_me_up_v2_1()
     _test_keyword_watch_v2_1()
+    _test_dual_subtitles_v2_1()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
         "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
-        "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5, Keyword Watch & Mention Pings #6)"
+        "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5, Keyword Watch & Mention Pings #6, "
+        "Live Dual-Language Subtitles #9)"
     )
 
 
@@ -867,6 +869,9 @@ def _test_web_bridge_v2_wave0() -> None:
                 {"refiner_model": "invalid"},
                 {"refiner_precision": "invalid"},
                 {"speaker_model": "invalid"},
+                {"source_language": "klingon"},
+                {"target_language": "auto"},
+                {"dual_translator": "magic"},
             ):
                 st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(bad_patch).encode("utf-8"))
                 assert st == 400, f"Expected 400 for bad patch {bad_patch}, got {st}"
@@ -1698,13 +1703,21 @@ def _test_catch_me_up_v2_1() -> None:
         )
     assert "Shipping local GPU captions" in md and len(seen_tokens) == 1 and len(seen_statuses) >= 2
 
-    # 4. load_config() clamps recap_window_min (bool / under / over / invalid)
+    # 4. load_config() clamps recap_window_min (bool / under / over / invalid) + high-accuracy preset lookahead
     with tempfile.TemporaryDirectory() as td:
-        for raw_val, expected in ((True, 5), (0, 1), (99, 15), ("bad", 5)):
+        for raw_val, expected in ((True, 5), (0, 1), (30, 30), (99, 30), ("bad", 5)):
             cfg_p = Path(td) / "cfg_recap_test.json"
             cfg_p.write_text(json.dumps({"recap_window_min": raw_val}), encoding="utf-8")
             loaded = gui_config.load_config(cfg_p)
             assert loaded.recap_window_min == expected, f"Expected {expected} for {raw_val!r}, got {loaded.recap_window_min}"
+    for hi_preset in (
+        "Best \u00b7 Cohere 2B (Multi)",
+        "Verbatim \u00b7 TDT v3 FP32 (Multi)",
+        "Alt \u00b7 Canary 1B v2 (Multi)",
+    ):
+        assert gui_config.MODEL_PRESETS[hi_preset]["right_frames"] == 16, f"Expected 160ms lookahead on {hi_preset}"
+    for fast_preset in ("Fast \u00b7 Cohere Nano (Multi)", "Instant \u00b7 Live Only (EN)"):
+        assert gui_config.MODEL_PRESETS[fast_preset]["right_frames"] == 8, f"Expected 80ms lookahead on {fast_preset}"
 
 
 def _test_keyword_watch_v2_1() -> None:
@@ -1782,6 +1795,200 @@ def _test_keyword_watch_v2_1() -> None:
             cfg_p.write_text(json.dumps({"keyword_watch_cooldown_s": raw_val}), encoding="utf-8")
             loaded = gui_config.load_config(cfg_p)
             assert loaded.keyword_watch_cooldown_s == expected, f"Expected {expected} for {raw_val!r}, got {loaded.keyword_watch_cooldown_s}"
+
+
+def _test_dual_subtitles_v2_1() -> None:
+    import tempfile
+    import threading
+    import unittest.mock
+    import gui_config
+    import text_format
+    import transcript_analyzer as ta
+
+    # 1. Dual-line CaptionBuffer rendering + min 2 lines floor when dual_subtitles_enabled=True
+    cfg = gui_config.OverlayConfig(
+        dual_subtitles_enabled=True,
+        source_language="es",
+        target_language="en",
+        max_lines=1,
+        max_chars=60,
+        speaker_id_enabled=True,
+        speaker_show_on_overlay=True,
+    )
+    buf = text_format.CaptionBuffer()
+    s0 = buf.current_seq()
+    buf.add(["Hola", "amigos", "hoy."], "", cfg, now=1.0, speaker_id="Speaker 1")
+    e0 = buf.current_seq()
+    assert buf.set_span_translation(s0, e0, "Hello friends today.", "en") is True
+    dlines = buf.display_lines(cfg, resolve_name=lambda s: "Carlos")
+    assert len(dlines) == 2, f"Expected 2 lines (original + translation) even at max_lines=1, got {dlines}"
+    assert dlines[0].is_translation is False and "Carlos:" in dlines[0].speaker_prefix and "Hola amigos hoy." in dlines[0].text
+    assert dlines[1].is_translation is True and dlines[1].speaker_prefix == "" and dlines[1].text == "Hello friends today."
+
+    # 2. TranscriptLogger set_entry_translation preserves _group_records parity & TranscriptAnalyzer parsing
+    with tempfile.TemporaryDirectory() as td:
+        tl = text_format.TranscriptLogger(Path(td))
+        tl.add_words(["Shalom", "aleichem", "everyone."], now=10.0, cfg=cfg, speaker_label="Rachel", logging_enabled=True)
+        fl = tl.force_flush(cfg, logging_enabled=True)
+        assert fl is not None
+        idx, _ = fl
+        updated_line = tl.set_entry_translation(idx, "Peace [upon] you everyone.", "en", cfg)
+        assert updated_line is not None and "[EN: Peace (upon) you everyone.]" in updated_line
+        assert tl.entries == text_format.TranscriptLogger._group_records(tl._records)
+        parsed_turns = ta.parse_transcript_lines(tl.entries)
+        assert len(parsed_turns) == 1 and parsed_turns[0].speaker == "Rachel" and "[EN: Peace (upon) you everyone.]" in parsed_turns[0].text
+
+        # Speaker-less entry (`speaker_id_enabled=False`) must NOT misparse `[EN:` as a speaker label
+        cfg_nosp = gui_config.OverlayConfig(dual_subtitles_enabled=True, speaker_id_enabled=False)
+        tl2 = text_format.TranscriptLogger(Path(td))
+        tl2.add_words(["Hola", "amigos", "hoy."], now=20.0, cfg=cfg_nosp, speaker_label="", logging_enabled=True)
+        fl2 = tl2.force_flush(cfg_nosp, logging_enabled=True)
+        assert fl2 is not None
+        idx2, _ = fl2
+        nosp_line = tl2.set_entry_translation(idx2, "Hello friends today.", "en", cfg_nosp)
+        assert nosp_line == "[12:00:00]" or (nosp_line is not None and "Hola amigos hoy. [EN: Hello friends today.]" in nosp_line)
+        assert text_format.extract_log_speaker(nosp_line) == ""
+        body_off = text_format.extract_log_body_offset(nosp_line)
+        assert nosp_line[body_off:].startswith("Hola amigos hoy.")
+        parsed_nosp = ta.parse_transcript_lines([nosp_line])
+        assert len(parsed_nosp) == 1 and parsed_nosp[0].speaker == "Unknown" and parsed_nosp[0].text.startswith("Hola amigos hoy.")
+
+        # Keyword Watch ignores `[UK: ` / `[IT: ` / `[AR: ` metadata openers while still matching body & translation content
+        kw_uk = text_format.compile_keyword_watch("UK, amigos")
+        uk_line = "[12:00:05] Hola amigos hoy. [UK: Привіт друзі сьогодні.]"
+        hits_uk, _ = kw_uk.find_matches(uk_line, body_only=True)
+        assert hits_uk == ["amigos"], f"Expected only ['amigos'] (no false positive on [UK: opener), got {hits_uk}"
+        uk_real = "[12:00:06] Hola hoy. [UK: Велика Британія UK сьогодні.]"
+        hits_uk2, _ = kw_uk.find_matches(uk_real, body_only=True)
+        assert hits_uk2 == ["UK"], f"Expected real UK mention inside translation to match, got {hits_uk2}"
+        tl.close()
+        tl2.close()
+
+    # 3. translate_utterance_llm skips same-language pairs, wraps <utterance>, preserves unbalanced inner quotes, strips outer balanced quotes/em dashes/brackets
+    assert ta.translate_utterance_llm("Hello world", source_lang="en", target_lang="en") == ""
+    captured_prompts: list[str] = []
+
+    def _mock_chat(**kwargs):
+        captured_prompts.append(str(kwargs.get("user_prompt", "")))
+        return '"Peace \u2014 [upon] you"'
+
+    with unittest.mock.patch.object(ta, "_stream_chat_request", side_effect=_mock_chat):
+        tr_out = ta.translate_utterance_llm("Shalom?", source_lang="he", target_lang="en", model="qwen3.5:9b")
+        assert tr_out == "Peace - (upon) you" and "\u2014" not in tr_out
+        assert captured_prompts and "<utterance>\nShalom?\n</utterance>" in captured_prompts[0]
+    with unittest.mock.patch.object(ta, "_stream_chat_request", return_value='He said "hello"'):
+        tr_q = ta.translate_utterance_llm("El dijo hola", source_lang="es", target_lang="en", model="qwen3.5:9b")
+        assert tr_q == 'He said "hello"', f"Unbalanced trailing quote stripped: {tr_q!r}"
+
+    # 3b. Cohere tokenizer falls back to <|unklang|> for untrained reserved ISO tokens (<|he|>, <|yi|>, <|ru|>, <|uk|>)
+    try:
+        import cohere_refiner as cr_mod
+    except ImportError:
+        cr_mod = None
+    if cr_mod is not None:
+        with tempfile.TemporaryDirectory() as td_coh:
+            tok_p = Path(td_coh) / "tokenizer.json"
+            tok_p.write_text(
+                json.dumps(
+                    {
+                        "model": {"vocab": {"\u2581": 0}},
+                        "added_tokens": [
+                            {"id": 1, "content": "<|nospeech|>", "special": True},
+                            {"id": 2, "content": "<|startofcontext|>", "special": True},
+                            {"id": 3, "content": "<|endoftext|>", "special": True},
+                            {"id": 4, "content": "<|startoftranscript|>", "special": True},
+                            {"id": 5, "content": "<|pnc|>", "special": True},
+                            {"id": 6, "content": "<|clean|>", "special": True},
+                            {"id": 7, "content": "<|unklang|>", "special": True},
+                            {"id": 8, "content": "<|en|>", "special": True},
+                            {"id": 9, "content": "<|es|>", "special": True},
+                            {"id": 10, "content": "<|he|>", "special": True},
+                            {"id": 11, "content": "<|yi|>", "special": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ctok = cr_mod._CohereTokenizer(tok_p)
+            assert ctok.build_prompt_ids("es")[-1] == 9
+            assert ctok.build_prompt_ids("he")[-1] == 7, "Untrained <|he|> must fall back to <|unklang|>"
+            assert ctok.build_prompt_ids("yi")[-1] == 7, "Untrained <|yi|> must fall back to <|unklang|>"
+
+    # 4. TranscriptRefiner Canary AST (via TextResultsAsrAdapter .asr._tokens) vs Local LLM routing + epoch fencing
+    try:
+        import numpy as np
+        import refiner as ref_mod
+    except ImportError:
+        np = None
+        ref_mod = None
+    if np is not None and ref_mod is not None:
+        r_test = ref_mod.TranscriptRefiner(
+            source_language="es",
+            dual_subtitles_enabled=True,
+            target_language="en",
+            dual_translator="auto",
+            llm_translate_fn=lambda txt, s, t: f"LLM({s}->{t}): {txt}",
+        )
+
+        # Mirror real onnx_asr TextResultsAsrAdapter where _tokens lives on .asr._tokens and includes reserved <|he|>/<|yi|>
+        class _FakeInnerCanary:
+            _tokens = {
+                "<|es|>": 1,
+                "<|fr|>": 2,
+                "<|en|>": 3,
+                "<|unklang|>": 4,
+                "<|he|>": 5,
+                "<|yi|>": 6,
+            }
+
+        class _FakeCanaryAdapter:
+            def __init__(self) -> None:
+                self.asr = _FakeInnerCanary()
+                self.calls: list[tuple[str | None, str | None]] = []
+
+            def recognize(self, audio, sample_rate=16000, language=None, target_language=None):
+                self.calls.append((language, target_language))
+                return "Buenos dias" if target_language == "es" else "Good morning"
+
+        fake_c = _FakeCanaryAdapter()
+        r_test._model = fake_c
+        r_test.active_model = "canary-1b"
+        dummy_pcm = np.zeros(16000, dtype=np.float32)
+        assert r_test.refine_audio(dummy_pcm) == "Buenos dias"
+        tr_ast, tr_code = r_test.translate_turn(dummy_pcm, "Buenos dias")
+        assert (tr_ast, tr_code) == ("Good morning", "en")
+        assert fake_c.calls == [("es", "es"), ("es", "en")]
+
+        # Non-Canary language (Hebrew "he" -> "en") MUST skip placeholder <|he|> in Canary vocab and route to Local LLM
+        r_test.configure(source_language="he", target_language="en", dual_translator="auto")
+        tr_llm, tr_code2 = r_test.translate_turn(dummy_pcm, "Shalom")
+        assert (tr_llm, tr_code2) == ("LLM(he->en): Shalom", "en")
+        assert len(fake_c.calls) == 2, "Canary AST must not be called for untrained language 'he'"
+
+        # Non-English to Non-English ("es" -> "fr") MUST skip Canary AST (trained only on X<->en) and route to Local LLM
+        r_test.configure(source_language="es", target_language="fr", dual_translator="auto")
+        tr_es_fr, tr_code3 = r_test.translate_turn(dummy_pcm, "Buenos dias")
+        assert (tr_es_fr, tr_code3) == ("LLM(es->fr): Buenos dias", "fr")
+
+        # Dedicated async LLM worker & epoch fencing on bump_epoch()
+        done_evt = threading.Event()
+        got_async: list[tuple[int, str, str]] = []
+        r_test.on_translated = lambda idx, txt, lg: (got_async.append((idx, txt, lg)), done_evt.set())
+        assert r_test.submit_text_translation(7, "Hola mundo") is True
+        assert done_evt.wait(timeout=2.0) and got_async == [(7, "LLM(es->fr): Hola mundo", "fr")]
+        ep_before = r_test.current_epoch()
+        assert r_test.bump_epoch() == ep_before + 1
+        r_test.stop()
+
+    # 5. load_config() normalizes invalid source_language, target_language, dual_translator safely
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "cfg_dual_test.json"
+        cfg_p.write_text(
+            json.dumps({"source_language": "INVALID", "target_language": "auto", "dual_translator": "bad"}),
+            encoding="utf-8",
+        )
+        loaded = gui_config.load_config(cfg_p)
+        assert loaded.source_language == "en" and loaded.target_language == "en" and loaded.dual_translator == "auto"
 
 
 def stage_5_audit_stamps() -> None:

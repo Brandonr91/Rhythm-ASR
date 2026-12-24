@@ -99,11 +99,11 @@ All GPU presets pair live streaming Pass 1 with **ReDimNet2-B6** GPU Speaker ID 
 
 | Preset | Pass 1 Live | Speaker Model | 2nd-Pass Refiner | Notes |
 |---|---|---|---|---|
-| **`Best · Cohere 2B (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere 2B · Q4F16` | Default. `4.97%` EN WER, Clean Mode, `~319 ms` on 7.4 s |
+| **`Best · Cohere 2B (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere 2B · Q4F16` | Default. `4.97%` EN WER, Clean Mode, `~319 ms` on 7.4 s |
 | **`Fast · Cohere Nano (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere Nano · FP32` | `5.77%` EN WER, Clean Mode, `~136 to 155 ms` p50 |
-| **`Verbatim · TDT v3 FP32 (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · FP32` | Fastest verbatim refiner (`~43 ms`) |
+| **`Verbatim · TDT v3 FP32 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · FP32` | Fastest verbatim refiner (`~43 ms`) |
 | **`Balanced · TDT v3 INT8 (Multi)`** | `160 ms + 160 ms`, `25 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · INT8` | Lower GPU load, compact refiner |
-| **`Alt · Canary 1B v2 (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Canary 1B v2 · FP32` | NVIDIA Canary-1B-v2 alternative |
+| **`Alt · Canary 1B v2 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Canary 1B v2 · FP32` | NVIDIA Canary-1B-v2 alternative |
 | **`Instant · Live Only (EN)`** | `80 ms + 80 ms`, `5 ms` blk | `ReDimNet2-B6` (GPU) | `OFF` | Zero refiner latency; Pass 2 speaker ID stays active |
 | **`Eco · Low VRAM (EN)`** | `240 ms + 160 ms`, `25 ms` blk | `CAM++` (CPU) | `OFF` | Lowest VRAM footprint |
 
@@ -240,7 +240,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `settings_window.py` | 3-tab iOS-styled Settings UI (`Look`, `Captions & Audio`, `Transcript`), `SaveTranscriptDialog`, and `TranscriptAnalyzerDialog` |
 | `engine.py` | `ParakeetUnifiedEngine` (`80 / 160 / 240 ms` CUDA encoder + CPU decoder/joiner + dynamic warmup + `AudioLeveler` AGC) |
 | `cohere_refiner.py` | Pure-ONNX Cohere Transcribe 2 (2B / Nano) runner with Slaney 128-mel frontend, ping-pong CUDA `IOBinding`, and dynamic-shape ORT arena shrinkage |
-| `refiner.py` | Background Pass 2 `TranscriptRefiner` queue with generation-guarded `prewarm_async()` routing Cohere, Parakeet TDT v2/v3, and Canary-1B-v2 |
+| `refiner.py` | Background Pass 2 `TranscriptRefiner` queue with generation-guarded `prewarm_async()`, multilingual source prompt routing (Cohere, Parakeet TDT v2/v3, Canary-1B-v2), and Live Dual-Language Subtitles (Canary native AST + Local LLM) |
 | `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter`, deadband guard, auto/manual merge, and LRU stale-guest recycling |
 | `text_format.py` | Smart formatting, `custom_vocab` + `KeywordWatchMatcher` prefix-trie matchers, cross-speaker `dedupe_boundary_overlap()`, phrase-stutter collapse, `CaptionBuffer` turn caching, and `TranscriptLogger` |
 | `replay_clip.py` | Opt-in ShadowPlay 0-VRAM circular RAM audio buffer (`Ctrl+Alt+K`, `~1.83 MB` at 60 s), atomic `.wav` + `.txt` clip saver, and X/Markdown quote formatter |

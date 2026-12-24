@@ -20,8 +20,9 @@ VOCAB_PACKS_DIR = Path(__file__).resolve().parent / "vocab_packs"
 BANNED_VOCAB_COLLISIONS = frozenset(
     {"school", "sure", "spiel", "benching", "tish", "tisch", "barack", "gomorrah", "nissan"}
 )
-_LOG_LINE_SPEAKER_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,48}:)\s+(.*)$")
+_LOG_LINE_SPEAKER_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\[\]\r\n]{1,48}:)\s+(.*)$")
 _LOG_LINE_TS_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+(.*)$")
+_TR_TAG_OPENER_RE = re.compile(r"\[[A-Z]{2,4}:\s")
 _SAFE_PACK_ID_RE = re.compile(r"[^a-z0-9_-]+")
 
 FILLERS = {"uh", "um", "uhm", "umm", "er", "erm", "ah", "hmm", "mm", "mhm"}
@@ -481,6 +482,7 @@ class DisplayLine:
     text: str
     speaker_id: str = ""
     speaker_prefix: str = ""
+    is_translation: bool = False
 
     @property
     def full_text(self) -> str:
@@ -503,6 +505,7 @@ class CaptionBuffer:
         self._vocab_cache_key: tuple[int, tuple[str, ...], str, int] | None = None
         self._vocab_cached_prefix_norm: list[tuple[str, str]] = []
         self._vocab_cached_last_turn: tuple[str, list[str]] | None = None
+        self._translations: dict[int, tuple[int, str, str]] = {}  # start_seq -> (end_seq, text, lang)
 
     def invalidate_vocab_cache(self) -> None:
         self._vocab_epoch += 1
@@ -511,6 +514,7 @@ class CaptionBuffer:
 
     def clear(self) -> None:
         self.items.clear()
+        self._translations.clear()
         self.pending_speaker = ""
         self.pending = ""
         self._items_ver += 1
@@ -581,6 +585,11 @@ class CaptionBuffer:
         trimmed = len(self.items) > 240
         if trimmed:
             self.items = self.items[-140:]
+            if self._translations and self.items:
+                min_sid = self.items[0][0]
+                self._translations = {
+                    k: v for k, v in self._translations.items() if v[0] > min_sid or k >= min_sid
+                }
         if accepted or trimmed:
             self._items_ver += 1
         if changed and (accepted or cleaned_pending):
@@ -639,6 +648,23 @@ class CaptionBuffer:
             return ""
         return apply_custom_vocab(" ".join(words), self._get_vocab(cfg))
 
+    def set_span_translation(
+        self,
+        start_seq: int,
+        end_seq: int,
+        translation: str,
+        lang_code: str = "",
+    ) -> bool:
+        """Attach an asynchronous Pass 2 translated subtitle line to words in [start_seq, end_seq)."""
+        tr = " ".join((translation or "").split()).strip()
+        if not tr or not self.items or end_seq <= start_seq:
+            return False
+        if not any(start_seq <= sid < end_seq for sid, _, _ in self.items):
+            return False
+        self._translations[int(start_seq)] = (int(end_seq), tr, (lang_code or "").strip().upper())
+        self._items_ver += 1
+        return True
+
     def relabel_span(
         self,
         start_seq: int,
@@ -689,6 +715,7 @@ class CaptionBuffer:
         cfg: OverlayConfig,
         fits_px: Callable[[str], bool] | None = None,
         resolve_name: Callable[[str], str] | None = None,
+        fits_tr_px: Callable[[str], bool] | None = None,
     ) -> list[DisplayLine]:
         if not self.items and not self.pending:
             return []
@@ -741,52 +768,147 @@ class CaptionBuffer:
 
         show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
         max_chars = max(12, int(cfg.max_chars))
+        dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
         wrapped: list[DisplayLine] = []
 
-        cur_words: list[str] = []
-        cur_sp: str = ""
-        cur_prefix: str = ""
-        last_seen_sp: str = ""
+        if dual_on and self._translations:
+            # Dual-line path: group items by (speaker, translation_span_key) so each translated
+            # utterance emits its warm-gold secondary DisplayLine(is_translation=True) right beneath it.
+            active_spans = sorted(self._translations.items(), key=lambda kv: kv[0])
 
-        def flush_line() -> None:
-            nonlocal cur_words, cur_prefix
-            if cur_words:
-                wrapped.append(DisplayLine(" ".join(cur_words), speaker_id=cur_sp, speaker_prefix=cur_prefix))
-                cur_words = []
-                cur_prefix = ""
+            def _span_for_sid(sid: int) -> int | None:
+                for s_seq, (e_seq, _tr, _lg) in active_spans:
+                    if s_seq <= sid < e_seq:
+                        return s_seq
+                return None
 
-        for sp, w in normalized_seq:
-            if cur_words and sp != cur_sp:
-                flush_line()
-
-            if not cur_words:
-                cur_sp = sp
-                if show_sp and sp and sp != last_seen_sp:
-                    label = resolve_name(sp) if resolve_name else sp
-                    cur_prefix = f"{label}: " if label else ""
+            segments: list[tuple[str, int | None, list[str]]] = []
+            for sid, sp, w in self.items:
+                sk = _span_for_sid(sid)
+                if segments and segments[-1][0] == sp and segments[-1][1] == sk:
+                    segments[-1][2].append(w)
                 else:
+                    segments.append((sp, sk, [w]))
+            if self.pending:
+                if segments and segments[-1][0] == self.pending_speaker and segments[-1][1] is None:
+                    segments[-1][2].append(self.pending)
+                else:
+                    segments.append((self.pending_speaker, None, [self.pending]))
+
+            last_seen_sp = ""
+            tr_max_chars = max(14, int(round(max_chars / 0.86)))
+            for seg_sp, seg_sk, raw_words in segments:
+                norm_text = apply_custom_vocab(" ".join(raw_words), rules)
+                seg_words = norm_text.split()
+                if not seg_words:
+                    continue
+                cur_words: list[str] = []
+                cur_prefix = ""
+                for w in seg_words:
+                    if not cur_words:
+                        if show_sp and seg_sp and seg_sp != last_seen_sp:
+                            label = resolve_name(seg_sp) if resolve_name else seg_sp
+                            cur_prefix = f"{label}: " if label else ""
+                        else:
+                            cur_prefix = ""
+                    cand_body = " ".join([*cur_words, w])
+                    cand_full = f"{cur_prefix}{cand_body}"
+                    too_wide = (len(cand_full) > max_chars) or (fits_px is not None and not fits_px(cand_full))
+                    if cur_words and too_wide:
+                        wrapped.append(
+                            DisplayLine(" ".join(cur_words), speaker_id=seg_sp, speaker_prefix=cur_prefix)
+                        )
+                        cur_prefix = ""
+                        cur_words = [w]
+                    else:
+                        cur_words.append(w)
+                    if seg_sp:
+                        last_seen_sp = seg_sp
+                    if cfg.sentence_breaks and cur_words and _SENTENCE_END.search(w):
+                        wrapped.append(
+                            DisplayLine(" ".join(cur_words), speaker_id=seg_sp, speaker_prefix=cur_prefix)
+                        )
+                        cur_words = []
+                        cur_prefix = ""
+                if cur_words:
+                    wrapped.append(
+                        DisplayLine(" ".join(cur_words), speaker_id=seg_sp, speaker_prefix=cur_prefix)
+                    )
+                if seg_sk is not None and seg_sk in self._translations:
+                    _end_s, tr_txt, _tr_lang = self._translations[seg_sk]
+                    tr_cur: list[str] = []
+                    tr_fit = fits_tr_px or fits_px
+                    for tw in tr_txt.split():
+                        cand_tr = " ".join([*tr_cur, tw])
+                        tr_too_wide = (len(cand_tr) > tr_max_chars) or (
+                            tr_fit is not None and not tr_fit(cand_tr)
+                        )
+                        if tr_cur and tr_too_wide:
+                            wrapped.append(
+                                DisplayLine(
+                                    " ".join(tr_cur),
+                                    speaker_id=seg_sp,
+                                    speaker_prefix="",
+                                    is_translation=True,
+                                )
+                            )
+                            tr_cur = [tw]
+                        else:
+                            tr_cur.append(tw)
+                    if tr_cur:
+                        wrapped.append(
+                            DisplayLine(
+                                " ".join(tr_cur),
+                                speaker_id=seg_sp,
+                                speaker_prefix="",
+                                is_translation=True,
+                            )
+                        )
+        else:
+            cur_words = []
+            cur_sp = ""
+            cur_prefix = ""
+            last_seen_sp = ""
+
+            def flush_line() -> None:
+                nonlocal cur_words, cur_prefix
+                if cur_words:
+                    wrapped.append(DisplayLine(" ".join(cur_words), speaker_id=cur_sp, speaker_prefix=cur_prefix))
+                    cur_words = []
                     cur_prefix = ""
 
-            cand_body = " ".join([*cur_words, w])
-            cand_full = f"{cur_prefix}{cand_body}"
-            too_wide = (len(cand_full) > max_chars) or (fits_px is not None and not fits_px(cand_full))
-            if cur_words and too_wide:
-                flush_line()
-                cur_sp = sp
-                cur_prefix = ""
-                cur_words = [w]
-            else:
-                cur_words.append(w)
+            for sp, w in normalized_seq:
+                if cur_words and sp != cur_sp:
+                    flush_line()
 
-            if sp:
-                last_seen_sp = sp
+                if not cur_words:
+                    cur_sp = sp
+                    if show_sp and sp and sp != last_seen_sp:
+                        label = resolve_name(sp) if resolve_name else sp
+                        cur_prefix = f"{label}: " if label else ""
+                    else:
+                        cur_prefix = ""
 
-            if cfg.sentence_breaks and cur_words and _SENTENCE_END.search(w):
-                flush_line()
+                cand_body = " ".join([*cur_words, w])
+                cand_full = f"{cur_prefix}{cand_body}"
+                too_wide = (len(cand_full) > max_chars) or (fits_px is not None and not fits_px(cand_full))
+                if cur_words and too_wide:
+                    flush_line()
+                    cur_sp = sp
+                    cur_prefix = ""
+                    cur_words = [w]
+                else:
+                    cur_words.append(w)
 
-        flush_line()
+                if sp:
+                    last_seen_sp = sp
 
-        n = max(1, int(cfg.max_lines))
+                if cfg.sentence_breaks and cur_words and _SENTENCE_END.search(w):
+                    flush_line()
+
+            flush_line()
+
+        n = max(2 if dual_on else 1, int(cfg.max_lines))
         if cfg.flow_mode == "pop":
             total = len(wrapped)
             page_start = ((total - 1) // n) * n
@@ -809,10 +931,19 @@ class TranscriptEntry:
     text: str
     polished: bool = False
     created_t: float = 0.0
+    translation: str = ""
+    translation_lang: str = ""
+
+    def body_with_translation(self) -> str:
+        if self.translation:
+            safe_tr = self.translation.replace("[", "(").replace("]", ")")
+            tag = f"{self.translation_lang.upper()}: " if self.translation_lang else ""
+            return f"{self.text} [{tag}{safe_tr}]"
+        return self.text
 
     def format_line(self) -> str:
         prefix = f"{self.speaker}: " if self.speaker else ""
-        return f"[{self.stamp}] {prefix}{self.text}"
+        return f"[{self.stamp}] {prefix}{self.body_with_translation()}"
 
 
 class TranscriptLogger:
@@ -922,7 +1053,7 @@ class TranscriptLogger:
                 and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
             )
             if can_merge:
-                g_texts.append(r.text)
+                g_texts.append(r.body_with_translation())
                 g_words += w_cnt
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -930,7 +1061,7 @@ class TranscriptLogger:
                 emit()
                 g_stamp = r.stamp
                 g_speaker = r.speaker
-                g_texts = [r.text]
+                g_texts = [r.body_with_translation()]
                 g_words = w_cnt
                 g_last_t = r.created_t
         emit()
@@ -972,7 +1103,7 @@ class TranscriptLogger:
                 and (g_words + w_cnt <= self.GROUP_MAX_WORDS)
             )
             if can_merge:
-                g_texts.append(r.text)
+                g_texts.append(r.body_with_translation())
                 g_words += w_cnt
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -980,7 +1111,7 @@ class TranscriptLogger:
                 emit()
                 g_stamp = r.stamp
                 g_speaker = r.speaker
-                g_texts = [r.text]
+                g_texts = [r.body_with_translation()]
                 g_words = w_cnt
                 g_last_t = r.created_t
         emit()
@@ -1003,7 +1134,7 @@ class TranscriptLogger:
                 or (r.created_t - g_last_t) <= self.GROUP_MAX_GAP_S
             )
             if r.speaker == g_speaker and within_gap and (g_words + w_cnt <= self.GROUP_MAX_WORDS):
-                g_texts.append(r.text)
+                g_texts.append(r.body_with_translation())
                 g_words += w_cnt
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -1012,9 +1143,10 @@ class TranscriptLogger:
                 self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
                 self._grouped_cache_len = len(self._records)
                 return
+        body_str = r.body_with_translation()
         prefix = f"{r.speaker}: " if r.speaker else ""
-        self._grouped_cache.append(f"[{r.stamp}] {prefix}{r.text}")
-        self._g_tail_state = (r.stamp, r.speaker, [r.text], w_cnt, r.created_t)
+        self._grouped_cache.append(f"[{r.stamp}] {prefix}{body_str}")
+        self._g_tail_state = (r.stamp, r.speaker, [body_str], w_cnt, r.created_t)
         self._grouped_cache_len = len(self._records)
 
     @property
@@ -1204,6 +1336,30 @@ class TranscriptLogger:
                 )
         rec.text = cleaned
         rec.polished = True
+        self._invalidate_grouped_cache()
+        if self._should_write_disk(cfg) and self.session_file is not None:
+            self._schedule_disk_rewrite()
+        return rec.format_line()
+
+    def set_entry_translation(
+        self,
+        entry_index: int,
+        translation: str,
+        lang_code: str,
+        cfg: OverlayConfig,
+    ) -> str | None:
+        """Attach an asynchronous translated subtitle suffix `[LANG: translation]` to a logged entry."""
+        if entry_index < 0 or entry_index >= len(self._records):
+            return None
+        tr = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
+        if not tr:
+            return None
+        rec = self._records[entry_index]
+        lg = (lang_code or "").strip().upper()
+        if rec.translation == tr and rec.translation_lang == lg:
+            return None
+        rec.translation = tr
+        rec.translation_lang = lg
         self._invalidate_grouped_cache()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
@@ -1470,6 +1626,11 @@ class KeywordWatchMatcher:
         start_pos = extract_log_body_offset(text) if body_only else 0
         if start_pos >= len(text):
             return [], []
+        opener_ranges: list[tuple[int, int]] = (
+            [(m.start(), m.end()) for m in _TR_TAG_OPENER_RE.finditer(text, start_pos)]
+            if "[" in text
+            else []
+        )
         matched_terms: list[str] = []
         seen: set[str] = set()
         spans: list[tuple[int, int]] = []
@@ -1477,6 +1638,8 @@ class KeywordWatchMatcher:
         for m in self._pattern.finditer(text, start_pos):
             s, e = m.start(), m.end()
             if e <= s:
+                continue
+            if opener_ranges and any(not (e <= os_i or s >= oe_i) for os_i, oe_i in opener_ranges):
                 continue
             spans.append((s, e))
             raw_hit = m.group(0)

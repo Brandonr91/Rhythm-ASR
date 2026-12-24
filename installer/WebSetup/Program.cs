@@ -804,7 +804,7 @@ namespace RhythmAsr.WebSetup
                 cfg["model_preset"] = "Best \u00b7 Cohere 2B (Multi)";
                 cfg["provider"] = "cuda";
                 cfg["step_chunks"] = 1;
-                cfg["right_frames"] = 8;
+                cfg["right_frames"] = 16;
                 cfg["capture_block_ms"] = 10;
                 cfg["speaker_model"] = "redimnet2_b6";
                 cfg["refiner_enabled"] = true;

@@ -12,6 +12,33 @@ from transcript_analyzer import default_summary_modules, normalize_summary_modul
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 VALID_UI_MODES = frozenset({"native_gui", "local_web", "hosted_pwa"})
+VALID_DUAL_TRANSLATORS = frozenset({"auto", "canary_ast", "local_llm"})
+
+SUBTITLE_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("en", "English"),
+    ("he", "Hebrew"),
+    ("yi", "Yiddish"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("ru", "Russian"),
+    ("ar", "Arabic"),
+    ("pt", "Portuguese"),
+    ("it", "Italian"),
+    ("zh", "Chinese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("uk", "Ukrainian"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+)
+SOURCE_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("auto", "Auto-Detect (Multilingual)"),
+    *SUBTITLE_LANGUAGES,
+)
+LANGUAGE_NAMES: dict[str, str] = dict(SOURCE_LANGUAGES)
+VALID_TARGET_LANGUAGES: frozenset[str] = frozenset(code for code, _ in SUBTITLE_LANGUAGES)
+VALID_SOURCE_LANGUAGES: frozenset[str] = frozenset(code for code, _ in SOURCE_LANGUAGES)
 
 
 def normalize_bridge_origins(raw: object) -> list[str]:
@@ -90,7 +117,7 @@ class OverlayConfig:
     copy_lines_count: int = 10
     replay_buffer_enabled: bool = False  # opt-in ShadowPlay rolling RAM audio buffer (0 bytes when OFF)
     replay_buffer_seconds: int = 60      # 15..120 s rolling RAM window (~1.83 MB at 60 s int16 16 kHz)
-    recap_window_min: int = 5            # 1..15 min rolling window for "Catch Me Up" (Ctrl+Alt+R)
+    recap_window_min: int = 5            # 1..30 min rolling window for "Catch Me Up" (Ctrl+Alt+R)
     keyword_watch_enabled: bool = False  # opt-in live keyword watch & mention pings (#6)
     keyword_watch_terms: str = ""        # newline or comma-separated trigger words/phrases
     keyword_watch_cooldown_s: int = 30   # 5..300 s per-keyword anti-spam cooldown
@@ -119,7 +146,7 @@ class OverlayConfig:
     # Accuracy & low-latency Pro options
     model_preset: str = "Best · Cohere 2B (Multi)"
     step_chunks: int = 1              # 1=80ms Ultra-Fast | 2=160ms Fast | 3=240ms Balanced
-    right_frames: int = 8             # 8=80ms Fast | 16=160ms Standard (aligned multiple of 8)
+    right_frames: int = 16            # 8=80ms Fast | 16=160ms Standard (aligned multiple of 8)
     capture_block_ms: int = 10        # 5 | 10 | 25 ms WASAPI capture block size
     use_agc: bool = True              # smooth RMS audio leveler
     enabled_vocab_packs: list[str] = field(default_factory=list)  # toggle-able vocab_packs/*.vocab IDs
@@ -128,6 +155,11 @@ class OverlayConfig:
     refiner_model: str = "tdt-v3"     # cohere-2b | cohere-nano | tdt-v2 | tdt-v3 | canary-1b
     refiner_precision: str = "fp32"   # fp32 | q4f16 | int8
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
+    source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
+    dual_subtitles_enabled: bool = False  # opt-in Live Dual-Language Subtitles (#9)
+    target_language: str = "en"       # target ISO code from VALID_TARGET_LANGUAGES
+    dual_translator: str = "auto"     # auto | canary_ast | local_llm
+    dual_log_translations: bool = True  # append [LANG: translation] to TranscriptLogger entries
 
     # Engine & audio
     ui_theme: str = "Dark"            # Dark | OLED | Light (iOS 27.3 stylized menu)
@@ -260,7 +292,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "model_preset": "Best · Cohere 2B (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
-        "right_frames": 8,              # 80 ms Fast lookahead
+        "right_frames": 16,             # 160 ms Standard lookahead (2x right-context stability)
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
@@ -290,7 +322,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "model_preset": "Verbatim · TDT v3 FP32 (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
-        "right_frames": 8,              # 80 ms Fast lookahead
+        "right_frames": 16,             # 160 ms Standard lookahead (2x right-context stability)
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
@@ -320,7 +352,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "model_preset": "Alt · Canary 1B v2 (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
-        "right_frames": 8,              # 80 ms Fast lookahead
+        "right_frames": 16,             # 160 ms Standard lookahead (2x right-context stability)
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
@@ -460,7 +492,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("standby_audio_cooldown_min", 1, 60, 10),
             ("web_bridge_port", 1024, 65535, 8765),
             ("replay_buffer_seconds", 15, 120, 60),
-            ("recap_window_min", 1, 15, 5),
+            ("recap_window_min", 1, 30, 5),
             ("keyword_watch_cooldown_s", 5, 300, 30),
         ):
             if key in filtered:
@@ -475,6 +507,15 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         if "ui_mode" in filtered:
             mode = str(filtered["ui_mode"]).strip() if isinstance(filtered["ui_mode"], str) else ""
             filtered["ui_mode"] = mode if mode in VALID_UI_MODES else "native_gui"
+        if "source_language" in filtered:
+            sl = str(filtered["source_language"]).strip() if isinstance(filtered["source_language"], str) else ""
+            filtered["source_language"] = sl.lower() if sl.lower() in VALID_SOURCE_LANGUAGES else "en"
+        if "target_language" in filtered:
+            tl = str(filtered["target_language"]).strip() if isinstance(filtered["target_language"], str) else ""
+            filtered["target_language"] = tl.lower() if tl.lower() in VALID_TARGET_LANGUAGES else "en"
+        if "dual_translator" in filtered:
+            dt = str(filtered["dual_translator"]).strip() if isinstance(filtered["dual_translator"], str) else ""
+            filtered["dual_translator"] = dt.lower() if dt.lower() in VALID_DUAL_TRANSLATORS else "auto"
         if "web_bridge_host" in filtered:
             host = filtered["web_bridge_host"].strip() if isinstance(filtered["web_bridge_host"], str) else ""
             filtered["web_bridge_host"] = host or "127.0.0.1"

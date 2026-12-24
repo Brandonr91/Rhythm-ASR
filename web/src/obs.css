@@ -97,6 +97,11 @@ body {
   stroke-linejoin: round;
 }
 
+.obs-glyphs-translation {
+  font-size: 0.86em;
+  color: rgba(255, 213, 128, 1);
+}
+
 @keyframes obs-rollup-slide {
   from {
     transform: translateY(0.42em);

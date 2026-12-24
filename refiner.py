@@ -10,8 +10,10 @@ Supports:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -23,6 +25,17 @@ from cohere_refiner import CohereTranscribeOnnx
 from cuda_env import configure_cuda_dlls, cuda_ort_providers
 
 logger = logging.getLogger("parakeet_refiner")
+
+# NVIDIA Canary-1B-v2 trained 25-language European ASR/AST matrix (vocab.txt reserves 185 placeholder
+# ISO tokens including <|he|>, <|yi|>, <|ar|>, <|zh|>, <|ja|>, <|ko|> that have zero trained weights).
+CANARY_ASR_LANGS: frozenset[str] = frozenset(
+    {
+        "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+        "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+        "sl", "es", "sv", "ru", "uk",
+    }
+)
+_NON_CANARY_SCRIPT_RE = re.compile(r"[\u0590-\u06FF\u3040-\u9FFF\uAC00-\uD7AF]")
 
 REFINER_ROOT = Path(__file__).resolve().parent / "models" / "refiner"
 DEFAULT_REFINER_DIR = REFINER_ROOT / "nemo-parakeet-tdt-0.6b-v3"
@@ -41,7 +54,13 @@ class TranscriptRefiner:
         provider: str = "cuda",
         model_kind: str = "tdt-v3",
         precision: str = "fp32",
+        source_language: str = "en",
+        dual_subtitles_enabled: bool = False,
+        target_language: str = "en",
+        dual_translator: str = "auto",
         on_refined: Callable[[int, str], None] | None = None,
+        on_translated: Callable[[int, str, str], None] | None = None,
+        llm_translate_fn: Callable[[str, str, str], str] | None = None,
     ) -> None:
         self.tdt_dir = Path(model_dir)
         self.tdt_v2_dir = TDT_V2_REFINER_DIR
@@ -51,7 +70,13 @@ class TranscriptRefiner:
         self.requested_provider = provider
         self.requested_model = model_kind
         self.requested_precision = precision
+        self.source_language = (source_language or "en").strip().lower()
+        self.dual_subtitles_enabled = bool(dual_subtitles_enabled)
+        self.target_language = (target_language or "en").strip().lower()
+        self.dual_translator = (dual_translator or "auto").strip().lower()
         self.on_refined = on_refined
+        self.on_translated = on_translated
+        self.llm_translate_fn = llm_translate_fn
         self._model: object | None = None
         self.active_provider = ""
         self.active_model = ""
@@ -59,16 +84,64 @@ class TranscriptRefiner:
         self._q: queue.Queue = queue.Queue(maxsize=8)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._tr_q: queue.Queue = queue.Queue(maxsize=8)
+        self._tr_stop_evt = threading.Event()
+        self._tr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._gen: int = 0
+        self._turn_epoch: int = 0
+        self._epoch_cancel_evt = threading.Event()
         self._prewarm_pending: bool = False
         self.on_telemetry: Callable[[str, dict], None] | None = None
+
+    def current_epoch(self) -> int:
+        with self._lock:
+            return self._turn_epoch
+
+    def bump_epoch(self) -> int:
+        """Invalidate pending/in-flight turn callbacks across clear_transcript() or stop()."""
+        with self._lock:
+            self._turn_epoch += 1
+            self._epoch_cancel_evt.set()
+            self._epoch_cancel_evt = threading.Event()
+            new_ep = self._turn_epoch
+        # Drain pending LLM translation queue items from old epoch
+        while True:
+            try:
+                self._tr_q.get_nowait()
+            except queue.Empty:
+                break
+        # Drain pending ONNX turn items from old epoch while preserving prewarm sentinels (-1)
+        kept_prewarm: list[tuple] = []
+        while True:
+            try:
+                item = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                try:
+                    self._q.put_nowait(None)
+                except queue.Full:
+                    pass
+                break
+            if isinstance(item, tuple) and len(item) >= 2 and item[0] == -1 and item[1] is None:
+                kept_prewarm.append(item)
+        for pw in kept_prewarm:
+            try:
+                self._q.put_nowait(pw)
+            except queue.Full:
+                pass
+        return new_ep
 
     def configure(
         self,
         provider: str | None = None,
         model_kind: str | None = None,
         precision: str | None = None,
+        source_language: str | None = None,
+        dual_subtitles_enabled: bool | None = None,
+        target_language: str | None = None,
+        dual_translator: str | None = None,
     ) -> None:
         changed = False
         if provider is not None and provider != self.requested_provider:
@@ -80,6 +153,14 @@ class TranscriptRefiner:
         if precision is not None and precision != self.requested_precision:
             self.requested_precision = precision
             changed = True
+        if source_language is not None:
+            self.source_language = source_language.strip().lower() or "en"
+        if dual_subtitles_enabled is not None:
+            self.dual_subtitles_enabled = bool(dual_subtitles_enabled)
+        if target_language is not None:
+            self.target_language = target_language.strip().lower() or "en"
+        if dual_translator is not None:
+            self.dual_translator = dual_translator.strip().lower() or "auto"
         if changed:
             self.unload()
 
@@ -88,7 +169,9 @@ class TranscriptRefiner:
         with self._lock:
             self._gen += 1
             self._prewarm_pending = False
-        self.stop()
+        self._stop_refiner_worker()
+        if not self.dual_subtitles_enabled:
+            self._stop_tr_worker()
         while True:
             try:
                 self._q.get_nowait()
@@ -289,15 +372,143 @@ class TranscriptRefiner:
         logger.info("Loaded 2nd-pass refiner %s (%s, %s) in %.2fs", kind, prec, self.active_provider, dt)
         return dt
 
+    def _canary_tokens(self) -> dict[str, int] | None:
+        if self._model is None:
+            return None
+        inner = getattr(self._model, "asr", self._model)
+        tokens = getattr(inner, "_tokens", None)
+        return tokens if isinstance(tokens, dict) else None
+
+    def _canary_supports_lang(self, lang_code: str) -> bool:
+        tokens = self._canary_tokens()
+        if tokens is None:
+            return False
+        code = (lang_code or "").strip().lower()
+        if not code or code == "auto":
+            return "<|unklang|>" in tokens
+        return code in CANARY_ASR_LANGS and f"<|{code}|>" in tokens
+
+    def _canary_supports_ast_pair(self, src_code: str, tgt_code: str, hint_text: str = "") -> bool:
+        """Return True only when Canary-1B-v2 has trained AST weights for (src -> tgt)."""
+        src = (src_code or "en").strip().lower()
+        tgt = (tgt_code or "en").strip().lower()
+        if tgt not in CANARY_ASR_LANGS or not self._canary_supports_lang(tgt):
+            return False
+        if not self._canary_supports_lang(src):
+            return False
+        if src != "auto" and src == tgt:
+            return False
+        # Canary-1B-v2 AST is trained specifically on X -> en and en -> X pairs across its 25 European languages
+        if src != "en" and tgt != "en":
+            return False
+        if src == "auto" and hint_text and _NON_CANARY_SCRIPT_RE.search(hint_text):
+            return False
+        return True
+
     def refine_audio(self, pcm_16k: np.ndarray) -> str:
         if self._model is None:
             self.load()
         audio = pcm_16k.astype(np.float32, copy=False)
-        if self.active_model == "canary-1b":
-            text = self._model.recognize(audio, sample_rate=16000, language="en")
+        src = (self.source_language or "en").strip().lower()
+        if self.active_model in ("cohere-2b", "cohere-nano"):
+            text = self._model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
+        elif self.active_model == "canary-1b":
+            c_src = (
+                ("unklang" if src == "auto" else src)
+                if self._canary_supports_lang(src)
+                else "en"
+            )
+            text = self._model.recognize(  # type: ignore[union-attr]
+                audio,
+                sample_rate=16000,
+                language=c_src,
+                target_language=c_src,
+            )
         else:
-            text = self._model.recognize(audio, sample_rate=16000)
+            text = self._model.recognize(audio, sample_rate=16000)  # type: ignore[union-attr]
         return str(text).strip()
+
+    def _can_try_canary_ast(self, pcm_16k: np.ndarray, hint_text: str = "") -> bool:
+        if not self.dual_subtitles_enabled:
+            return False
+        mode = (self.dual_translator or "auto").strip().lower()
+        if mode not in ("auto", "canary_ast"):
+            return False
+        if self.active_model != "canary-1b" or self._model is None or pcm_16k.size < 16000:
+            return False
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        return self._canary_supports_ast_pair(src, tgt, hint_text=hint_text)
+
+    def _run_canary_ast(self, pcm_16k: np.ndarray, polished_text: str) -> tuple[str, str]:
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        c_src = "unklang" if src == "auto" else src
+        audio = pcm_16k.astype(np.float32, copy=False)
+        ast_out = str(
+            self._model.recognize(  # type: ignore[union-attr]
+                audio,
+                sample_rate=16000,
+                language=c_src,
+                target_language=tgt,
+            )
+        ).strip()
+        if ast_out and ast_out.lower() != (polished_text or "").strip().lower():
+            return ast_out, tgt
+        return "", ""
+
+    def _invoke_llm_translate(
+        self,
+        text: str,
+        src: str,
+        tgt: str,
+        cancel_evt: threading.Event | None = None,
+    ) -> str:
+        fn = self.llm_translate_fn
+        if fn is None or not text.strip():
+            return ""
+        try:
+            sig = inspect.signature(fn)
+            if len(sig.parameters) >= 4:
+                out = fn(text, src, tgt, cancel_evt)  # type: ignore[call-arg]
+            else:
+                out = fn(text, src, tgt)
+        except (ValueError, TypeError):
+            out = fn(text, src, tgt)
+        if out and out.strip().lower() != text.strip().lower():
+            return out.strip()
+        return ""
+
+    def translate_turn(
+        self,
+        pcm_16k: np.ndarray,
+        polished_text: str,
+        cancel_evt: threading.Event | None = None,
+    ) -> tuple[str, str]:
+        """Produce (translated_text, target_lang_code) via Canary-1B-v2 native AST or Local LLM."""
+        if not self.dual_subtitles_enabled:
+            return "", ""
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        if src != "auto" and src == tgt:
+            return "", ""
+        mode = (self.dual_translator or "auto").strip().lower()
+
+        # 1. Native Canary-1B-v2 Speech-to-Text Translation (0 extra VRAM, ~45 ms on GPU)
+        if mode in ("auto", "canary_ast"):
+            if self._can_try_canary_ast(pcm_16k, hint_text=polished_text):
+                ast_out, ast_tgt = self._run_canary_ast(pcm_16k, polished_text)
+                if ast_out:
+                    return ast_out, ast_tgt
+            if mode == "canary_ast":
+                return "", ""
+
+        # 2. Local / Configured LLM Subtitle Translator (supports all 16 languages incl. Hebrew & Yiddish)
+        if mode in ("auto", "local_llm") and self.llm_translate_fn is not None and polished_text.strip():
+            translated = self._invoke_llm_translate(polished_text, src, tgt, cancel_evt=cancel_evt)
+            if translated:
+                return translated, tgt
+        return "", ""
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -306,7 +517,18 @@ class TranscriptRefiner:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="parakeet-refiner")
         self._thread.start()
 
-    def stop(self) -> None:
+    def _ensure_tr_worker(self) -> None:
+        if self._tr_thread and self._tr_thread.is_alive():
+            return
+        self._tr_stop_evt.clear()
+        self._tr_thread = threading.Thread(
+            target=self._tr_loop,
+            daemon=True,
+            name="rhythm-llm-translator",
+        )
+        self._tr_thread.start()
+
+    def _stop_refiner_worker(self) -> None:
         self._stop_evt.set()
         try:
             self._q.put_nowait(None)
@@ -316,6 +538,28 @@ class TranscriptRefiner:
             self._thread.join(timeout=2.0)
         if self._thread and not self._thread.is_alive():
             self._thread = None
+
+    def _stop_tr_worker(self) -> None:
+        self._tr_stop_evt.set()
+        with self._lock:
+            self._epoch_cancel_evt.set()
+        try:
+            self._tr_q.put_nowait(None)
+        except queue.Full:
+            try:
+                self._tr_q.get_nowait()
+                self._tr_q.put_nowait(None)
+            except Exception:
+                pass
+        if self._tr_thread and self._tr_thread.is_alive():
+            self._tr_thread.join(timeout=1.5)
+        if self._tr_thread and not self._tr_thread.is_alive():
+            self._tr_thread = None
+
+    def stop(self) -> None:
+        self.bump_epoch()
+        self._stop_refiner_worker()
+        self._stop_tr_worker()
 
     def prewarm_async(self) -> bool:
         """Queue an asynchronous background load/warmup on the refiner thread so sentence #1 is instant."""
@@ -330,8 +574,10 @@ class TranscriptRefiner:
             if self._model is not None or self._prewarm_pending:
                 return False
             self._prewarm_pending = True
+            ep = self._turn_epoch
+            ce = self._epoch_cancel_evt
         try:
-            self._q.put_nowait((-1, None, 0.0, ""))
+            self._q.put_nowait((-1, None, 0.0, "", ep, ce))
             return True
         except queue.Full:
             with self._lock:
@@ -349,8 +595,11 @@ class TranscriptRefiner:
             return False
         if not (self._thread and self._thread.is_alive()):
             self.start()
+        with self._lock:
+            ep = self._turn_epoch
+            ce = self._epoch_cancel_evt
         try:
-            self._q.put_nowait((entry_index, pcm_16k.copy(), float(raw_s), str(pass1_text)))
+            self._q.put_nowait((entry_index, pcm_16k.copy(), float(raw_s), str(pass1_text), ep, ce))
             return True
         except queue.Full:
             if self.on_telemetry is not None:
@@ -369,6 +618,84 @@ class TranscriptRefiner:
                     pass
             return False
 
+    def _enqueue_llm_translation(
+        self,
+        entry_index: int,
+        text: str,
+        job_epoch: int,
+        cancel_evt: threading.Event,
+    ) -> bool:
+        clean = (text or "").strip()
+        if not clean or not self.dual_subtitles_enabled or self.llm_translate_fn is None:
+            return False
+        mode = (self.dual_translator or "auto").strip().lower()
+        if mode not in ("auto", "local_llm"):
+            return False
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        if src != "auto" and src == tgt:
+            return False
+        self._ensure_tr_worker()
+        payload = (int(entry_index), clean, src, tgt, int(job_epoch), cancel_evt)
+        try:
+            self._tr_q.put_nowait(payload)
+            return True
+        except queue.Full:
+            # Drop oldest untranslated item so live subtitles stay current without blocking ONNX
+            try:
+                self._tr_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._tr_q.put_nowait(payload)
+                return True
+            except queue.Full:
+                return False
+
+    def submit_text_translation(self, entry_index: int, text: str) -> bool:
+        """Queue an asynchronous text-only LLM subtitle translation without touching the ONNX queue."""
+        with self._lock:
+            ep = self._turn_epoch
+            ce = self._epoch_cancel_evt
+        return self._enqueue_llm_translation(int(entry_index), text, ep, ce)
+
+    def _tr_loop(self) -> None:
+        while not self._tr_stop_evt.is_set():
+            try:
+                item = self._tr_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            entry_idx, src_text, src_lang, tgt_lang, job_epoch, cancel_evt = item
+            if (
+                self._tr_stop_evt.is_set()
+                or cancel_evt.is_set()
+                or not self.dual_subtitles_enabled
+                or job_epoch != self.current_epoch()
+            ):
+                continue
+            try:
+                translated = self._invoke_llm_translate(
+                    src_text,
+                    src_lang,
+                    tgt_lang,
+                    cancel_evt=cancel_evt,
+                )
+                if (
+                    translated
+                    and not self._tr_stop_evt.is_set()
+                    and not cancel_evt.is_set()
+                    and self.dual_subtitles_enabled
+                    and job_epoch == self.current_epoch()
+                    and self.on_translated is not None
+                ):
+                    self.on_translated(entry_idx, translated, tgt_lang)
+            except InterruptedError:
+                pass
+            except Exception as tr_exc:
+                logger.debug("LLM dual-subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
+
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
@@ -377,7 +704,7 @@ class TranscriptRefiner:
                 continue
             if item is None:
                 break
-            entry_idx, pcm_16k, raw_s, pass1_text = item
+            entry_idx, pcm_16k, raw_s, pass1_text, job_epoch, cancel_evt = item
             if pcm_16k is None:
                 try:
                     with self._lock:
@@ -391,12 +718,47 @@ class TranscriptRefiner:
                     with self._lock:
                         self._prewarm_pending = False
                 continue
+            if self._stop_evt.is_set() or cancel_evt.is_set() or job_epoch != self.current_epoch():
+                continue
             try:
                 t0 = time.perf_counter()
                 polished = self.refine_audio(pcm_16k)
                 infer_ms = (time.perf_counter() - t0) * 1000.0
+                if self._stop_evt.is_set() or cancel_evt.is_set() or job_epoch != self.current_epoch():
+                    continue
                 if polished and self.on_refined:
                     self.on_refined(entry_idx, polished)
+                tr_source_text = polished or pass1_text
+                if tr_source_text and self.dual_subtitles_enabled and self.on_translated is not None:
+                    mode = (self.dual_translator or "auto").strip().lower()
+                    handled_ast = False
+                    if mode in ("auto", "canary_ast") and self._can_try_canary_ast(
+                        pcm_16k, hint_text=tr_source_text
+                    ):
+                        try:
+                            ast_out, tgt_code = self._run_canary_ast(pcm_16k, tr_source_text)
+                            if (
+                                ast_out
+                                and tgt_code
+                                and not self._stop_evt.is_set()
+                                and not cancel_evt.is_set()
+                                and job_epoch == self.current_epoch()
+                            ):
+                                self.on_translated(entry_idx, ast_out, tgt_code)
+                                handled_ast = True
+                        except Exception as tr_exc:
+                            logger.debug(
+                                "Canary AST dual-subtitle translation skipped for entry %d: %s",
+                                entry_idx,
+                                tr_exc,
+                            )
+                    if not handled_ast and mode in ("auto", "local_llm"):
+                        self._enqueue_llm_translation(
+                            entry_idx,
+                            tr_source_text,
+                            job_epoch,
+                            cancel_evt,
+                        )
                 if self.on_telemetry is not None:
                     trimmed_s = float(pcm_16k.size) / 16000.0
                     try:

@@ -101,6 +101,11 @@ export interface OverlayConfig {
   refiner_model: string;
   refiner_precision: string;
   overlay_polish_enabled: boolean;
+  source_language: string;
+  dual_subtitles_enabled: boolean;
+  target_language: string;
+  dual_translator: "auto" | "canary_ast" | "local_llm";
+  dual_log_translations: boolean;
   ui_theme: UiTheme;
   ui_mode: UiMode;
   provider: "cuda" | "cpu";
@@ -126,6 +131,7 @@ export interface CaptionLine {
   speaker_prefix: string;
   color: string;
   speaker_color?: string;
+  is_translation?: boolean;
 }
 
 export interface MergeCandidate {

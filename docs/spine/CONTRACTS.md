@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.9 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.10 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -22,10 +22,11 @@
   * `enabled_vocab_packs: list[str] = []` (ordered pack IDs matching `vocab_packs/<id>.vocab`; personal `custom_vocab` always overrides packs via last-wins compilation).
   * `auto_stop_idle_enabled: bool = True`, `auto_stop_idle_min: int = 5` (`1..60`), `auto_stop_unload_gpu: bool = True`.
   * `standby_audio_remind_enabled: bool = True`, `standby_audio_remind_s: int = 15` (`5..120`), `standby_audio_cooldown_min: int = 10` (`1..60`).
-* **v2.1 Live Power Features Config (`v1.7` to `v1.9`, Issues `#4`, `#5`, `#6`):**
+* **v2.1 Live Power Features Config (`v1.7` to `v1.10`, Issues `#4`, `#5`, `#6`, `#9`):**
   * `replay_buffer_enabled: bool = False`, `replay_buffer_seconds: int = 60` (`15..120`).
-  * `recap_window_min: int = 5` (`1..15`).
+  * `recap_window_min: int = 5` (`1..30`).
   * `keyword_watch_enabled: bool = False`, `keyword_watch_terms: str = ""`, `keyword_watch_cooldown_s: int = 30` (`5..300`), `keyword_watch_notify_tray: bool = True`.
+  * `source_language: str = "en"` (`VALID_SOURCE_LANGUAGES`: `auto` + 16 ISO codes), `dual_subtitles_enabled: bool = False`, `target_language: str = "en"` (`VALID_TARGET_LANGUAGES`), `dual_translator: str = "auto"` (`auto` | `canary_ast` | `local_llm`), `dual_log_translations: bool = True`.
 
 ---
 
@@ -79,7 +80,7 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
   * `PATCH /api/config` (validates & applies allowed `OverlayConfig` fields; blocks remote mutation of `web_bridge_host`/`web_bridge_port`/`web_bridge_allowed_origins`/`web_bridge_enabled`)
   * `POST /api/action` (`toggle_live`, `start_live`, `pause_live`, `unload_gpu`, `toggle_lock`, `toggle_visible`, `locate_box`, `test_caption`, `snap_bottom_center`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `delete_voiceprint`, `reset_speakers`, `toggle_logging`, `clear_transcript`, `save_transcript`, `save_replay_clip`, `apply_look_preset`, `apply_model_preset`, `analyze`, `cancel_analyze`, `catch_me_up`, `cancel_recap`)
   * `GET /api/ollama/models` (proxied to local Ollama/LM Studio via `transcript_analyzer.list_backend_models()` + VRAM-matched suggestion; browser never calls port `11434`)
-  * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error`, `recap_status`, `recap_chunk`, `recap_done`, `recap_error`, `keyword_alert` with bounded per-client send queues; `caption` line objects include `text`, `speaker_id`, `speaker_label`, `speaker_prefix`, `color`, and `speaker_color` in CSS `#RRGGBB` keyed by canonical `speaker_id`)
+  * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error`, `recap_status`, `recap_chunk`, `recap_done`, `recap_error`, `keyword_alert` with bounded per-client send queues; `caption` line objects include `text`, `speaker_id`, `speaker_label`, `speaker_prefix`, `color`, `speaker_color`, and `is_translation` keyed by canonical `speaker_id`)
   * `GET /` (serves static `web/dist/` safely when `#11` PWA bundle exists; lightweight local status fallback otherwise) and `GET /obs` (or `/obs/`, serves `web/dist/obs.html` transparent OBS Browser Source `#7` with `#token=<token>` fragment pairing, `rgba(0,0,0,0)` alpha canvas, live `OverlayConfig` style sync, and optional query overrides `?lines=&size=&align=&speakers=&colors=&bg=&bg_opacity=&outline=&shadow=&fade=&rollup=&uppercase=&font=`)
 * **Clean Teardown:** `LocalWebBridge.stop()` closes the listening socket, cancels active WS connections, stops the `asyncio` loop, and joins the worker thread with `0` stray listening sockets.
 

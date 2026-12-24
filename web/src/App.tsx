@@ -38,6 +38,8 @@ import type {
 type ConnectionMode = "probing" | "offline" | "unpaired" | "connected";
 type WorkspaceTab = "transcript" | "speakers" | "analyzer" | "settings";
 
+const RECAP_PRESET_MINUTES = [5, 10, 15, 20, 30] as const;
+
 const THEME_META_COLORS: Record<UiTheme, string> = {
   Dark: "#0B0E15",
   OLED: "#000000",
@@ -541,33 +543,51 @@ export function App(): React.ReactElement {
     }
   }, [bridgeUrl, notify, token]);
 
-  const handleStartRecap = useCallback(async () => {
-    const winMin = Math.max(1, Math.min(15, Number(snapshot?.config.recap_window_min) || 5));
-    setRecapOpen(true);
-    setRecapRunning(true);
-    setRecapError("");
-    setRecapMarkdown("");
-    setRecapStatus(`Recapping last ${winMin} min...`);
-    setRecapMeta({ windowMin: winMin, span: "", turnCount: 0 });
-    try {
-      const res = await client.runAction("catch_me_up", { window_min: winMin });
-      if (typeof res.job_id === "number") {
-        recapJobIdRef.current = res.job_id;
+  const handleStartRecap = useCallback(
+    async (overrideMin?: number) => {
+      const rawMin =
+        typeof overrideMin === "number" && Number.isFinite(overrideMin)
+          ? overrideMin
+          : Number(snapshot?.config.recap_window_min) || 5;
+      const winMin = Math.max(1, Math.min(30, Math.round(rawMin) || 5));
+      setRecapOpen(true);
+      setRecapRunning(true);
+      setRecapError("");
+      setRecapMarkdown("");
+      setRecapStatus(`Recapping last ${winMin} min...`);
+      setRecapMeta({ windowMin: winMin, span: "", turnCount: 0 });
+      try {
+        const res = await client.runAction("catch_me_up", { window_min: winMin });
+        if (typeof res.job_id === "number") {
+          recapJobIdRef.current = res.job_id;
+        }
+        if (typeof res.span === "string" || typeof res.turn_count === "number") {
+          setRecapMeta({
+            windowMin: typeof res.window_min === "number" ? res.window_min : winMin,
+            span: typeof res.span === "string" ? res.span : "",
+            turnCount: typeof res.turn_count === "number" ? res.turn_count : 0,
+          });
+        }
+      } catch (err) {
+        setRecapRunning(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        setRecapStatus("Unable to generate recap");
+        setRecapError(msg);
       }
-      if (typeof res.span === "string" || typeof res.turn_count === "number") {
-        setRecapMeta({
-          windowMin: typeof res.window_min === "number" ? res.window_min : winMin,
-          span: typeof res.span === "string" ? res.span : "",
-          turnCount: typeof res.turn_count === "number" ? res.turn_count : 0,
-        });
+    },
+    [client, snapshot?.config.recap_window_min]
+  );
+
+  const handleRecapWindowSelect = useCallback(
+    (nextMin: number) => {
+      const clamped = Math.max(1, Math.min(30, Math.round(nextMin) || 5));
+      void handlePatchConfig({ recap_window_min: clamped });
+      if (!recapRunning) {
+        void handleStartRecap(clamped);
       }
-    } catch (err) {
-      setRecapRunning(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      setRecapStatus("Unable to generate recap");
-      setRecapError(msg);
-    }
-  }, [client, snapshot?.config.recap_window_min]);
+    },
+    [handlePatchConfig, handleStartRecap, recapRunning]
+  );
 
   const handleCancelRecap = useCallback(async () => {
     try {
@@ -590,7 +610,8 @@ export function App(): React.ReactElement {
     const cfg = snapshot?.config;
     const fontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
     const lineHeight = Math.max(0.8, Math.min(3.0, Number(cfg?.line_spacing) || 1.35));
-    const maxLines = Math.max(1, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
+    const minCapLines = cfg?.dual_subtitles_enabled ? 2 : 1;
+    const maxLines = Math.max(minCapLines, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
     const boxWidth = Math.max(240, Math.min(5120, Math.round(Number(cfg?.width) || 960)));
     const textOpacity = Math.max(0.1, Math.min(1, (Number(cfg?.text_opacity) || 100) / 100));
     const align: "left" | "center" | "right" =
@@ -683,7 +704,10 @@ export function App(): React.ReactElement {
   }, [snapshot]);
 
   return (
-    <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
+    <div
+      className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}
+      data-recap-open={recapOpen ? "true" : "false"}
+    >
       <div className="top-chrome">
         <header className="topbar">
           <div className="brand-group">
@@ -788,6 +812,42 @@ export function App(): React.ReactElement {
                 </button>
               ))}
             </div>
+            <div className="workspace-quick-actions">
+              <button
+                className="btn"
+                type="button"
+                disabled={!snapshot.config.replay_buffer_enabled}
+                title={
+                  snapshot.config.replay_buffer_enabled
+                    ? `Save last ${Number(snapshot.config.replay_buffer_seconds) || 60}s audio + transcript clip (Ctrl+Alt+K)`
+                    : "Enable ShadowPlay RAM replay buffer in Settings first (Ctrl+Alt+K)"
+                }
+                onClick={() =>
+                  void handleAction("save_replay_clip", {
+                    seconds: Number(snapshot.config.replay_buffer_seconds) || 60,
+                  })
+                }
+              >
+                Save {Number(snapshot.config.replay_buffer_seconds) || 60}s clip
+              </button>
+              <button
+                className="btn"
+                type="button"
+                disabled={recapRunning}
+                title={`3-bullet live recap of the last ${Math.max(
+                  1,
+                  Math.min(30, Number(snapshot.config.recap_window_min) || 5)
+                )} min without pausing (Ctrl+Alt+R)`}
+                onClick={() => void handleStartRecap()}
+              >
+                {recapRunning
+                  ? "Recapping..."
+                  : `Catch Me Up (${Math.max(
+                      1,
+                      Math.min(30, Number(snapshot.config.recap_window_min) || 5)
+                    )}m)`}
+              </button>
+            </div>
           </nav>
         ) : null}
       </div>
@@ -804,173 +864,218 @@ export function App(): React.ReactElement {
         />
       ) : (
         <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
-          <section className="caption-strip" aria-label="Live captions monitor">
-            <div className="caption-strip-head">
-              <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-                {snapshot.config.device || "Windows Default Output"} |{" "}
-                {snapshot.config.model_preset}
-              </span>
-              <div className="caption-actions">
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => void handleAction("locate_box")}
-                >
-                  Locate
-                </button>
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => void handleAction("test_caption")}
-                >
-                  Test
-                </button>
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => void handleAction("toggle_lock")}
-                >
-                  <IconLock locked={snapshot.config.locked} />
-                  {snapshot.config.locked ? "Locked" : "Unlocked"}
-                </button>
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => void handleAction("snap_bottom_center")}
-                >
-                  Snap
-                </button>
-                {!snapshot.running && snapshot.has_loaded_gpu_models ? (
-                  <button
-                    className="btn btn-danger"
-                    type="button"
-                    onClick={() => void handleAction("unload_gpu")}
-                  >
-                    Unload GPU
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            <div
-              ref={captionStageRef}
-              className="caption-stage"
-              data-flow={captionView.flowMode}
-              style={{ "--caption-stage-h": `${captionView.reservedPx}px` } as React.CSSProperties}
-            >
-              {captionView.visibleLines.length > 0 ? (
-                <div
-                  className="caption-lines"
-                  aria-live="polite"
-                  style={{
-                    maxWidth: `${captionView.boxWidth}px`,
-                    margin: captionView.linesMargin,
-                    textAlign: captionView.align,
-                    fontFamily: captionView.fontFamily,
-                    fontSize: `${captionView.fontSize}px`,
-                    lineHeight: captionView.lineHeight,
-                    fontWeight: captionView.bold ? 700 : 400,
-                    fontStyle: captionView.italic ? "italic" : "normal",
-                    textTransform: captionView.uppercase ? "uppercase" : "none",
-                    opacity: captionView.textOpacity,
-                  }}
-                >
-                  {captionView.visibleLines.map((ln, idx) => {
-                    const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
-                    const spColor = captionView.useSpeakerColors
-                      ? validHex && currentTheme !== "Light"
-                        ? ln.color
-                        : "var(--on-primary-container)"
-                      : undefined;
-                    return (
-                      <p
-                        key={idx}
-                        className={
-                          captionView.animateRollup
-                            ? "caption-line caption-line-rollup"
-                            : "caption-line"
-                        }
-                      >
-                        {captionView.showSpeaker && ln.speaker_prefix ? (
-                          <span style={spColor ? { color: spColor } : undefined}>
-                            {ln.speaker_prefix}
-                          </span>
-                        ) : null}
-                        <span>{ln.text}</span>
-                      </p>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p
-                  className="caption-empty"
-                  style={{
-                    maxWidth: `${captionView.boxWidth}px`,
-                    margin: captionView.marginInline,
-                    textAlign: captionView.align,
-                  }}
-                >
-                  {snapshot.running
-                    ? "Listening for speech..."
-                    : "Captions paused. Click Start or press Ctrl+Alt+S."}
-                </p>
-              )}
-            </div>
-          </section>
-
-          {recapOpen ? (
-            <section className="recap-drawer" aria-label="Catch Me Up live recap" aria-live="polite">
-              <div className="recap-drawer-head">
-                <div className="recap-drawer-title-wrap">
-                  <strong className="recap-drawer-title">
-                    Catch Me Up (last {recapMeta.windowMin} min)
-                  </strong>
-                  <span className="recap-drawer-meta">
-                    {recapMeta.span ? `[${recapMeta.span}] | ` : ""}
-                    {recapStatus || (recapRunning ? "Streaming..." : "Ready")}
-                  </span>
-                </div>
-                <div className="recap-drawer-actions">
-                  <button
-                    className="btn btn-primary"
-                    type="button"
-                    disabled={!recapMarkdown.trim()}
-                    onClick={() => void handleCopyRecap()}
-                  >
-                    Copy
-                  </button>
-                  {recapRunning ? (
-                    <button className="btn" type="button" onClick={() => void handleCancelRecap()}>
-                      Cancel
-                    </button>
-                  ) : (
-                    <button className="btn" type="button" onClick={() => void handleStartRecap()}>
-                      Refresh
-                    </button>
-                  )}
+          <div className={recapOpen ? "live-monitor-row live-monitor-split" : "live-monitor-row"}>
+            <section className="caption-strip" aria-label="Live captions monitor">
+              <div className="caption-strip-head">
+                <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                  {snapshot.config.device || "Windows Default Output"} |{" "}
+                  {snapshot.config.model_preset}
+                </span>
+                <div className="caption-actions">
                   <button
                     className="btn"
                     type="button"
-                    aria-label="Dismiss Catch Me Up recap"
-                    onClick={() => setRecapOpen(false)}
+                    onClick={() => void handleAction("locate_box")}
                   >
-                    Dismiss
+                    Locate
                   </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => void handleAction("test_caption")}
+                  >
+                    Test
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => void handleAction("toggle_lock")}
+                  >
+                    <IconLock locked={snapshot.config.locked} />
+                    {snapshot.config.locked ? "Locked" : "Unlocked"}
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => void handleAction("snap_bottom_center")}
+                  >
+                    Snap
+                  </button>
+                  {!snapshot.running && snapshot.has_loaded_gpu_models ? (
+                    <button
+                      className="btn btn-danger"
+                      type="button"
+                      onClick={() => void handleAction("unload_gpu")}
+                    >
+                      Unload GPU
+                    </button>
+                  ) : null}
                 </div>
               </div>
-              {recapError ? (
-                <p className="recap-drawer-error">{recapError}</p>
-              ) : recapMarkdown ? (
-                <div className="recap-drawer-body">
-                  <MarkdownView markdown={recapMarkdown} />
-                </div>
-              ) : (
-                <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
-                  Streaming 3-bullet recap without pausing live captions...
-                </p>
-              )}
+
+              <div
+                ref={captionStageRef}
+                className="caption-stage"
+                data-flow={captionView.flowMode}
+                style={{ "--caption-stage-h": `${captionView.reservedPx}px` } as React.CSSProperties}
+              >
+                {captionView.visibleLines.length > 0 ? (
+                  <div
+                    className="caption-lines"
+                    aria-live="polite"
+                    style={{
+                      maxWidth: `${captionView.boxWidth}px`,
+                      margin: captionView.linesMargin,
+                      textAlign: captionView.align,
+                      fontFamily: captionView.fontFamily,
+                      fontSize: `${captionView.fontSize}px`,
+                      lineHeight: captionView.lineHeight,
+                      fontWeight: captionView.bold ? 700 : 400,
+                      fontStyle: captionView.italic ? "italic" : "normal",
+                      textTransform: captionView.uppercase ? "uppercase" : "none",
+                      opacity: captionView.textOpacity,
+                    }}
+                  >
+                    {captionView.visibleLines.map((ln, idx) => {
+                      const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                      const spColor = captionView.useSpeakerColors
+                        ? validHex && currentTheme !== "Light"
+                          ? ln.color
+                          : "var(--on-primary-container)"
+                        : undefined;
+                      return (
+                        <p
+                          key={idx}
+                          data-translation={ln.is_translation ? "true" : "false"}
+                          className={
+                            captionView.animateRollup
+                              ? "caption-line caption-line-rollup"
+                              : "caption-line"
+                          }
+                        >
+                          {!ln.is_translation && captionView.showSpeaker && ln.speaker_prefix ? (
+                            <span style={spColor ? { color: spColor } : undefined}>
+                              {ln.speaker_prefix}
+                            </span>
+                          ) : null}
+                          <span>{ln.text}</span>
+                        </p>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p
+                    className="caption-empty"
+                    style={{
+                      maxWidth: `${captionView.boxWidth}px`,
+                      margin: captionView.marginInline,
+                      textAlign: captionView.align,
+                    }}
+                  >
+                    {snapshot.running
+                      ? "Listening for speech..."
+                      : "Captions paused. Click Start or press Ctrl+Alt+S."}
+                  </p>
+                )}
+              </div>
             </section>
-          ) : null}
+
+            {recapOpen ? (
+              <section
+                className="recap-drawer"
+                aria-label="Catch Me Up live recap"
+                aria-live="polite"
+              >
+                <div className="recap-drawer-head">
+                  <div className="recap-drawer-title-wrap">
+                    <strong className="recap-drawer-title">
+                      Catch Me Up (last {recapMeta.windowMin} min)
+                    </strong>
+                    <span className="recap-drawer-meta">
+                      {recapMeta.span ? `[${recapMeta.span}] | ` : ""}
+                      {recapStatus || (recapRunning ? "Streaming..." : "Ready")}
+                    </span>
+                  </div>
+                  <div className="recap-drawer-actions">
+                    {(() => {
+                      const activeMin = Math.max(
+                        1,
+                        Math.min(
+                          30,
+                          Number(recapMeta.windowMin) || Number(snapshot.config.recap_window_min) || 5
+                        )
+                      );
+                      const minOpts: number[] = [...RECAP_PRESET_MINUTES];
+                      if (!minOpts.includes(activeMin)) {
+                        minOpts.push(activeMin);
+                        minOpts.sort((a, b) => a - b);
+                      }
+                      return (
+                        <select
+                          id="recap-window-select"
+                          className="select recap-window-select tabular"
+                          aria-label="Catch Me Up recap duration"
+                          disabled={recapRunning}
+                          value={activeMin}
+                          onChange={(e) => handleRecapWindowSelect(Number(e.target.value))}
+                        >
+                          {minOpts.map((m) => (
+                            <option key={m} value={m}>
+                              {m} min
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      disabled={!recapMarkdown.trim()}
+                      onClick={() => void handleCopyRecap()}
+                    >
+                      Copy
+                    </button>
+                    {recapRunning ? (
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => void handleCancelRecap()}
+                      >
+                        Cancel
+                      </button>
+                    ) : (
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => void handleStartRecap()}
+                      >
+                        Refresh
+                      </button>
+                    )}
+                    <button
+                      className="btn"
+                      type="button"
+                      aria-label="Dismiss Catch Me Up recap"
+                      onClick={() => setRecapOpen(false)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+                {recapError ? (
+                  <p className="recap-drawer-error">{recapError}</p>
+                ) : recapMarkdown ? (
+                  <div className="recap-drawer-body">
+                    <MarkdownView markdown={recapMarkdown} />
+                  </div>
+                ) : (
+                  <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
+                    Streaming 3-bullet recap without pausing live captions...
+                  </p>
+                )}
+              </section>
+            ) : null}
+          </div>
 
           {activeTab === "transcript" ? (
             <div
