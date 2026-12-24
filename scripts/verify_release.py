@@ -330,9 +330,43 @@ def stage_4_unit_regressions() -> None:
     with tempfile.TemporaryDirectory() as td_tx:
         tx = text_format.TranscriptLogger(Path(td_tx))
         cfg.enabled_vocab_packs = ["finance_macro"]
+        cfg.transcript_autosave = True
         tx.add_words(["We", "watch", "s", "and", "p", "500."], now=1.0, cfg=cfg, speaker_label="Speaker 1")
         tx.force_flush(cfg, logging_enabled=True)
+        # Verify O(1) incremental grouped cache matches fresh _group_records() across appends & edits
         assert any("S&P 500" in ln for ln in tx.entries)
+        tx.add_words(["Another", "quick", "sentence", "here", "today."], now=3.0, cfg=cfg, speaker_label="Speaker 1")
+        tx.force_flush(cfg, logging_enabled=True)
+        tx.add_words(["Different", "speaker", "replying", "right", "now."], now=5.0, cfg=cfg, speaker_label="Speaker 2")
+        tx.force_flush(cfg, logging_enabled=True)
+        assert tx.entries == text_format.TranscriptLogger._group_records(tx._records)
+        tx.replace_entry_text(0, "We track s and p 500 closely.", cfg)
+        assert tx.entries == text_format.TranscriptLogger._group_records(tx._records)
+        assert any("closely" in ln for ln in tx.entries)
+        tx.replace_entry_speaker(2, "Host", cfg)
+        assert tx.entries == text_format.TranscriptLogger._group_records(tx._records)
+        assert any("Host:" in ln for ln in tx.entries)
+        # Verify coalesced async disk writer flushes cleanly & atomically with zero stale data
+        tx.close()
+        assert tx.session_file is not None and tx.session_file.is_file()
+        disk_lines = tx.session_file.read_text(encoding="utf-8").splitlines()
+        assert disk_lines == tx.entries, f"Disk mismatch: {disk_lines} != {tx.entries}"
+        # Verify clear() fences stale pre-clear seqs so an in-flight write cannot resurrect old data
+        stale_target = Path(td_tx) / "stale_fenced.txt"
+        stale_seq = tx._disk_write_seq
+        tx.clear()
+        tx._write_payload_atomic(stale_target, "stale payload\n", stale_seq)
+        assert not stale_target.exists(), "clear() failed to fence stale pre-clear disk write seq"
+        # Verify flush_disk_sync() and close() survive an unwritable target path without raising
+        blocker_file = Path(td_tx) / "not_a_dir"
+        blocker_file.write_text("file", encoding="utf-8")
+        bad_cfg = gui_config.OverlayConfig(transcript_autosave=True, transcript_dir=str(blocker_file))
+        tx_bad = text_format.TranscriptLogger(Path(td_tx))
+        tx_bad.add_words(["Testing", "unwritable", "folder", "resilience", "today."], now=1.0, cfg=bad_cfg)
+        tx_bad.force_flush(bad_cfg, logging_enabled=True)
+        assert tx_bad.flush_disk_sync() is False
+        tx_bad.close()
+        assert tx_bad._disk_thread is None
 
     # 6. Full-session Live Log search, speaker filter & HTML highlight safety (#1)
     big_entries = [

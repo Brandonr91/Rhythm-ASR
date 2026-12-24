@@ -1907,6 +1907,7 @@ class OverlayApp(QObject):
             return
         if not enabled:
             flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+            self.transcript.flush_disk_sync()
             if flushed is not None:
                 idx, line = flushed
                 if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
@@ -2013,6 +2014,7 @@ class OverlayApp(QObject):
             return
         if self.cfg.transcript_logging_enabled:
             flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+            self.transcript.flush_disk_sync()
             if flushed is not None:
                 idx, line = flushed
                 if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
@@ -2069,6 +2071,7 @@ class OverlayApp(QObject):
         if self.worker.running:
             if self.cfg.transcript_logging_enabled:
                 flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
+                self.transcript.flush_disk_sync()
                 if flushed is not None:
                     idx, line = flushed
                     if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
@@ -2272,13 +2275,13 @@ class OverlayApp(QObject):
                 self._turn_start_seq = end_seq
                 logged_lines = [line for idx, line in finalized if idx >= 0 and line]
                 if logged_lines and self.settings_win and self.settings_win.isVisible():
-                    self.settings_win.sync_transcript_view()
+                    self.settings_win.schedule_transcript_sync()
                 self._maybe_submit_refine(last_idx)
 
     def _on_transcript_refined(self, entry_idx: int, polished_text: str) -> None:
         updated = self.transcript.replace_entry_text(entry_idx, polished_text, self.cfg)
         if updated and self.settings_win and self.settings_win.isVisible():
-            self.settings_win.sync_transcript_view()
+            self.settings_win.schedule_transcript_sync()
         if self.cfg.overlay_polish_enabled and entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
@@ -2296,7 +2299,7 @@ class OverlayApp(QObject):
         updated = self.transcript.replace_entry_speaker(entry_idx, sp_label, self.cfg)
         if self.settings_win and self.settings_win.isVisible():
             if updated:
-                self.settings_win.sync_transcript_view()
+                self.settings_win.schedule_transcript_sync()
             self.settings_win.refresh_speakers()
 
     def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:
@@ -2339,7 +2342,7 @@ class OverlayApp(QObject):
                 self._turn_spans.pop(oldest, None)
             self._turn_start_seq = end_seq
             if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
-                self.settings_win.sync_transcript_view()
+                self.settings_win.schedule_transcript_sync()
             self._maybe_submit_refine(idx, keep_tail_s=0.0)
 
     def _on_state(self, state: str, detail: str, reason: str = "") -> None:
@@ -2408,6 +2411,7 @@ class OverlayApp(QObject):
         self.diarizer.unload()
         self.refiner.unload()
         self.transcript.force_flush(self.cfg, logging_enabled=bool(self.cfg.transcript_logging_enabled))
+        self.transcript.close()
         gc.collect()
         self.tray.hide()
 

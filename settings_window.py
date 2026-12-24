@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QShortcut,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -59,9 +67,10 @@ from text_format import (
     VOCAB_PACKS_DIR,
     VocabPackInfo,
     extract_log_speaker,
+    find_match_spans,
     list_vocab_packs,
     parse_vocab_entries,
-    render_highlighted_log_line_html,
+    render_log_line_spans_html,
     resolve_effective_vocab_text,
     sanitize_vocab_pack_id,
     search_transcript_entries,
@@ -88,8 +97,6 @@ from ui_theme import UI_THEMES, build_stylesheet, get_palette
 
 if TYPE_CHECKING:
     from overlay_app import OverlayApp
-
-_LINE_RE = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\])\s+([^:\n]{1,32}:)\s+(.*)$")
 
 _DOT_COLORS = {
     "live": "#7AE59B",
@@ -1073,13 +1080,22 @@ class SettingsWindow(QWidget):
         self._syncing = False
         self._switches: list[IOSToggleSwitch] = []
         self._rendered_log_count: int = 0
+        self._rendered_lines: list[str] = []
+        self._rendered_display_pairs: list[tuple[int, str]] = []
+        self._rendered_theme: str = ""
+        self._transcript_dirty: bool = False
         self._max_log_lines: int = 400
+        self._max_extra_selections: int = 600
         self._follow_log: bool = True
         self._programmatic_scroll: bool = False
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.setInterval(0)
         self._scroll_timer.timeout.connect(self._scroll_log_to_bottom)
+        self._log_sync_timer = QTimer(self)
+        self._log_sync_timer.setSingleShot(True)
+        self._log_sync_timer.setInterval(40)
+        self._log_sync_timer.timeout.connect(self._on_scheduled_transcript_sync)
         self._search_hits: list[tuple[int, int]] = []  # [(full_entry_idx, local_span_idx), ...]
         self._active_match_idx: int = -1
         self._last_search_query: str = ""
@@ -2007,7 +2023,7 @@ class SettingsWindow(QWidget):
         self._pre_filter_follow_log: bool | None = None
         self._log_search_timer = QTimer(self)
         self._log_search_timer.setSingleShot(True)
-        self._log_search_timer.setInterval(100)
+        self._log_search_timer.setInterval(80)
         self._log_search_timer.timeout.connect(self._on_log_search_debounced)
         self.log_search_edit = QLineEdit()
         self.log_search_edit.setPlaceholderText("Search session log (Ctrl+F)...")
@@ -2101,13 +2117,20 @@ class SettingsWindow(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._ensure_content_fits()
-        if self._follow_log:
+        if self._transcript_dirty and self.stack.currentIndex() == 2:
+            self._transcript_dirty = False
+            self.sync_transcript_view()
+        elif self._follow_log:
             self._scroll_timer.start()
 
     def _on_tab_changed(self, idx: int, _data=None) -> None:
         self.stack.setCurrentIndex(idx)
-        if idx == 2 and self._follow_log:
-            self._scroll_timer.start()
+        if idx == 2:
+            if self._transcript_dirty:
+                self._transcript_dirty = False
+                self.sync_transcript_view()
+            elif self._follow_log:
+                self._scroll_timer.start()
 
     def apply_theme(self, theme: str) -> None:
         pal = get_palette(theme)
@@ -2121,7 +2144,11 @@ class SettingsWindow(QWidget):
             make_vector_icon("pause_circle" if running else "play_circle", "#FFFFFF", size=16)
         )
         self.btn_toggle.setIconSize(QSize(16, 16))
-        self.sync_transcript_view()
+        self._rendered_theme = ""
+        if self.isVisible() and self.stack.currentIndex() == 2:
+            self.sync_transcript_view()
+        else:
+            self._transcript_dirty = True
         if self.isVisible():
             self._ensure_content_fits()
 
@@ -2235,29 +2262,192 @@ class SettingsWindow(QWidget):
         self.merge_target_combo.setCurrentIndex(0)
         self.btn_merge_sp.setEnabled(True)
 
-    def _format_log_line_html(
-        self,
-        line: str,
-        *,
-        query: str = "",
-        active_local_occ: int = -1,
-    ) -> str:
+    def _format_log_line_spans_html(self, line: str) -> str:
         pal = get_palette(self.ctrl.cfg.ui_theme)
         is_light = self.ctrl.cfg.ui_theme == "Light"
         sp_key = extract_log_speaker(line)
         sp_hex = pal["primary"] if is_light else (QColor(speaker_color(sp_key)).name() if sp_key else pal["text"])
-        return render_highlighted_log_line_html(
+        return render_log_line_spans_html(
             line,
-            query=query,
-            active_local_occ=active_local_occ,
             muted_color=pal["text_muted"],
             speaker_color_hex=sp_hex,
             text_color=pal["text"],
-            match_bg="#FCE99F" if is_light else "#5E4B18",
-            match_fg="#1C1C1E" if is_light else "#FFF3C4",
-            active_bg="#FF9500" if is_light else "#F5B82E",
-            active_fg="#FFFFFF" if is_light else "#111318",
         )
+
+    def _scroll_to_log_row(self, row_idx: int) -> None:
+        doc = self.transcript_view.document()
+        block = doc.findBlockByNumber(row_idx)
+        if not block.isValid():
+            return
+        cur = QTextCursor(block)
+        self.transcript_view.setTextCursor(cur)
+        self.transcript_view.ensureCursorVisible()
+        rect = self.transcript_view.cursorRect(cur)
+        sb = self.transcript_view.verticalScrollBar()
+        vp_h = max(1, self.transcript_view.viewport().height())
+        delta_y = rect.center().y() - (vp_h // 2)
+        sb.setValue(max(sb.minimum(), min(sb.maximum(), sb.value() + delta_y)))
+
+    def _apply_search_extra_selections(
+        self,
+        display_pairs: list[tuple[int, str]],
+        query: str,
+        active_entry_idx: int,
+        active_local_occ: int,
+    ) -> None:
+        """Paint match highlights natively via QTextEdit.setExtraSelections (zero setHtml rebuild)."""
+        q = query.strip()
+        if not q or not display_pairs:
+            self.transcript_view.setExtraSelections([])
+            return
+        is_light = self.ctrl.cfg.ui_theme == "Light"
+        match_fmt = QTextCharFormat()
+        match_fmt.setBackground(QColor("#FCE99F" if is_light else "#5E4B18"))
+        match_fmt.setForeground(QColor("#1C1C1E" if is_light else "#FFF3C4"))
+        match_fmt.setFontWeight(QFont.Weight.DemiBold)
+
+        active_fmt = QTextCharFormat()
+        active_fmt.setBackground(QColor("#FF9500" if is_light else "#F5B82E"))
+        active_fmt.setForeground(QColor("#FFFFFF" if is_light else "#111318"))
+        active_fmt.setFontWeight(QFont.Weight.Bold)
+
+        all_hits: list[tuple[int, bool, int, int]] = []
+        active_pos = -1
+        for row_i, (ei, ln) in enumerate(display_pairs):
+            spans = find_match_spans(ln, q)
+            if not spans:
+                continue
+            for local_i, (s, e) in enumerate(spans):
+                is_act = (ei == active_entry_idx) and (local_i == active_local_occ)
+                if is_act:
+                    active_pos = len(all_hits)
+                all_hits.append((row_i, is_act, s, e))
+
+        cap = self._max_extra_selections
+        if len(all_hits) > cap:
+            center = active_pos if active_pos >= 0 else 0
+            hi = min(len(all_hits), max(cap, center + (cap // 2)))
+            lo = max(0, hi - cap)
+            all_hits = all_hits[lo:hi]
+
+        doc = self.transcript_view.document()
+        sels: list[QTextEdit.ExtraSelection] = []
+        for row_i, is_act, s, e in all_hits:
+            blk = doc.findBlockByNumber(row_i)
+            if not blk.isValid():
+                continue
+            base = blk.position()
+            blk_len = max(0, blk.length() - 1)
+            s_clamped = min(s, blk_len)
+            e_clamped = min(e, blk_len)
+            if e_clamped <= s_clamped:
+                continue
+            cur = QTextCursor(blk)
+            cur.setPosition(base + s_clamped)
+            cur.setPosition(base + e_clamped, QTextCursor.MoveMode.KeepAnchor)
+            es = QTextEdit.ExtraSelection()
+            es.cursor = cur
+            es.format = active_fmt if is_act else match_fmt
+            sels.append(es)
+        self.transcript_view.setExtraSelections(sels)
+
+    def _apply_log_lines_to_document(self, new_lines: list[str]) -> bool:
+        """Update transcript_view incrementally when only tail lines changed; fall back to setHtml."""
+        cur_theme = self.ctrl.cfg.ui_theme
+        if not new_lines:
+            changed = bool(self._rendered_lines) or self.transcript_view.document().characterCount() > 1
+            if changed:
+                self.transcript_view.clear()
+            self._rendered_lines = []
+            self._rendered_theme = cur_theme
+            self._rendered_log_count = 0
+            return changed
+
+        if self._rendered_theme == cur_theme and new_lines == self._rendered_lines:
+            return False
+
+        # Fast path: surgical tail diff when theme matches and existing document shares a long prefix
+        if self._rendered_theme == cur_theme and self._rendered_lines:
+            old_lines = self._rendered_lines
+            old_n = len(old_lines)
+            new_n = len(new_lines)
+            doc = self.transcript_view.document()
+            if doc.blockCount() == old_n:
+                max_shift = min(8, old_n)
+                first_new = new_lines[0]
+                for shift in range(max_shift):
+                    if old_lines[shift] != first_new:
+                        continue
+                    rem_old = old_n - shift
+                    limit = min(rem_old, new_n)
+                    common = 0
+                    while common < limit and old_lines[shift + common] == new_lines[common]:
+                        common += 1
+                    tail_old = rem_old - common
+                    tail_new = new_n - common
+                    if common >= 8 and tail_old <= 16 and tail_new <= 16:
+                        blk_fmt = QTextBlockFormat()
+                        blk_fmt.setBottomMargin(6.0)
+                        cur = QTextCursor(doc)
+                        cur.beginEditBlock()
+                        try:
+                            if shift > 0:
+                                blk_shift = doc.findBlockByNumber(shift)
+                                cur.setPosition(0)
+                                cur.setPosition(blk_shift.position(), QTextCursor.MoveMode.KeepAnchor)
+                                cur.removeSelectedText()
+                            if tail_old > 0:
+                                blk_start = doc.findBlockByNumber(common)
+                                if tail_new > 0:
+                                    cur.setPosition(blk_start.position())
+                                    cur.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+                                    cur.removeSelectedText()
+                                    cur.setBlockFormat(blk_fmt)
+                                    cur.insertHtml(self._format_log_line_spans_html(new_lines[common]))
+                                    for ln in new_lines[common + 1 :]:
+                                        cur.insertBlock(blk_fmt)
+                                        cur.insertHtml(self._format_log_line_spans_html(ln))
+                                else:
+                                    cur.setPosition(blk_start.position() - 1)
+                                    cur.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+                                    cur.removeSelectedText()
+                            elif tail_new > 0:
+                                cur.movePosition(QTextCursor.MoveOperation.End)
+                                for ln in new_lines[common:]:
+                                    cur.insertBlock(blk_fmt)
+                                    cur.insertHtml(self._format_log_line_spans_html(ln))
+                        finally:
+                            cur.endEditBlock()
+                        if doc.blockCount() == new_n:
+                            self._rendered_lines = list(new_lines)
+                            self._rendered_log_count = new_n
+                            return True
+                        break
+
+        # Full render fallback (initial populate, theme switch, Filter Only toggle, or large jump)
+        body = "".join(
+            f'<div style="margin-bottom:6px;">{self._format_log_line_spans_html(ln)}</div>'
+            for ln in new_lines
+        )
+        self.transcript_view.setHtml(body)
+        self._rendered_lines = list(new_lines)
+        self._rendered_theme = cur_theme
+        self._rendered_log_count = len(new_lines)
+        return True
+
+    def schedule_transcript_sync(self) -> None:
+        """Coalesce high-frequency live transcript updates and defer when Transcript tab is hidden."""
+        if not self.isVisible() or self.stack.currentIndex() != 2:
+            self._transcript_dirty = True
+            return
+        if not self._log_sync_timer.isActive():
+            self._log_sync_timer.start()
+
+    def _on_scheduled_transcript_sync(self) -> None:
+        if not self.isVisible() or self.stack.currentIndex() != 2:
+            self._transcript_dirty = True
+            return
+        self.sync_transcript_view(scroll_to_active=False)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is getattr(self, "log_search_edit", None) and event.type() == QEvent.Type.KeyPress:
@@ -2288,7 +2478,10 @@ class SettingsWindow(QWidget):
         self.sync_transcript_view(scroll_to_active=True)
 
     def _step_log_match(self, delta: int) -> None:
-        if not self.log_search_edit.text().strip():
+        if self.stack.currentIndex() != 2:
+            return
+        query = self.log_search_edit.text().strip()
+        if not query:
             return
         if self._log_search_timer.isActive():
             self._log_search_timer.stop()
@@ -2300,6 +2493,22 @@ class SettingsWindow(QWidget):
             self._active_match_idx = 0 if delta >= 0 else n - 1
         else:
             self._active_match_idx = (self._active_match_idx + delta) % n
+        active_entry_idx, active_local_occ = self._search_hits[self._active_match_idx]
+        # Zero-setHtml fast path when active match is already inside the rendered document window
+        if active_entry_idx in self._rendered_row_by_entry and self._rendered_display_pairs:
+            self.log_match_lbl.setText(f"{self._active_match_idx + 1} / {n}")
+            self._programmatic_scroll = True
+            try:
+                self._apply_search_extra_selections(
+                    self._rendered_display_pairs,
+                    query,
+                    active_entry_idx,
+                    active_local_occ,
+                )
+                self._scroll_to_log_row(self._rendered_row_by_entry[active_entry_idx])
+            finally:
+                self._programmatic_scroll = False
+            return
         self.sync_transcript_view(scroll_to_active=True)
 
     def _on_log_user_action(self, _action: int) -> None:
@@ -2407,41 +2616,9 @@ class SettingsWindow(QWidget):
         finally:
             self.log_speaker_filter.blockSignals(False)
 
-    def append_transcript_lines(self, lines: list[str]) -> None:
-        if not lines:
-            return
-        if self._is_log_filtered() or self._rendered_log_count + len(lines) > self._max_log_lines + 50:
-            self.sync_transcript_view()
-            return
-        sb = self.transcript_view.verticalScrollBar()
-        saved_val = sb.value()
-        self._programmatic_scroll = True
-        try:
-            cursor = self.transcript_view.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            for ln in lines:
-                if self._rendered_log_count > 0:
-                    cursor.insertBlock()
-                cursor.insertHtml(self._format_log_line_html(ln))
-                self._rendered_log_count += 1
-            if self._follow_log:
-                sb.setValue(sb.maximum())
-            else:
-                sb.setValue(min(saved_val, sb.maximum()))
-        finally:
-            self._programmatic_scroll = False
-        if self._follow_log:
-            self._scroll_timer.start()
-        # Keep speaker filter dropdown current when a new speaker arrives live
-        known_sp = {str(self.log_speaker_filter.itemData(i) or "") for i in range(1, self.log_speaker_filter.count())}
-        for ln in lines:
-            m = _LINE_RE.match(ln)
-            if m and m.group(2).rstrip(":").strip() not in known_sp:
-                self._refresh_log_speaker_filter(self.ctrl.transcript.tail_entries(self._max_log_lines))
-                break
-        self.refresh_recording_status()
-
     def sync_transcript_view(self, scroll_to_active: bool = False) -> None:
+        self._log_sync_timer.stop()
+        self._transcript_dirty = False
         sb = self.transcript_view.verticalScrollBar()
         saved_val = sb.value()
 
@@ -2529,37 +2706,26 @@ class SettingsWindow(QWidget):
             self._refresh_log_speaker_filter(tail)
             display_pairs = list(enumerate(tail))
 
-        self._rendered_row_by_entry.clear()
+        self._rendered_display_pairs = display_pairs
+        self._rendered_row_by_entry = {ei: row_i for row_i, (ei, _ln) in enumerate(display_pairs)}
+        new_lines = [ln for _ei, ln in display_pairs]
+
         self._programmatic_scroll = True
         try:
+            doc_changed = self._apply_log_lines_to_document(new_lines)
             if not display_pairs:
-                self.transcript_view.clear()
-                self._rendered_log_count = 0
+                self.transcript_view.setExtraSelections([])
                 if not is_filtered:
                     self._follow_log = True
                 self.btn_jump_latest.setVisible(False)
             else:
-                html_parts: list[str] = []
-                for row_i, (ei, ln) in enumerate(display_pairs):
-                    self._rendered_row_by_entry[ei] = row_i
-                    loc_occ = active_local_occ if (query and ei == active_entry_idx) else -1
-                    html_parts.append(self._format_log_line_html(ln, query=query, active_local_occ=loc_occ))
-                self.transcript_view.setHtml("".join(html_parts))
-                self._rendered_log_count = len(display_pairs)
+                self._apply_search_extra_selections(display_pairs, query, active_entry_idx, active_local_occ)
                 if query and scroll_to_active and active_entry_idx in self._rendered_row_by_entry:
-                    target_row = self._rendered_row_by_entry[active_entry_idx]
-                    block = self.transcript_view.document().findBlockByNumber(target_row)
-                    if block.isValid():
-                        cur = QTextCursor(block)
-                        self.transcript_view.setTextCursor(cur)
-                        self.transcript_view.ensureCursorVisible()
-                        rect = self.transcript_view.cursorRect(cur)
-                        vp_h = max(1, self.transcript_view.viewport().height())
-                        delta_y = rect.center().y() - (vp_h // 2)
-                        sb.setValue(max(sb.minimum(), min(sb.maximum(), sb.value() + delta_y)))
+                    self._scroll_to_log_row(self._rendered_row_by_entry[active_entry_idx])
                 elif self._follow_log:
-                    sb.setValue(sb.maximum())
-                else:
+                    if doc_changed:
+                        sb.setValue(sb.maximum())
+                elif doc_changed:
                     sb.setValue(min(saved_val, sb.maximum()))
                 self.btn_jump_latest.setVisible((not query) and (not self._follow_log) and sb.maximum() > 0)
         finally:

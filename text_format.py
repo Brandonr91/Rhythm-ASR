@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from gui_config import OverlayConfig
+
+logger = logging.getLogger("parakeet_text_format")
 
 VOCAB_PACKS_DIR = Path(__file__).resolve().parent / "vocab_packs"
 BANNED_VOCAB_COLLISIONS = frozenset(
@@ -810,6 +815,7 @@ class TranscriptLogger:
     MAX_UTTERANCE_WORDS = 42
     GROUP_MAX_WORDS = 65
     GROUP_MAX_GAP_S = 10.0
+    DISK_COALESCE_S = 0.25
     _BAD_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
     _RESERVED_WIN_STEMS = frozenset(
         {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -830,6 +836,19 @@ class TranscriptLogger:
         self._vocab_key: tuple[tuple[str, ...], str, int] | None = None
         self._vocab_epoch: int = 0
         self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
+        # O(1) incremental grouped-paragraph cache
+        self._grouped_cache: list[str] | None = None
+        self._grouped_cache_len: int = -1
+        self._g_tail_state: tuple[str, str, list[str], int, float] | None = None
+        # Coalesced non-blocking atomic disk writer (monotonic seq prevents stale overwrites)
+        self._disk_lock = threading.Lock()
+        self._disk_cond = threading.Condition(self._disk_lock)
+        self._disk_io_lock = threading.Lock()
+        self._pending_disk_write: tuple[Path, str, int] | None = None
+        self._disk_write_seq: int = 0
+        self._disk_written_seq: int = 0
+        self._disk_stop: bool = False
+        self._disk_thread: threading.Thread | None = None
 
     def invalidate_vocab_cache(self) -> None:
         self._vocab_epoch += 1
@@ -908,9 +927,90 @@ class TranscriptLogger:
         emit()
         return out
 
+    def _invalidate_grouped_cache(self) -> None:
+        self._grouped_cache = None
+        self._grouped_cache_len = -1
+        self._g_tail_state = None
+
+    def _get_grouped(self) -> list[str]:
+        n = len(self._records)
+        if self._grouped_cache is not None and self._grouped_cache_len == n:
+            return self._grouped_cache
+        out: list[str] = []
+        g_stamp = ""
+        g_speaker = ""
+        g_texts: list[str] = []
+        g_words = 0
+        g_last_t = 0.0
+
+        def emit() -> None:
+            if not g_texts:
+                return
+            prefix = f"{g_speaker}: " if g_speaker else ""
+            out.append(f"[{g_stamp}] {prefix}{' '.join(g_texts)}")
+
+        for r in self._records:
+            w_cnt = len(r.text.split())
+            within_gap = (
+                r.created_t <= 0.0
+                or g_last_t <= 0.0
+                or (r.created_t - g_last_t) <= self.GROUP_MAX_GAP_S
+            )
+            can_merge = (
+                bool(g_texts)
+                and r.speaker == g_speaker
+                and within_gap
+                and (g_words + w_cnt <= self.GROUP_MAX_WORDS)
+            )
+            if can_merge:
+                g_texts.append(r.text)
+                g_words += w_cnt
+                if r.created_t > 0.0:
+                    g_last_t = r.created_t
+            else:
+                emit()
+                g_stamp = r.stamp
+                g_speaker = r.speaker
+                g_texts = [r.text]
+                g_words = w_cnt
+                g_last_t = r.created_t
+        emit()
+        self._grouped_cache = out
+        self._grouped_cache_len = n
+        self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t) if g_texts else None
+        return out
+
+    def _append_grouped_cache(self, r: TranscriptEntry) -> None:
+        """Maintain _grouped_cache in O(1) when a single record is appended via _flush_current."""
+        if self._grouped_cache is None or self._grouped_cache_len != len(self._records) - 1:
+            self._invalidate_grouped_cache()
+            return
+        w_cnt = len(r.text.split())
+        if self._g_tail_state is not None:
+            g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
+            within_gap = (
+                r.created_t <= 0.0
+                or g_last_t <= 0.0
+                or (r.created_t - g_last_t) <= self.GROUP_MAX_GAP_S
+            )
+            if r.speaker == g_speaker and within_gap and (g_words + w_cnt <= self.GROUP_MAX_WORDS):
+                g_texts.append(r.text)
+                g_words += w_cnt
+                if r.created_t > 0.0:
+                    g_last_t = r.created_t
+                prefix = f"{g_speaker}: " if g_speaker else ""
+                self._grouped_cache[-1] = f"[{g_stamp}] {prefix}{' '.join(g_texts)}"
+                self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
+                self._grouped_cache_len = len(self._records)
+                return
+        prefix = f"{r.speaker}: " if r.speaker else ""
+        self._grouped_cache.append(f"[{r.stamp}] {prefix}{r.text}")
+        self._g_tail_state = (r.stamp, r.speaker, [r.text], w_cnt, r.created_t)
+        self._grouped_cache_len = len(self._records)
+
     @property
     def record_count(self) -> int:
-        return len(self.entries)
+        return len(self._get_grouped())
 
     @property
     def has_unsaved(self) -> bool:
@@ -924,15 +1024,13 @@ class TranscriptLogger:
 
     @property
     def entries(self) -> list[str]:
-        return self._group_records(self._records)
+        return list(self._get_grouped())
 
     def tail_entries(self, n: int) -> list[str]:
         k = max(0, int(n))
         if k == 0 or not self._records:
             return []
-        window = max(k * 8, 64)
-        grouped = self._group_records(self._records[-window:])
-        return grouped[-k:]
+        return list(self._get_grouped()[-k:])
 
     def target_dir(self, cfg: OverlayConfig) -> Path:
         if cfg.transcript_dir.strip():
@@ -940,11 +1038,20 @@ class TranscriptLogger:
         return self.default_dir
 
     def unbind_session(self) -> None:
+        self.flush_disk_sync()
         self.session_file = None
         self._bound_file = False
 
     def clear(self) -> None:
+        with self._disk_cond:
+            self._disk_write_seq += 1
+            seq = self._disk_write_seq
+            self._pending_disk_write = None
+        with self._disk_io_lock:
+            if seq > self._disk_written_seq:
+                self._disk_written_seq = seq
         self._records.clear()
+        self._invalidate_grouped_cache()
         self._cur_words.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
@@ -1033,10 +1140,11 @@ class TranscriptLogger:
             lines.append(f"[{stamp}] {prefix}{body}")
             wrote_pending = True
         payload = ("\n".join(lines) + "\n") if lines else ""
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-        tmp.replace(target)
+        with self._disk_cond:
+            self._disk_write_seq += 1
+            seq = self._disk_write_seq
+            self._pending_disk_write = None
+        self._write_payload_atomic(target, payload, seq)
         if bind_session:
             self.session_file = target
             self._bound_file = True
@@ -1073,8 +1181,9 @@ class TranscriptLogger:
                 )
         rec.text = cleaned
         rec.polished = True
+        self._invalidate_grouped_cache()
         if self._should_write_disk(cfg) and self.session_file is not None:
-            self._rewrite_file()
+            self._schedule_disk_rewrite()
         return rec.format_line()
 
     def replace_entry_speaker(self, entry_index: int, speaker_label: str, cfg: OverlayConfig) -> str | None:
@@ -1086,8 +1195,9 @@ class TranscriptLogger:
         if rec.speaker == sp:
             return None
         rec.speaker = sp
+        self._invalidate_grouped_cache()
         if self._should_write_disk(cfg) and self.session_file is not None:
-            self._rewrite_file()
+            self._schedule_disk_rewrite()
         return rec.format_line()
 
     def remap_speaker(self, old_label: str, new_label: str, cfg: OverlayConfig) -> bool:
@@ -1102,8 +1212,10 @@ class TranscriptLogger:
             if rec.speaker == old_label:
                 rec.speaker = new_label
                 changed = True
+        if changed:
+            self._invalidate_grouped_cache()
         if changed and self._should_write_disk(cfg) and self.session_file is not None:
-            self._rewrite_file()
+            self._schedule_disk_rewrite()
         return changed
 
     def recent_text(self, n_lines: int) -> str:
@@ -1133,7 +1245,6 @@ class TranscriptLogger:
             return idx, ""
         rules = self._get_vocab(cfg)
         body = apply_custom_vocab(" ".join(self._cur_words), rules)
-        prev_grouped_n = len(self.entries) if self._should_write_disk(cfg) else 0
         rec = TranscriptEntry(
             stamp=self._cur_stamp,
             speaker=self._cur_speaker,
@@ -1145,39 +1256,101 @@ class TranscriptLogger:
         self._cur_speaker = ""
         idx = len(self._records)
         self._records.append(rec)
+        self._append_grouped_cache(rec)
         line = rec.format_line()
         if self._should_write_disk(cfg):
-            if self.session_file is not None and len(self.entries) == prev_grouped_n:
-                self._rewrite_file()
-            else:
-                self._append_to_file(line, cfg)
+            self._has_pending_snapshot = False
+            if self.session_file is None or (not self._bound_file and self.session_file.parent != self.target_dir(cfg)):
+                out_dir = self.target_dir(cfg)
+                self.session_file = out_dir / self.default_filename()
+            self._schedule_disk_rewrite()
         else:
             self._dirty = True
         return idx, line
 
-    def _append_to_file(self, line: str, cfg: OverlayConfig) -> None:
-        if self._has_pending_snapshot and self.session_file is not None:
-            self._has_pending_snapshot = False
-            self._rewrite_file()
-            return
-        if self.session_file is None or (not self._bound_file and self.session_file.parent != self.target_dir(cfg)):
-            out_dir = self.target_dir(cfg)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            self.session_file = out_dir / self.default_filename()
-        else:
-            self.session_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.session_file.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(line + "\n")
+    def _write_payload_atomic(self, target: Path, payload: str, seq: int) -> None:
+        with self._disk_io_lock:
+            if seq > 0 and seq <= self._disk_written_seq:
+                return
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+            tmp.replace(target)
+            if seq > self._disk_written_seq:
+                self._disk_written_seq = seq
 
-    def _rewrite_file(self) -> None:
+    def _disk_writer_loop(self) -> None:
+        while True:
+            with self._disk_cond:
+                while self._pending_disk_write is None and not self._disk_stop:
+                    self._disk_cond.wait()
+                if self._pending_disk_write is None and self._disk_stop:
+                    return
+                # Coalesce rapid Pass 1 + Pass 2 bursts into one atomic disk rewrite
+                deadline = time.monotonic() + self.DISK_COALESCE_S
+                while not self._disk_stop:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._disk_cond.wait(timeout=rem)
+                job = self._pending_disk_write
+                self._pending_disk_write = None
+            if job is not None:
+                target, payload, seq = job
+                try:
+                    self._write_payload_atomic(target, payload, seq)
+                except Exception as exc:
+                    logger.warning("Background transcript write failed (%s): %s", target, exc)
+
+    def _schedule_disk_rewrite(self) -> None:
         if self.session_file is None:
             return
-        self.session_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = ("\n".join(self.entries) + "\n") if self._records else ""
-        tmp = self.session_file.with_suffix(self.session_file.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-        tmp.replace(self.session_file)
+        payload = ("\n".join(self._get_grouped()) + "\n") if self._records else ""
+        target = self.session_file
+        with self._disk_cond:
+            self._disk_write_seq += 1
+            self._pending_disk_write = (target, payload, self._disk_write_seq)
+            if self._disk_thread is None or not self._disk_thread.is_alive():
+                self._disk_stop = False
+                self._disk_thread = threading.Thread(
+                    target=self._disk_writer_loop,
+                    daemon=True,
+                    name="rhythm-transcript-disk",
+                )
+                self._disk_thread.start()
+            self._disk_cond.notify()
+
+    def flush_disk_sync(self) -> bool:
+        """Synchronously flush any pending coalesced background transcript write to disk."""
+        with self._disk_cond:
+            job = self._pending_disk_write
+            self._pending_disk_write = None
+        if job is not None:
+            target, payload, seq = job
+            try:
+                self._write_payload_atomic(target, payload, seq)
+                return True
+            except Exception as exc:
+                logger.warning("Transcript disk flush failed (%s): %s", target, exc)
+                return False
+        # Wait for any in-flight background atomic replace to finish before returning
+        with self._disk_io_lock:
+            pass
+        return True
+
+    def close(self) -> None:
+        """Flush pending writes synchronously and always stop the background disk writer thread."""
+        try:
+            self.flush_disk_sync()
+        finally:
+            with self._disk_cond:
+                self._disk_stop = True
+                self._disk_cond.notify_all()
+                th = self._disk_thread
+            if th is not None and th.is_alive():
+                th.join(timeout=1.5)
+            self._disk_thread = None
 
 
 @dataclass(frozen=True)
@@ -1232,6 +1405,34 @@ def search_transcript_entries(
         else:
             results.append(LogSearchMatch(entry_index=idx, line=line, spans=()))
     return results
+
+
+def render_log_line_spans_html(
+    line: str,
+    *,
+    muted_color: str = "#8E939E",
+    speaker_color_hex: str = "#5AC8FA",
+    text_color: str = "#EAEAEA",
+) -> str:
+    """Render styled inline <span> fragments for a transcript line (no outer <div>, for surgical QTextCursor edits)."""
+    m = _LOG_LINE_SPEAKER_RE.match(line)
+    if m:
+        ts_end = m.end(1)
+        sp_start, sp_end = m.start(2), m.end(2)
+        return (
+            f'<span style="color:{muted_color};">{html.escape(line[:ts_end])}</span>'
+            f'<span style="color:{text_color};">{html.escape(line[ts_end:sp_start])}</span>'
+            f'<span style="color:{speaker_color_hex};font-weight:600;">{html.escape(line[sp_start:sp_end])}</span>'
+            f'<span style="color:{text_color};">{html.escape(line[sp_end:])}</span>'
+        )
+    m2 = _LOG_LINE_TS_RE.match(line)
+    if m2:
+        ts_end = m2.end(1)
+        return (
+            f'<span style="color:{muted_color};">{html.escape(line[:ts_end])}</span>'
+            f'<span style="color:{text_color};">{html.escape(line[ts_end:])}</span>'
+        )
+    return f'<span style="color:{text_color};">{html.escape(line)}</span>'
 
 
 def render_highlighted_log_line_html(
