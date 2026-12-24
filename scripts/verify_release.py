@@ -527,12 +527,13 @@ def stage_4_unit_regressions() -> None:
     _test_pwa_static_bundle()
     _test_web_installer_v2()
     _test_replay_clip_v2_1()
+    _test_catch_me_up_v2_1()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
         "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
-        "ShadowPlay Replay & Quote Card #4)"
+        "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5)"
     )
 
 
@@ -879,13 +880,20 @@ def _test_web_bridge_v2_wave0() -> None:
                 assert oll["ok"] is True and oll["models"] == ["qwen3.5:9b"]
                 assert oll["recommendation"]["recommended_model"] == "qwen3.5:9b"
 
-            # 7. Authenticated POST /api/action, save_replay_clip (#4), v2.1 501 placeholder & analyze SSRF/raw-key guards
+            # 7. Authenticated POST /api/action, save_replay_clip (#4), catch_me_up (#5) guards & analyze SSRF/raw-key guards
             st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "toggle_live"}).encode("utf-8"))
             assert st == 200 and adapter.running is True
             st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "save_replay_clip", "params": {"seconds": 30}}).encode("utf-8"))
             assert st == 200 and json.loads(body.decode("utf-8"))["wav_file"] == "clips/clip-test.wav"
-            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up"}).encode("utf-8"))
-            assert st == 501
+            st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up", "params": {"window_min": True}}).encode("utf-8"))
+            assert st == 400
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up", "params": {"base_url": "file:///etc/passwd"}}).encode("utf-8"))
+            assert st == 400
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up", "params": {"api_key_env": "sk-raw"}}).encode("utf-8"))
+            assert st == 400
+            # Dummy adapter has < 30s / < 20 words -> returns clean 400 insufficient speech error
+            st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up"}).encode("utf-8"))
+            assert st == 400 and "Not enough recent speech" in json.loads(body.decode("utf-8"))["error"]
             st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"base_url": "file:///etc/passwd"}}).encode("utf-8"))
             assert st == 400
             st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"api_key_env": "sk-raw"}}).encode("utf-8"))
@@ -1633,6 +1641,64 @@ def _test_replay_clip_v2_1() -> None:
     # 5. Quote Markdown formatter (zero em dashes)
     q_md = replay_clip.format_quote_markdown("[12:34:56] Rachel: Local GPU captions rock.")
     assert q_md == '> "Local GPU captions rock."\n> - Rachel (12:34:56)' and "\u2014" not in q_md
+
+
+def _test_catch_me_up_v2_1() -> None:
+    import tempfile
+    import unittest.mock
+    import gui_config
+    import transcript_analyzer as ta
+
+    opts = ta.AnalysisOptions(provider="ollama", model="qwen3.5:9b", fast_no_think=True)
+
+    # 1. Empty / short transcript (< 30 s and < 20 words) fails cleanly with actionable message
+    for short_lines in ([], ["[12:00:00] Alice: Hello there."]):
+        try:
+            ta.validate_catch_me_up_lines(short_lines, opts, window_min=5)
+            raise AssertionError(f"Expected ValueError for short_lines={short_lines!r}")
+        except ValueError as exc:
+            assert "Not enough recent speech" in str(exc)
+
+    # 2. Valid >= 30 s transcript builds crisp 3-bullet prompts with zero em dashes
+    sample_lines = [
+        "[23:58:10] Alice: We need to decide whether to ship local GPU transcription before Friday.",
+        "[23:59:20] Bob: Agreed, latency is already under twenty milliseconds on desktop GPUs.",
+        "[00:00:15] Alice: Great, let us keep Ollama keep_alive at zero so VRAM stays free.",
+    ]
+    turns, first_ts, last_ts, wc = ta.validate_catch_me_up_lines(sample_lines, opts, window_min=5)
+    assert len(turns) == 3 and first_ts == "23:58:10" and last_ts == "00:00:15" and wc >= 25
+    sys_p, user_p = ta.build_catch_me_up_prompts(turns, window_min=5)
+    assert "3 concise Markdown bullet" in sys_p and "\u2014" not in sys_p and "\u2014" not in user_p
+    assert "Alice" in user_p and "Bob" in user_p
+
+    # 3. Streaming run_catch_me_up passes keep_alive=0 and num_ctx=8192 without unloading ASR
+    seen_tokens: list[str] = []
+    seen_statuses: list[str] = []
+
+    def _fake_stream(**kwargs):
+        assert kwargs["keep_alive"] == 0 and kwargs["num_ctx"] == 8192
+        cb = kwargs.get("on_token")
+        if cb:
+            cb("- **Topic:** Shipping local GPU captions.\n")
+        return "- **Topic:** Shipping local GPU captions.\n"
+
+    with unittest.mock.patch.object(ta, "_stream_chat_request", side_effect=_fake_stream):
+        md = ta.run_catch_me_up(
+            sample_lines,
+            opts,
+            window_min=5,
+            on_status=seen_statuses.append,
+            on_token=seen_tokens.append,
+        )
+    assert "Shipping local GPU captions" in md and len(seen_tokens) == 1 and len(seen_statuses) >= 2
+
+    # 4. load_config() clamps recap_window_min (bool / under / over / invalid)
+    with tempfile.TemporaryDirectory() as td:
+        for raw_val, expected in ((True, 5), (0, 1), (99, 15), ("bad", 5)):
+            cfg_p = Path(td) / "cfg_recap_test.json"
+            cfg_p.write_text(json.dumps({"recap_window_min": raw_val}), encoding="utf-8")
+            loaded = gui_config.load_config(cfg_p)
+            assert loaded.recap_window_min == expected, f"Expected {expected} for {raw_val!r}, got {loaded.recap_window_min}"
 
 
 def stage_5_audit_stamps() -> None:

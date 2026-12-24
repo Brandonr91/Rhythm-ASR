@@ -11,12 +11,15 @@ interface VirtualLogProps {
   loggingEnabled: boolean;
   replayBufferEnabled: boolean;
   replayBufferSeconds: number;
+  recapWindowMin: number;
+  recapRunning: boolean;
   boundFilename: string;
   hasUnsaved: boolean;
   speakers: SpeakerInfo[];
   onToggleLogging: () => void;
   onSaveTranscript: (filename: string) => void;
   onSaveReplayClip: () => void;
+  onCatchMeUp: () => void;
   onClearTranscript: () => void;
   onNotify: (msg: string) => void;
 }
@@ -120,12 +123,15 @@ export function VirtualLog({
   loggingEnabled,
   replayBufferEnabled,
   replayBufferSeconds,
+  recapWindowMin,
+  recapRunning,
   boundFilename,
   hasUnsaved,
   speakers,
   onToggleLogging,
   onSaveTranscript,
   onSaveReplayClip,
+  onCatchMeUp,
   onClearTranscript,
   onNotify,
 }: VirtualLogProps): React.ReactElement {
@@ -577,6 +583,15 @@ export function VirtualLog({
           </button>
         </div>
 
+        <button
+          className="btn"
+          type="button"
+          disabled={recapRunning}
+          title={`3-bullet live recap of the last ${recapWindowMin} min without pausing (Ctrl+Alt+R)`}
+          onClick={onCatchMeUp}
+        >
+          {recapRunning ? "Recapping..." : `Catch Me Up (${recapWindowMin}m)`}
+        </button>
         <button
           className="btn"
           type="button"

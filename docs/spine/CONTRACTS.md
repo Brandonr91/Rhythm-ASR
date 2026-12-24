@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.7 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.8 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -73,9 +73,9 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
   * `GET /api/state` (controller state, sanitized config, speakers with ranked `merge_candidates` `[{id, label, similarity, is_saved}]` from `rank_merge_targets()`, voiceprints, audio devices, vocab packs, presets, transcript counts)
   * `GET /api/transcript?query=&speaker=&offset=0&limit=500` (full-session search via `search_transcript_entries()`)
   * `PATCH /api/config` (validates & applies allowed `OverlayConfig` fields; blocks remote mutation of `web_bridge_host`/`web_bridge_port`/`web_bridge_allowed_origins`/`web_bridge_enabled`)
-  * `POST /api/action` (`toggle_live`, `start_live`, `pause_live`, `unload_gpu`, `toggle_lock`, `toggle_visible`, `locate_box`, `test_caption`, `snap_bottom_center`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `delete_voiceprint`, `reset_speakers`, `toggle_logging`, `clear_transcript`, `save_transcript`, `save_replay_clip`, `apply_look_preset`, `apply_model_preset`, `analyze`, `cancel_analyze`, plus `501` placeholder `catch_me_up`)
+  * `POST /api/action` (`toggle_live`, `start_live`, `pause_live`, `unload_gpu`, `toggle_lock`, `toggle_visible`, `locate_box`, `test_caption`, `snap_bottom_center`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `delete_voiceprint`, `reset_speakers`, `toggle_logging`, `clear_transcript`, `save_transcript`, `save_replay_clip`, `apply_look_preset`, `apply_model_preset`, `analyze`, `cancel_analyze`, `catch_me_up`, `cancel_recap`)
   * `GET /api/ollama/models` (proxied to local Ollama/LM Studio via `transcript_analyzer.list_backend_models()` + VRAM-matched suggestion; browser never calls port `11434`)
-  * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error` with bounded per-client send queues; `caption` line objects include `text`, `speaker_id`, `speaker_label`, `speaker_prefix`, `color`, and `speaker_color` in CSS `#RRGGBB` keyed by canonical `speaker_id`)
+  * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error`, `recap_status`, `recap_chunk`, `recap_done`, `recap_error` with bounded per-client send queues; `caption` line objects include `text`, `speaker_id`, `speaker_label`, `speaker_prefix`, `color`, and `speaker_color` in CSS `#RRGGBB` keyed by canonical `speaker_id`)
   * `GET /` (serves static `web/dist/` safely when `#11` PWA bundle exists; lightweight local status fallback otherwise) and `GET /obs` (or `/obs/`, serves `web/dist/obs.html` transparent OBS Browser Source `#7` with `#token=<token>` fragment pairing, `rgba(0,0,0,0)` alpha canvas, live `OverlayConfig` style sync, and optional query overrides `?lines=&size=&align=&speakers=&colors=&bg=&bg_opacity=&outline=&shadow=&fade=&rollup=&uppercase=&font=`)
 * **Clean Teardown:** `LocalWebBridge.stop()` closes the listening socket, cancels active WS connections, stops the `asyncio` loop, and joins the worker thread with `0` stray listening sockets.
 

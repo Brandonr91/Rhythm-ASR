@@ -437,6 +437,31 @@ export function SettingsTab({
             </button>
           </div>
         </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Catch Me Up recap window (Ctrl+Alt+R)</span>
+            <span className="setting-sub">
+              Minutes of recent speech summarized into 3 bullets without pausing (1 to 15 min)
+            </span>
+          </div>
+          <div className="setting-ctrl">
+            <input
+              aria-label="Catch Me Up window minutes"
+              className="input tabular"
+              type="number"
+              min={1}
+              max={15}
+              style={{ width: 76 }}
+              value={config.recap_window_min}
+              onChange={(e) =>
+                onPatchConfig({
+                  recap_window_min: Math.max(1, Math.min(15, Number(e.target.value) || 5)),
+                })
+              }
+            />
+          </div>
+        </div>
       </div>
 
       <div className="section-block">

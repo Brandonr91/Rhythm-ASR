@@ -69,6 +69,7 @@ export interface OverlayConfig {
   copy_lines_count: number;
   replay_buffer_enabled: boolean;
   replay_buffer_seconds: number;
+  recap_window_min: number;
   summary_provider: "ollama" | "lmstudio" | "openai_compat";
   summary_model: string;
   summary_base_url: string;

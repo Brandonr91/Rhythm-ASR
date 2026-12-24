@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnalyzerTab } from "./components/AnalyzerTab";
+import { MarkdownView } from "./lib/markdown";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
 import { SettingsTab } from "./components/SettingsTab";
@@ -82,6 +83,19 @@ export function App(): React.ReactElement {
   const [anStatus, setAnStatus] = useState("");
   const [anMarkdown, setAnMarkdown] = useState("");
   const [anError, setAnError] = useState("");
+
+  // Catch Me Up live recap WS stream state (#5)
+  const [recapOpen, setRecapOpen] = useState(false);
+  const [recapRunning, setRecapRunning] = useState(false);
+  const [recapStatus, setRecapStatus] = useState("");
+  const [recapMarkdown, setRecapMarkdown] = useState("");
+  const [recapError, setRecapError] = useState("");
+  const [recapMeta, setRecapMeta] = useState<{ windowMin: number; span: string; turnCount: number }>({
+    windowMin: 5,
+    span: "",
+    turnCount: 0,
+  });
+  const recapJobIdRef = useRef<number | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const probeSeqRef = useRef(0);
@@ -306,6 +320,74 @@ export function App(): React.ReactElement {
             );
             break;
           }
+          case "recap_status": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            const cur = recapJobIdRef.current;
+            if (jid !== null && cur !== null && Math.sign(jid) === Math.sign(cur) && Math.abs(jid) < Math.abs(cur)) {
+              break;
+            }
+            if (jid !== null && cur !== jid) {
+              recapJobIdRef.current = jid;
+              setRecapMarkdown("");
+              setRecapError("");
+            }
+            setRecapOpen(true);
+            setRecapRunning(true);
+            if (typeof data.message === "string") setRecapStatus(data.message);
+            setRecapMeta((prev) => ({
+              windowMin: typeof data.window_min === "number" ? data.window_min : prev.windowMin,
+              span: typeof data.span === "string" ? data.span : prev.span,
+              turnCount: typeof data.turn_count === "number" ? data.turn_count : prev.turnCount,
+            }));
+            break;
+          }
+          case "recap_chunk": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
+              break;
+            }
+            if (typeof data.token === "string") {
+              setRecapOpen(true);
+              setRecapMarkdown((prev) => prev + data.token);
+            }
+            break;
+          }
+          case "recap_done": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
+              break;
+            }
+            setRecapOpen(true);
+            setRecapRunning(false);
+            setRecapStatus("Recap ready");
+            if (typeof data.markdown === "string") {
+              setRecapMarkdown(data.markdown);
+            }
+            setRecapMeta((prev) => ({
+              windowMin: typeof data.window_min === "number" ? data.window_min : prev.windowMin,
+              span: typeof data.span === "string" ? data.span : prev.span,
+              turnCount: typeof data.turn_count === "number" ? data.turn_count : prev.turnCount,
+            }));
+            break;
+          }
+          case "recap_error": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && jid !== 0 && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
+              break;
+            }
+            setRecapOpen(true);
+            setRecapRunning(false);
+            if (typeof data.window_min === "number") {
+              const wm = data.window_min;
+              setRecapMeta((prev) => ({ ...prev, windowMin: wm }));
+            }
+            const cancelled = Boolean(data.cancelled);
+            setRecapStatus(cancelled ? "Recap cancelled" : "Unable to generate recap");
+            setRecapError(
+              cancelled ? "" : typeof data.error === "string" ? data.error : "Recap failed"
+            );
+            break;
+          }
           default:
             break;
         }
@@ -445,6 +527,49 @@ export function App(): React.ReactElement {
       notify("Could not access clipboard. Use Copy OBS URL from the Rhythm-ASR tray menu.");
     }
   }, [bridgeUrl, notify, token]);
+
+  const handleStartRecap = useCallback(async () => {
+    const winMin = Math.max(1, Math.min(15, Number(snapshot?.config.recap_window_min) || 5));
+    setRecapOpen(true);
+    setRecapRunning(true);
+    setRecapError("");
+    setRecapMarkdown("");
+    setRecapStatus(`Recapping last ${winMin} min...`);
+    setRecapMeta({ windowMin: winMin, span: "", turnCount: 0 });
+    try {
+      const res = await client.runAction("catch_me_up", { window_min: winMin });
+      if (typeof res.job_id === "number") {
+        recapJobIdRef.current = res.job_id;
+      }
+      if (typeof res.span === "string" || typeof res.turn_count === "number") {
+        setRecapMeta({
+          windowMin: typeof res.window_min === "number" ? res.window_min : winMin,
+          span: typeof res.span === "string" ? res.span : "",
+          turnCount: typeof res.turn_count === "number" ? res.turn_count : 0,
+        });
+      }
+    } catch (err) {
+      setRecapRunning(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      setRecapStatus("Unable to generate recap");
+      setRecapError(msg);
+    }
+  }, [client, snapshot?.config.recap_window_min]);
+
+  const handleCancelRecap = useCallback(async () => {
+    try {
+      await client.runAction("cancel_recap");
+    } catch {
+      /* ignore cancel error */
+    }
+  }, [client]);
+
+  const handleCopyRecap = useCallback(async () => {
+    const text = recapMarkdown.trim();
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    notify(ok ? "Copied Catch Me Up recap to clipboard." : "Could not access clipboard.");
+  }, [notify, recapMarkdown]);
 
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
 
@@ -701,6 +826,60 @@ export function App(): React.ReactElement {
             </div>
           </section>
 
+          {recapOpen ? (
+            <section className="recap-drawer" aria-label="Catch Me Up live recap" aria-live="polite">
+              <div className="recap-drawer-head">
+                <div className="recap-drawer-title-wrap">
+                  <strong className="recap-drawer-title">
+                    Catch Me Up (last {recapMeta.windowMin} min)
+                  </strong>
+                  <span className="recap-drawer-meta">
+                    {recapMeta.span ? `[${recapMeta.span}] | ` : ""}
+                    {recapStatus || (recapRunning ? "Streaming..." : "Ready")}
+                  </span>
+                </div>
+                <div className="recap-drawer-actions">
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    disabled={!recapMarkdown.trim()}
+                    onClick={() => void handleCopyRecap()}
+                  >
+                    Copy
+                  </button>
+                  {recapRunning ? (
+                    <button className="btn" type="button" onClick={() => void handleCancelRecap()}>
+                      Cancel
+                    </button>
+                  ) : (
+                    <button className="btn" type="button" onClick={() => void handleStartRecap()}>
+                      Refresh
+                    </button>
+                  )}
+                  <button
+                    className="btn"
+                    type="button"
+                    aria-label="Dismiss Catch Me Up recap"
+                    onClick={() => setRecapOpen(false)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              {recapError ? (
+                <p className="recap-drawer-error">{recapError}</p>
+              ) : recapMarkdown ? (
+                <div className="recap-drawer-body">
+                  <MarkdownView markdown={recapMarkdown} />
+                </div>
+              ) : (
+                <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
+                  Streaming 3-bullet recap without pausing live captions...
+                </p>
+              )}
+            </section>
+          ) : null}
+
           {activeTab === "transcript" ? (
             <div
               id="panel-transcript"
@@ -715,6 +894,8 @@ export function App(): React.ReactElement {
                 loggingEnabled={snapshot.logging_enabled}
                 replayBufferEnabled={Boolean(snapshot.config.replay_buffer_enabled)}
                 replayBufferSeconds={Number(snapshot.config.replay_buffer_seconds) || 60}
+                recapWindowMin={Number(snapshot.config.recap_window_min) || 5}
+                recapRunning={recapRunning}
                 boundFilename={snapshot.bound_filename}
                 hasUnsaved={snapshot.has_unsaved}
                 speakers={snapshot.speakers}
@@ -725,6 +906,7 @@ export function App(): React.ReactElement {
                     seconds: Number(snapshot.config.replay_buffer_seconds) || 60,
                   })
                 }
+                onCatchMeUp={() => void handleStartRecap()}
                 onClearTranscript={() => void handleAction("clear_transcript")}
                 onNotify={notify}
               />

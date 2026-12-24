@@ -357,6 +357,180 @@ class PairApprovalDialog(QDialog):
         super().closeEvent(event)
 
 
+class _RecapSignals(QObject):
+    status_text = Signal(int, str)
+    token_arrived = Signal(int, str)
+    run_done = Signal(int, str)
+    run_error = Signal(int, str, bool)
+
+
+class CatchMeUpDialog(QDialog):
+    """Compact non-modal stay-on-top live recap popup triggered by Ctrl+Alt+R or tray."""
+
+    def __init__(
+        self,
+        on_refresh: Callable[[], object],
+        on_cancel: Callable[[], object],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_refresh = on_refresh
+        self._on_cancel = on_cancel
+        self._active_job_id = 0
+        self._chunks: list[str] = []
+        self._streaming = False
+        self.signals = _RecapSignals(self)
+
+        self.setModal(False)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setWindowTitle("Rhythm-ASR - Catch Me Up")
+        self.setMinimumSize(420, 240)
+        self.resize(520, 310)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._title_lbl = QLabel("Catch Me Up (Ctrl+Alt+R)")
+        self._title_lbl.setObjectName("iosStatusTitle")
+        top.addWidget(self._title_lbl, 1)
+        lay.addLayout(top)
+
+        self._status_lbl = QLabel("Ready")
+        self._status_lbl.setObjectName("iosRowSub")
+        self._status_lbl.setWordWrap(True)
+        lay.addWidget(self._status_lbl)
+
+        self._body = QPlainTextEdit()
+        self._body.setReadOnly(True)
+        self._body.setPlaceholderText("Streaming 3-bullet recap of recent speech...")
+        self._body.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        lay.addWidget(self._body, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self._btn_copy = QPushButton("Copy")
+        self._btn_copy.setObjectName("compactPrimaryBtn")
+        self._btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_copy.setEnabled(False)
+        self._btn_copy.clicked.connect(self._copy_recap)
+
+        self._btn_refresh = QPushButton("Refresh")
+        self._btn_refresh.setObjectName("compactPillBtn")
+        self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_refresh.clicked.connect(self._handle_refresh)
+
+        self._btn_cancel = QPushButton("Cancel")
+        self._btn_cancel.setObjectName("compactPillBtn")
+        self._btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_cancel.setVisible(False)
+        self._btn_cancel.clicked.connect(self._handle_cancel)
+
+        btn_close = QPushButton("Close")
+        btn_close.setObjectName("compactPillBtn")
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.clicked.connect(self.close)
+
+        btns.addWidget(self._btn_copy)
+        btns.addWidget(self._btn_refresh)
+        btns.addWidget(self._btn_cancel)
+        btns.addStretch(1)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+
+        self.signals.status_text.connect(self._on_status)
+        self.signals.token_arrived.connect(self._on_token)
+        self.signals.run_done.connect(self._on_done)
+        self.signals.run_error.connect(self._on_error)
+
+    def apply_theme(self, theme_name: str) -> None:
+        self.setStyleSheet(build_stylesheet(theme_name))
+
+    def begin_job(self, job_id: int, window_min: int, status_msg: str) -> None:
+        self._active_job_id = int(job_id)
+        self._chunks.clear()
+        self._streaming = True
+        self._title_lbl.setText(f"Catch Me Up - Last {int(window_min)} min")
+        self._status_lbl.setText(status_msg)
+        self._body.setPlainText("")
+        self._btn_copy.setEnabled(False)
+        self._btn_cancel.setVisible(True)
+        self._btn_refresh.setEnabled(False)
+
+    def show_message(self, window_min: int, message: str) -> None:
+        self._active_job_id += 1
+        self._chunks.clear()
+        self._streaming = False
+        self._title_lbl.setText(f"Catch Me Up - Last {int(window_min)} min")
+        self._status_lbl.setText("Unable to generate recap")
+        self._body.setPlainText(message)
+        self._btn_copy.setEnabled(False)
+        self._btn_cancel.setVisible(False)
+        self._btn_refresh.setEnabled(True)
+
+    def _on_status(self, job_id: int, msg: str) -> None:
+        if job_id != self._active_job_id:
+            return
+        self._status_lbl.setText(msg)
+
+    def _on_token(self, job_id: int, tok: str) -> None:
+        if job_id != self._active_job_id or not tok:
+            return
+        self._chunks.append(tok)
+        self._body.setPlainText("".join(self._chunks))
+        sb = self._body.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        self._btn_copy.setEnabled(True)
+
+    def _on_done(self, job_id: int, md: str) -> None:
+        if job_id != self._active_job_id:
+            return
+        self._streaming = False
+        self._body.setPlainText((md or "".join(self._chunks)).strip())
+        self._btn_copy.setEnabled(bool(self._body.toPlainText().strip()))
+        self._btn_cancel.setVisible(False)
+        self._btn_refresh.setEnabled(True)
+
+    def _on_error(self, job_id: int, err: str, cancelled: bool) -> None:
+        if job_id != self._active_job_id:
+            return
+        self._streaming = False
+        self._btn_cancel.setVisible(False)
+        self._btn_refresh.setEnabled(True)
+        if cancelled:
+            self._status_lbl.setText("Recap cancelled.")
+        else:
+            self._status_lbl.setText("Recap failed")
+            if not self._chunks:
+                self._body.setPlainText(err)
+
+    def _copy_recap(self) -> None:
+        text = self._body.toPlainText().strip()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        self._status_lbl.setText("Copied recap to clipboard.")
+
+    def _handle_refresh(self) -> None:
+        try:
+            self._on_refresh()
+        except Exception:
+            pass
+
+    def _handle_cancel(self) -> None:
+        try:
+            self._on_cancel()
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:
+        if self._streaming:
+            self._handle_cancel()
+        super().closeEvent(event)
+
+
 class _AnalyzerSignals(QObject):
     token_arrived = Signal(str)
     status_text = Signal(str)
@@ -1889,6 +2063,16 @@ class SettingsWindow(QWidget):
         self.replay_buf_s_spin.valueChanged.connect(self._on_captions_changed)
         as_card.add_row("Replay Window", self.replay_buf_s_spin)
 
+        self.recap_window_spin = QSpinBox()
+        self.recap_window_spin.setRange(1, 15)
+        self.recap_window_spin.setSuffix(" min")
+        self.recap_window_spin.valueChanged.connect(self._on_captions_changed)
+        as_card.add_row(
+            "Catch Me Up Window",
+            self.recap_window_spin,
+            subtitle="Rolling recap length for Ctrl+Alt+R (uses Analyzer LLM)",
+        )
+
         self.telemetry_switch = self._new_switch(self._on_captions_changed)
         as_card.add_row(
             "Diagnostic Telemetry (.jsonl)",
@@ -3032,6 +3216,7 @@ class SettingsWindow(QWidget):
         self.replay_buf_switch.set_checked_instant(bool(cfg.replay_buffer_enabled))
         self.replay_buf_s_spin.setValue(int(cfg.replay_buffer_seconds))
         self.replay_buf_s_spin.setEnabled(bool(cfg.replay_buffer_enabled))
+        self.recap_window_spin.setValue(int(cfg.recap_window_min))
         self.telemetry_switch.set_checked_instant(bool(cfg.telemetry_enabled))
         idx_prov = self.provider_combo.findData(cfg.provider)
         if idx_prov >= 0:
@@ -3186,6 +3371,7 @@ class SettingsWindow(QWidget):
         cfg.standby_audio_cooldown_min = self.standby_cooldown_spin.value()
         cfg.replay_buffer_enabled = self.replay_buf_switch.isChecked()
         cfg.replay_buffer_seconds = self.replay_buf_s_spin.value()
+        cfg.recap_window_min = self.recap_window_spin.value()
         self.auto_stop_min_spin.setEnabled(cfg.auto_stop_idle_enabled)
         self.auto_stop_unload_switch.setEnabled(cfg.auto_stop_idle_enabled)
         self.standby_remind_s_spin.setEnabled(cfg.standby_audio_remind_enabled)

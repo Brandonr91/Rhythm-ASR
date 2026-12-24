@@ -211,6 +211,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `Ctrl+Alt+H` | Hide / Show overlay |
 | `Ctrl+Alt+C` | Copy recent transcript lines to clipboard |
 | `Ctrl+Alt+K` | Save ShadowPlay rolling RAM replay clip (`.wav` + matching `.txt` in `transcripts/clips/`) |
+| `Ctrl+Alt+R` | "Catch Me Up" live 3-bullet recap of the last 5 min without pausing captions |
 
 ---
 

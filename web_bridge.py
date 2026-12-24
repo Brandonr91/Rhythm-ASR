@@ -48,7 +48,9 @@ from transcript_analyzer import (
     normalize_summary_modules,
     parse_transcript_lines,
     run_analysis,
+    run_catch_me_up,
     validate_analysis_options,
+    validate_catch_me_up_lines,
 )
 
 logger = logging.getLogger("parakeet_web_bridge")
@@ -228,6 +230,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "fade_ms": (0, 2000),
     "copy_lines_count": (1, 500),
     "replay_buffer_seconds": (15, 120),
+    "recap_window_min": (1, 15),
     "speaker_max_count": (2, 50),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
@@ -568,6 +571,11 @@ class LocalWebBridge:
         self._analysis_cancel: threading.Event | None = None
         self._analysis_thread: threading.Thread | None = None
         self._analysis_job_id: int = 0
+        self._recap_lock = threading.Lock()
+        self._recap_active: bool = False
+        self._recap_cancel: threading.Event | None = None
+        self._recap_thread: threading.Thread | None = None
+        self._recap_job_id: int = 0
         self._pair_lock = threading.Lock()
         self._pair_session: _PairSession | None = None
         self._pair_deny_cooldown_until: float = 0.0
@@ -703,6 +711,10 @@ class LocalWebBridge:
             if self._analysis_cancel is not None:
                 self._analysis_cancel.set()
             ath = self._analysis_thread
+        with self._recap_lock:
+            if self._recap_cancel is not None:
+                self._recap_cancel.set()
+            rth = self._recap_thread
         loop = self._loop
         if loop is not None and loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop)
@@ -719,6 +731,8 @@ class LocalWebBridge:
             th.join(timeout=timeout)
         if ath is not None and ath.is_alive():
             ath.join(timeout=min(1.5, timeout))
+        if rth is not None and rth.is_alive():
+            rth.join(timeout=min(1.5, timeout))
         self._thread = None
         self._loop = None
         self._server = None
@@ -1254,12 +1268,12 @@ class LocalWebBridge:
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
                 if action == "catch_me_up":
-                    await self._send_json(
-                        writer,
-                        501,
-                        {"error": "planned_v2_1", "action": action, "issue": 5},
-                        origin=origin,
-                    )
+                    status, resp = await self._start_recap_job(params)
+                    await self._send_json(writer, status, resp, origin=origin)
+                    return
+                if action == "cancel_recap":
+                    cancelled = self._cancel_recap_job()
+                    await self._send_json(writer, 200, {"ok": True, "cancelled": cancelled}, origin=origin)
                     return
                 if action == "analyze":
                     status, resp = await self._start_analysis_job(params)
@@ -1739,6 +1753,152 @@ class LocalWebBridge:
                 self._analysis_cancel.set()
                 return True
         return False
+
+    async def _start_recap_job(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cfg = self.adapter.get_config()
+        raw_min = params.get("window_min")
+        if raw_min is None:
+            window_min = max(1, min(15, int(getattr(cfg, "recap_window_min", 5))))
+        elif isinstance(raw_min, bool):
+            return 400, {"ok": False, "error": "invalid_window_min"}
+        else:
+            try:
+                window_min = max(1, min(15, int(raw_min)))
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "invalid_window_min"}
+
+        raw_provider = params.get("provider")
+        provider = (str(raw_provider) if raw_provider is not None else cfg.summary_provider).strip().lower()
+        if provider not in ("ollama", "lmstudio", "openai_compat"):
+            return 400, {"ok": False, "error": "invalid_provider"}
+        raw_model = params.get("model")
+        model = (str(raw_model) if raw_model is not None else cfg.summary_model).strip()
+        raw_base_url = str(
+            params["base_url"] if params.get("base_url") is not None else (cfg.summary_base_url or "")
+        ).strip()
+        ok_url, base_url = _validate_http_base_url(raw_base_url)
+        if not ok_url:
+            return 400, {"ok": False, "error": base_url}
+        raw_env = str(
+            params["api_key_env"] if params.get("api_key_env") is not None else (cfg.summary_api_key_env or "")
+        ).strip()
+        ok_env, api_key_env = _validate_env_var_name(raw_env)
+        if not ok_env:
+            return 400, {"ok": False, "error": api_key_env}
+        raw_fast = params.get("fast_no_think")
+        fast_no_think = bool(cfg.summary_fast_no_think if raw_fast is None else raw_fast)
+
+        recent_fn = getattr(self.adapter, "get_recent_transcript_entries", None)
+        if callable(recent_fn):
+            lines = await asyncio.to_thread(recent_fn, window_min * 60.0)
+        else:
+            lines = await asyncio.to_thread(self.adapter.get_transcript_entries)
+
+        opts = AnalysisOptions(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            fast_no_think=fast_no_think,
+        )
+        try:
+            turns, first_ts, last_ts, _wc = validate_catch_me_up_lines(lines, opts, window_min=window_min)
+        except Exception as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
+        with self._recap_lock:
+            if self._recap_active or (self._recap_thread is not None and self._recap_thread.is_alive()):
+                return 409, {"ok": False, "error": "recap_already_running"}
+            self._recap_active = True
+            self._recap_job_id += 1
+            job_id = self._recap_job_id
+            cancel_evt = threading.Event()
+            self._recap_cancel = cancel_evt
+
+        span = f"{first_ts} - {last_ts}"
+        turn_count = len(turns)
+
+        def _worker() -> None:
+            try:
+                self.publish(
+                    "recap_status",
+                    {
+                        "job_id": job_id,
+                        "window_min": window_min,
+                        "turn_count": turn_count,
+                        "span": span,
+                        "message": f"Recapping last {window_min} min ({turn_count} turns)...",
+                    },
+                )
+                md = run_catch_me_up(
+                    lines,
+                    opts,
+                    window_min=window_min,
+                    cancel_evt=cancel_evt,
+                    on_status=lambda msg: self.publish(
+                        "recap_status",
+                        {
+                            "job_id": job_id,
+                            "window_min": window_min,
+                            "turn_count": turn_count,
+                            "span": span,
+                            "message": msg,
+                        },
+                    ),
+                    on_token=lambda tok: self.publish(
+                        "recap_chunk",
+                        {"job_id": job_id, "token": tok},
+                    ),
+                )
+                self.publish(
+                    "recap_done",
+                    {
+                        "job_id": job_id,
+                        "window_min": window_min,
+                        "turn_count": turn_count,
+                        "span": span,
+                        "markdown": md,
+                    },
+                )
+            except InterruptedError:
+                self.publish("recap_error", {"job_id": job_id, "error": "cancelled", "cancelled": True})
+            except Exception as exc:
+                self.publish("recap_error", {"job_id": job_id, "error": str(exc), "cancelled": False})
+            finally:
+                with self._recap_lock:
+                    self._recap_active = False
+                    if self._recap_cancel is cancel_evt:
+                        self._recap_cancel = None
+
+        th = threading.Thread(target=_worker, daemon=True, name=f"rhythm-bridge-recap-{job_id}")
+        with self._recap_lock:
+            self._recap_thread = th
+        th.start()
+        return 202, {
+            "ok": True,
+            "job_id": job_id,
+            "status": "started",
+            "window_min": window_min,
+            "turn_count": turn_count,
+            "span": span,
+        }
+
+    def _cancel_recap_job(self) -> bool:
+        cancelled = False
+        with self._recap_lock:
+            if self._recap_cancel is not None and (
+                self._recap_active or (self._recap_thread is not None and self._recap_thread.is_alive())
+            ):
+                self._recap_cancel.set()
+                cancelled = True
+        cancel_fn = getattr(self.adapter, "cancel_recap", None)
+        if callable(cancel_fn):
+            try:
+                if cancel_fn():
+                    cancelled = True
+            except Exception:
+                pass
+        return cancelled
 
     @staticmethod
     def _try_enqueue_ws(client: _WSClient, frame: bytes) -> bool:

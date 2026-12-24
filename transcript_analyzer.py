@@ -790,6 +790,133 @@ def run_analysis(
     return "".join(parts).strip() + "\n"
 
 
+RECAP_MIN_WORDS = 20
+RECAP_MIN_SPAN_S = 30.0
+RECAP_MAX_CHARS = 18_000
+
+
+def _stamp_to_seconds(stamp: str) -> int | None:
+    parts = (stamp or "").strip().split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
+        if 0 <= h <= 23 and 0 <= m <= 59 and 0 <= s <= 59:
+            return h * 3600 + m * 60 + s
+    except ValueError:
+        return None
+    return None
+
+
+def _estimate_turns_span_s(turns: list[TranscriptTurn]) -> float:
+    stamps = [_stamp_to_seconds(t.stamp) for t in turns if t.stamp]
+    valid = [s for s in stamps if s is not None]
+    if len(valid) < 2:
+        return 0.0
+    return float((valid[-1] - valid[0]) % 86400)
+
+
+def validate_catch_me_up_lines(
+    lines: list[str],
+    options: AnalysisOptions,
+    *,
+    window_min: int = 5,
+    min_words: int = RECAP_MIN_WORDS,
+    min_span_s: float = RECAP_MIN_SPAN_S,
+) -> tuple[list[TranscriptTurn], str, str, int]:
+    """Validate rolling recap transcript lines, model, and endpoint before streaming."""
+    w_min = max(1, min(15, int(window_min)))
+    turns = parse_transcript_lines(lines)
+    total_words = sum(t.word_count for t in turns)
+    span_s = _estimate_turns_span_s(turns)
+    if not turns or total_words < 8 or (span_s < float(min_span_s) and total_words < int(min_words)):
+        raise ValueError(
+            f"Not enough recent speech yet (need at least {int(min_span_s)} seconds or {int(min_words)} words in the last {w_min} min)."
+        )
+    if not options.model.strip():
+        raise ValueError("Choose or enter a model name in Analyzer settings before running Catch Me Up.")
+    _resolve_endpoint(options.provider, options.base_url)
+    first_ts = next((t.stamp for t in turns if t.stamp), "-")
+    last_ts = next((t.stamp for t in reversed(turns) if t.stamp), "-")
+    return turns, first_ts, last_ts, total_words
+
+
+def build_catch_me_up_prompts(turns: list[TranscriptTurn], window_min: int = 5) -> tuple[str, str]:
+    """Build compact system + user prompts for a fast 3-bullet mid-stream Catch Me Up recap."""
+    w_min = max(1, min(15, int(window_min)))
+    speakers = list_transcript_speakers(turns)
+    sp_list = ", ".join(speakers[:10]) if speakers else "Unknown"
+    first_ts = next((t.stamp for t in turns if t.stamp), "-")
+    last_ts = next((t.stamp for t in reversed(turns) if t.stamp), "-")
+    body = "\n".join(t.format_line() for t in turns)
+    if len(body) > RECAP_MAX_CHARS:
+        # Keep the newest portion so small fast context windows stay snappy
+        trimmed = body[-RECAP_MAX_CHARS:]
+        nl = trimmed.find("\n")
+        body = trimmed[nl + 1 :] if nl != -1 else trimmed
+
+    sys_prompt = (
+        "You are a fast, factual live-conversation recap assistant. "
+        "The user stepped away for a few minutes and wants an instant Catch Me Up summary. "
+        "Rules: Use ONLY facts explicitly present in the transcript. Preserve speaker names and cite [HH:MM:SS] timestamps. "
+        "Output EXACTLY 3 concise Markdown bullet points and nothing else (no greeting, no title, no closing line, no em dashes)."
+    )
+    user_prompt = (
+        f"Summarize the last {w_min} minutes ([{first_ts} - {last_ts}]; speakers: {sp_list}) "
+        f"into EXACTLY 3 crisp Markdown bullets:\n"
+        f"1. **Topic & Who Spoke:** What is being discussed right now and who led the conversation.\n"
+        f"2. **Key Points & Arguments:** The main claims, answers, or developments.\n"
+        f"3. **Clashes, Agreements & Next:** Any disagreements, shared conclusions, or open questions you missed.\n\n"
+        f"--- RECENT TRANSCRIPT START ---\n"
+        f"{body}\n"
+        f"--- RECENT TRANSCRIPT END ---\n"
+    )
+    return sys_prompt, user_prompt
+
+
+def run_catch_me_up(
+    lines: list[str],
+    options: AnalysisOptions,
+    *,
+    window_min: int = 5,
+    min_words: int = RECAP_MIN_WORDS,
+    min_span_s: float = RECAP_MIN_SPAN_S,
+    cancel_evt: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+    on_token: Callable[[str], None] | None = None,
+) -> str:
+    """Stream a fast 3-bullet live recap of the last N minutes without pausing capture or unloading ASR."""
+    w_min = max(1, min(15, int(window_min)))
+    turns, first_ts, last_ts, _total_words = validate_catch_me_up_lines(
+        lines,
+        options,
+        window_min=w_min,
+        min_words=min_words,
+        min_span_s=min_span_s,
+    )
+    sys_prompt, user_prompt = build_catch_me_up_prompts(turns, window_min=w_min)
+    t0 = time.perf_counter()
+    if on_status is not None:
+        on_status(f"Recapping last {w_min} min ({len(turns)} turns, {first_ts} - {last_ts}) via {options.model}...")
+    llm_md = _stream_chat_request(
+        provider=options.provider,
+        model=options.model,
+        base_url=options.base_url,
+        api_key_env=options.api_key_env,
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        fast_no_think=options.fast_no_think,
+        num_ctx=8192,
+        keep_alive=0,
+        cancel_evt=cancel_evt,
+        on_token=on_token,
+    )
+    dt = time.perf_counter() - t0
+    if on_status is not None:
+        on_status(f"Recap ready in {dt:.1f} s ({options.model})")
+    return llm_md.strip() + "\n"
+
+
 def derive_summary_path(transcript_path: Path) -> Path:
     """Map `session.txt` -> `session.summary.md` in the same folder."""
     p = Path(transcript_path)

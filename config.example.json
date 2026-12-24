@@ -40,6 +40,7 @@
   "copy_lines_count": 10,
   "replay_buffer_enabled": false,
   "replay_buffer_seconds": 60,
+  "recap_window_min": 5,
   "summary_provider": "ollama",
   "summary_model": "qwen3.5:9b",
   "summary_base_url": "",

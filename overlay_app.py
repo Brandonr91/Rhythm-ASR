@@ -83,6 +83,7 @@ from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
 from replay_clip import AudioRingBuffer, save_replay_clip_files
 from settings_window import (
+    CatchMeUpDialog,
     PairApprovalDialog,
     SaveTranscriptDialog,
     SettingsWindow,
@@ -91,6 +92,11 @@ from settings_window import (
 from speaker_id import SpeakerDiarizer, speaker_color
 from telemetry import TelemetryLogger
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
+from transcript_analyzer import (
+    AnalysisOptions,
+    run_catch_me_up,
+    validate_catch_me_up_lines,
+)
 from ui_theme import UI_THEMES, build_stylesheet
 from web_bridge import DEFAULT_HOSTED_ORIGINS, LocalWebBridge
 
@@ -118,6 +124,7 @@ HK_LOCK = 2
 HK_VISIBLE = 3
 HK_COPY = 4
 HK_REPLAY = 5
+HK_RECAP = 6
 
 logger = logging.getLogger("parakeet_overlay")
 
@@ -1565,6 +1572,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
                 (HK_VISIBLE, ord("H")),
                 (HK_COPY, ord("C")),
                 (HK_REPLAY, ord("K")),
+                (HK_RECAP, ord("R")),
             )
             for hid, vk in bindings:
                 if user32.RegisterHotKey(None, hid, mods, vk):
@@ -1680,6 +1688,15 @@ class QtBridgeAdapter(QObject):
 
     def get_transcript_entries(self) -> list[str]:
         return self._call_on_qt(lambda: self.ctrl.transcript.entries)
+
+    def get_recent_transcript_entries(self, seconds: float) -> list[str]:
+        sec = max(1.0, float(seconds))
+        return self._call_on_qt(
+            lambda: self.ctrl.transcript.entries_since(time.monotonic() - sec, include_pending=True)
+        )
+
+    def cancel_recap(self) -> bool:
+        return bool(self._call_on_qt(self.ctrl._cancel_desktop_recap))
 
     def get_state_snapshot(self) -> dict:
         devices = self._list_devices_cached()
@@ -1932,6 +1949,10 @@ class OverlayApp(QObject):
         self._save_dialog: SaveTranscriptDialog | None = None
         self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
         self._pair_dialog: PairApprovalDialog | None = None
+        self._recap_dialog: CatchMeUpDialog | None = None
+        self._recap_cancel: threading.Event | None = None
+        self._recap_thread: threading.Thread | None = None
+        self._recap_job_id: int = 0
         self._tools_menu: QMenu | None = None
         self._restart_requested: bool = False
         self.last_saved_transcript_path: Path | None = None
@@ -1971,6 +1992,7 @@ class OverlayApp(QObject):
             HK_VISIBLE: self.toggle_visible,
             HK_COPY: self.copy_recent_transcript,
             HK_REPLAY: self.save_replay_clip,
+            HK_RECAP: self.trigger_catch_me_up,
         })
         self.qapp.installNativeEventFilter(self.hotkeys)
         self.qapp.aboutToQuit.connect(self._cleanup)
@@ -1996,6 +2018,7 @@ class OverlayApp(QObject):
         self._tools_menu = tools
         self.act_logging = tools.addAction("Stop logging", self.toggle_logging)
         self.act_save_as = tools.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
+        tools.addAction("Catch Me Up (Ctrl+Alt+R)", self.trigger_catch_me_up)
         tools.addAction("Save replay clip (Ctrl+Alt+K)", self.save_replay_clip)
         tools.addAction("Copy recent transcript (Ctrl+Alt+C)", self.copy_recent_transcript)
         self.act_analyze = tools.addAction(
@@ -2300,6 +2323,9 @@ class OverlayApp(QObject):
         if self._analyzer_dialog is not None:
             self._analyzer_dialog.apply_theme(self.cfg.ui_theme)
             self._apply_win_titlebar_theme(self._analyzer_dialog, dark=(self.cfg.ui_theme != "Light"))
+        if self._recap_dialog is not None:
+            self._recap_dialog.apply_theme(self.cfg.ui_theme)
+            self._apply_win_titlebar_theme(self._recap_dialog, dark=(self.cfg.ui_theme != "Light"))
         if self._pair_dialog is not None:
             try:
                 self._pair_dialog.setStyleSheet(qss)
@@ -2478,6 +2504,135 @@ class OverlayApp(QObject):
             ms=3500,
         )
         return res
+
+    def _cancel_desktop_recap(self) -> bool:
+        if self._recap_cancel is not None and not self._recap_cancel.is_set():
+            self._recap_cancel.set()
+            return True
+        return False
+
+    def trigger_catch_me_up(self, window_min: int | None = None) -> None:
+        """Open compact native Catch Me Up popup and mirror live recap stream to Web PWA without pausing."""
+        w_min = max(1, min(15, int(window_min if window_min is not None else self.cfg.recap_window_min)))
+        self._cancel_desktop_recap()
+
+        if self._recap_dialog is None:
+            self._recap_dialog = CatchMeUpDialog(
+                on_refresh=self.trigger_catch_me_up,
+                on_cancel=self._cancel_desktop_recap,
+                parent=None,
+            )
+            self._recap_dialog.apply_theme(self.cfg.ui_theme)
+            self._apply_win_titlebar_theme(self._recap_dialog, dark=(self.cfg.ui_theme != "Light"))
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                self._recap_dialog.move(
+                    max(geo.left() + 24, geo.right() - self._recap_dialog.width() - 28),
+                    geo.top() + 28,
+                )
+        else:
+            self._recap_dialog.apply_theme(self.cfg.ui_theme)
+            self._apply_win_titlebar_theme(self._recap_dialog, dark=(self.cfg.ui_theme != "Light"))
+
+        self._recap_dialog.show()
+        _bring_window_front(self._recap_dialog)
+
+        lines = self.transcript.entries_since(time.monotonic() - (w_min * 60.0), include_pending=True)
+        opts = AnalysisOptions(
+            provider=self.cfg.summary_provider,
+            model=self.cfg.summary_model,
+            base_url=self.cfg.summary_base_url,
+            api_key_env=self.cfg.summary_api_key_env,
+            fast_no_think=bool(self.cfg.summary_fast_no_think),
+        )
+        try:
+            turns, first_ts, last_ts, _wc = validate_catch_me_up_lines(lines, opts, window_min=w_min)
+        except Exception as exc:
+            err_msg = str(exc)
+            self._recap_dialog.show_message(w_min, err_msg)
+            self.web_bridge.publish(
+                "recap_error",
+                {"job_id": 0, "window_min": w_min, "error": err_msg, "cancelled": False},
+            )
+            return
+
+        self._recap_job_id += 1
+        job_id = self._recap_job_id
+        ws_job_id = -job_id
+        cancel_evt = threading.Event()
+        self._recap_cancel = cancel_evt
+        span = f"{first_ts} - {last_ts}"
+        turn_count = len(turns)
+        init_msg = f"Recapping last {w_min} min ({turn_count} turns, {span}) via {opts.model}..."
+        dlg = self._recap_dialog
+        dlg.begin_job(job_id, w_min, init_msg)
+        self.web_bridge.publish(
+            "recap_status",
+            {
+                "job_id": ws_job_id,
+                "window_min": w_min,
+                "turn_count": turn_count,
+                "span": span,
+                "message": init_msg,
+            },
+        )
+
+        def _worker() -> None:
+            def _on_status(msg: str) -> None:
+                dlg.signals.status_text.emit(job_id, msg)
+                self.web_bridge.publish(
+                    "recap_status",
+                    {
+                        "job_id": ws_job_id,
+                        "window_min": w_min,
+                        "turn_count": turn_count,
+                        "span": span,
+                        "message": msg,
+                    },
+                )
+
+            def _on_token(tok: str) -> None:
+                dlg.signals.token_arrived.emit(job_id, tok)
+                self.web_bridge.publish("recap_chunk", {"job_id": ws_job_id, "token": tok})
+
+            try:
+                md = run_catch_me_up(
+                    lines,
+                    opts,
+                    window_min=w_min,
+                    cancel_evt=cancel_evt,
+                    on_status=_on_status,
+                    on_token=_on_token,
+                )
+                dlg.signals.run_done.emit(job_id, md)
+                self.web_bridge.publish(
+                    "recap_done",
+                    {
+                        "job_id": ws_job_id,
+                        "window_min": w_min,
+                        "turn_count": turn_count,
+                        "span": span,
+                        "markdown": md,
+                    },
+                )
+            except InterruptedError:
+                dlg.signals.run_error.emit(job_id, "cancelled", True)
+                self.web_bridge.publish(
+                    "recap_error",
+                    {"job_id": ws_job_id, "error": "cancelled", "cancelled": True},
+                )
+            except Exception as exc:
+                err = str(exc)
+                dlg.signals.run_error.emit(job_id, err, False)
+                self.web_bridge.publish(
+                    "recap_error",
+                    {"job_id": ws_job_id, "error": err, "cancelled": False},
+                )
+
+        th = threading.Thread(target=_worker, daemon=True, name=f"rhythm-desktop-recap-{job_id}")
+        self._recap_thread = th
+        th.start()
 
     def clear_transcript(self) -> None:
         self.transcript.clear()
@@ -3064,6 +3219,15 @@ class OverlayApp(QObject):
             except RuntimeError:
                 pass
             self._pair_dialog = None
+        self._cancel_desktop_recap()
+        if self._recap_dialog is not None:
+            try:
+                self._recap_dialog.close()
+            except Exception:
+                pass
+            self._recap_dialog = None
+        if self._recap_thread is not None and self._recap_thread.is_alive():
+            self._recap_thread.join(timeout=1.5)
         self.bridge_adapter.begin_shutdown()
         self.web_bridge.stop()
         self.standby_watchdog.stop()

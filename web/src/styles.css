@@ -778,6 +778,70 @@ textarea {
   flex-wrap: wrap;
 }
 
+.recap-drawer {
+  flex: 0 0 auto;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-container);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.recap-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recap-drawer-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.recap-drawer-title {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.recap-drawer-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.recap-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.recap-drawer-body {
+  margin-top: 8px;
+  font-size: var(--text-sm);
+  color: var(--text);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.recap-drawer-body .md-root ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.recap-drawer-body .md-root li {
+  margin: 4px 0;
+}
+
+.recap-drawer-error {
+  margin: 8px 0 0;
+  font-size: var(--text-sm);
+  color: var(--error-fg);
+}
+
 /* Speakers Grid */
 .speaker-list {
   display: flex;
