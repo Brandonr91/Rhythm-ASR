@@ -12,6 +12,10 @@ models/
 *.onnx_data
 *.onnx.data
 
+# Frontend dependencies & deploy cache (web/dist/ is tracked for zero-Node local fallback)
+web/node_modules/
+web/.wrangler/
+
 # Local backups, logs, telemetry, and temp files
 backups/
 telemetry/

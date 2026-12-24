@@ -27,6 +27,7 @@ from collections import OrderedDict, deque
 from dataclasses import asdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import soxr
@@ -84,7 +85,7 @@ from speaker_id import SpeakerDiarizer, speaker_color
 from telemetry import TelemetryLogger
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
 from ui_theme import UI_THEMES, build_stylesheet
-from web_bridge import LocalWebBridge
+from web_bridge import DEFAULT_HOSTED_ORIGINS, LocalWebBridge
 
 APP_DIR = Path(__file__).resolve().parent
 MODEL_DIR = APP_DIR / "models" / "parakeet-unified-en-0.6b-streaming-240ms"
@@ -1970,6 +1971,8 @@ class OverlayApp(QObject):
         menu.addAction("Reset session speakers", self.reset_speakers)
         menu.addAction("Snap to bottom center", self.overlay.snap_bottom_center)
         menu.addSeparator()
+        menu.addAction("Open Web UI...", self.open_web_ui)
+        menu.addAction("Copy Web Pairing Token", self.copy_web_pairing_token)
         menu.addAction("Settings...", self.show_settings)
         menu.addAction("Quit", self.qapp.quit)
         self.tray.setContextMenu(menu)
@@ -2075,14 +2078,73 @@ class OverlayApp(QObject):
                 self.overlay.flash_guide("Rhythm-ASR ready (drag to move, edges to resize)", ms=3500)
         if not self.cfg.autostart_live:
             self._on_state("off", "Paused · Standby (Ctrl+Alt+S to start)")
-        if open_settings:
-            self.show_settings()
         if self.cfg.web_bridge_enabled:
             self.web_bridge.start()
+        if open_settings:
+            self.open_preferred_ui()
         if self.cfg.autostart_live:
             self._start_live_capture()
         else:
             self._sync_standby_watchdog(clear_cooldown=True)
+
+    def build_web_ui_url(self, *, mode: str | None = None, include_pair_hash: bool = True) -> str:
+        port = self.web_bridge.bound_port or int(self.cfg.web_bridge_port)
+        host = (self.cfg.web_bridge_host or "127.0.0.1").strip()
+        local_host = "127.0.0.1" if host in ("", "127.0.0.1", "localhost", "0.0.0.0", "::", "::1") else host
+        if ":" in local_host and not local_host.startswith("["):
+            local_host = f"[{local_host}]"
+        local_origin = f"http://{local_host}:{port}"
+        target_mode = (mode or self.cfg.ui_mode or "local_web").strip()
+        if target_mode == "hosted_pwa" and DEFAULT_HOSTED_ORIGINS:
+            base = DEFAULT_HOSTED_ORIGINS[0].rstrip("/")
+            if not include_pair_hash:
+                return f"{base}/"
+            # Always include explicit bridge origin so a stale Tailscale/custom URL in localStorage
+            # can never receive the local desktop bearer token.
+            frag = (
+                f"#pair={quote(self.web_bridge.token, safe='')}"
+                f"&bridge={quote(local_origin, safe='')}"
+            )
+            return f"{base}/{frag}"
+        if not include_pair_hash:
+            return f"{local_origin}/"
+        return f"{local_origin}/#pair={quote(self.web_bridge.token, safe='')}"
+
+    def open_web_ui(self, *, mode: str | None = None) -> bool:
+        """Open Local Web or Hosted PWA in the default browser with 1-click hash pairing."""
+        if not self.web_bridge.running and not self.web_bridge.start():
+            err = self.web_bridge.start_error or "port unavailable"
+            self._notify_tray(
+                f"Could not start local Web UI bridge ({err}).",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3500,
+            )
+            return False
+        target_mode = mode if mode in ("local_web", "hosted_pwa") else (
+            "hosted_pwa" if self.cfg.ui_mode == "hosted_pwa" else "local_web"
+        )
+        url = self.build_web_ui_url(mode=target_mode, include_pair_hash=True)
+        opened = bool(QDesktopServices.openUrl(QUrl(url)))
+        if not opened:
+            self._notify_tray(
+                "Could not open default web browser; falling back to native Settings.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3500,
+            )
+            return False
+        return True
+
+    def copy_web_pairing_token(self) -> None:
+        """Copy the local 256-bit bearer token to clipboard without logging it."""
+        self.qapp.clipboard().setText(self.web_bridge.token)
+        self._notify_tray("Copied Web UI pairing token to clipboard.", ms=2500)
+
+    def open_preferred_ui(self) -> None:
+        """Honor cfg.ui_mode while keeping Native GUI always available as fallback and in tray."""
+        if self.cfg.web_bridge_enabled and self.cfg.ui_mode in ("local_web", "hosted_pwa"):
+            if self.open_web_ui(mode=self.cfg.ui_mode):
+                return
+        self.show_settings()
 
     def apply_ui_theme(self, theme: str, persist: bool = True) -> None:
         self.cfg.ui_theme = theme if theme in UI_THEMES else "Dark"
@@ -2862,7 +2924,7 @@ def main() -> int:
 
     logger.info("Rhythm-ASR Overlay starting (open_settings=%s)", args.settings)
     ctrl = OverlayApp(qapp)
-    server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.show_settings()))
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.open_preferred_ui()))
     ctrl.start(open_settings=args.settings)
     return qapp.exec()
 

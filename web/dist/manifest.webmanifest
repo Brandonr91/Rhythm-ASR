@@ -1,0 +1,18 @@
+{
+  "name": "Rhythm-ASR",
+  "short_name": "Rhythm-ASR",
+  "description": "Local-first GPU live captions, speaker ID, transcript search, and local LLM analyzer.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0B0E15",
+  "theme_color": "#0B0E15",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

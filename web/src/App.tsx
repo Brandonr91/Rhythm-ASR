@@ -1,0 +1,657 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnalyzerTab } from "./components/AnalyzerTab";
+import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
+import { LandingPairView } from "./components/LandingPairView";
+import { SettingsTab } from "./components/SettingsTab";
+import { SetupWizard } from "./components/SetupWizard";
+import { SpeakersTab } from "./components/SpeakersTab";
+import { VirtualLog } from "./components/VirtualLog";
+import {
+  BridgeApiError,
+  BridgeClient,
+  consumeUrlPairHash,
+  createManagedWebSocket,
+  getDefaultBridgeUrl,
+  getInitialUrlPairHash,
+  getStoredToken,
+  isLocalLoopbackHost,
+  isWizardDone,
+  markWizardDone,
+  normalizeBridgeUrl,
+  saveBridgeUrl,
+  saveStoredToken,
+} from "./lib/bridge";
+import type {
+  CaptionLine,
+  HealthResponse,
+  OverlayConfig,
+  SpeakerInfo,
+  StateSnapshot,
+  UiTheme,
+  WsEnvelope,
+} from "./types";
+
+type ConnectionMode = "probing" | "offline" | "unpaired" | "connected";
+type WorkspaceTab = "transcript" | "speakers" | "analyzer" | "settings";
+
+const THEME_META_COLORS: Record<UiTheme, string> = {
+  Dark: "#0B0E15",
+  OLED: "#000000",
+  Light: "#F2F2F7",
+};
+
+function applyThemeToDocument(theme: UiTheme): void {
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", THEME_META_COLORS[theme] || "#0B0E15");
+  }
+}
+
+export function App(): React.ReactElement {
+  const isHostedOrigin = !isLocalLoopbackHost(window.location.hostname);
+  // Cached once outside render so React.StrictMode double-invocation never drops #pair=<token>.
+  const initialPair = getInitialUrlPairHash();
+  const resolvedInitBridge = initialPair
+    ? initialPair.bridgeUrl
+      ? normalizeBridgeUrl(initialPair.bridgeUrl)
+      : isHostedOrigin
+        ? "http://127.0.0.1:8765"
+        : getDefaultBridgeUrl()
+    : getDefaultBridgeUrl();
+  const resolvedInitToken = initialPair?.token || getStoredToken(resolvedInitBridge);
+
+  const [bridgeUrl, setBridgeUrl] = useState(resolvedInitBridge);
+  const [token, setToken] = useState(resolvedInitToken);
+  const [connMode, setConnMode] = useState<ConnectionMode>("probing");
+  const [wsReconnecting, setWsReconnecting] = useState(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [connError, setConnError] = useState("");
+  const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
+  const [captions, setCaptions] = useState<CaptionLine[]>([]);
+  const [transcriptRev, setTranscriptRev] = useState(0);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("transcript");
+  const [localTheme, setLocalTheme] = useState<UiTheme>("Dark");
+  const [showWizard, setShowWizard] = useState(false);
+  const [toast, setToast] = useState("");
+
+  // Analyzer live WS stream state (persists across tab switches)
+  const [anRunning, setAnRunning] = useState(false);
+  const [anStatus, setAnStatus] = useState("");
+  const [anMarkdown, setAnMarkdown] = useState("");
+  const [anError, setAnError] = useState("");
+
+  const toastTimerRef = useRef<number | null>(null);
+  const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
+
+  useEffect(() => {
+    if (initialPair?.token) {
+      saveBridgeUrl(resolvedInitBridge);
+      saveStoredToken(resolvedInitBridge, initialPair.token);
+    }
+  }, [initialPair, resolvedInitBridge]);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setToast(""), 3200);
+  }, []);
+
+  const currentTheme: UiTheme = snapshot?.config.ui_theme || localTheme;
+  useEffect(() => {
+    applyThemeToDocument(currentTheme);
+  }, [currentTheme]);
+
+  const probeAndConnect = useCallback(
+    async (targetUrl: string, targetToken: string) => {
+      const normUrl = saveBridgeUrl(targetUrl);
+      const probeClient = new BridgeClient(normUrl, targetToken);
+      setConnMode("probing");
+      setConnError("");
+      try {
+        const h = await probeClient.fetchHealth();
+        setHealth(h);
+        if (!targetToken || !h.paired) {
+          setConnMode("unpaired");
+          if (targetToken && !h.paired) {
+            setConnError("Saved pairing token was rejected. Re-open from tray or paste a fresh token.");
+          }
+          return;
+        }
+        const st = await probeClient.fetchState();
+        setSnapshot(st);
+        setConnMode("connected");
+        if (!isWizardDone()) {
+          setShowWizard(true);
+        }
+      } catch (err) {
+        if (err instanceof BridgeApiError && err.status === 401) {
+          setConnMode("unpaired");
+          setConnError("Unauthorized token. Paste the current token from Rhythm-ASR tray.");
+        } else if (err instanceof BridgeApiError && err.status === 403) {
+          setConnMode("offline");
+          setConnError(
+            "Origin blocked by local bridge CORS policy. Add this site origin to web_bridge_allowed_origins."
+          );
+        } else {
+          setConnMode("offline");
+          setConnError("");
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void probeAndConnect(bridgeUrl, token);
+  }, [bridgeUrl, probeAndConnect, token]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const paired = consumeUrlPairHash();
+      if (!paired) return;
+      const targetUrl = paired.bridgeUrl
+        ? saveBridgeUrl(paired.bridgeUrl)
+        : isHostedOrigin
+          ? saveBridgeUrl("http://127.0.0.1:8765")
+          : bridgeUrl;
+      saveStoredToken(targetUrl, paired.token);
+      if (targetUrl === bridgeUrl && paired.token === token) {
+        void probeAndConnect(targetUrl, paired.token);
+      } else {
+        setBridgeUrl(targetUrl);
+        setToken(paired.token);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [bridgeUrl, isHostedOrigin, probeAndConnect, token]);
+
+  useEffect(() => {
+    if (connMode !== "connected") {
+      setWsReconnecting(false);
+      return;
+    }
+    let consecutiveCloses = 0;
+    const dispose = createManagedWebSocket(client, {
+      onOpen: () => {
+        consecutiveCloses = 0;
+        setWsReconnecting(false);
+      },
+      onClose: (code: number) => {
+        if (code === 1000) return;
+        consecutiveCloses += 1;
+        setWsReconnecting(true);
+        if (consecutiveCloses >= 3) {
+          void probeAndConnect(bridgeUrl, token);
+        }
+      },
+      onMessage: (ev: WsEnvelope) => {
+        const data = (ev.data || {}) as Record<string, unknown>;
+        switch (ev.type) {
+          case "hello": {
+            if (data.state && typeof data.state === "object") {
+              setSnapshot((prev) => ({
+                ...(prev || ({} as StateSnapshot)),
+                ...(data.state as StateSnapshot),
+              }));
+            }
+            if (Array.isArray(data.captions)) {
+              setCaptions(data.captions as CaptionLine[]);
+            }
+            setTranscriptRev((r) => r + 1);
+            break;
+          }
+          case "caption": {
+            if (Array.isArray(data.lines)) {
+              setCaptions(data.lines as CaptionLine[]);
+            }
+            break;
+          }
+          case "transcript_line": {
+            const count = typeof data.count === "number" ? data.count : undefined;
+            if (count !== undefined) {
+              setSnapshot((prev) => (prev ? { ...prev, transcript_count: count } : prev));
+            }
+            setTranscriptRev((r) => r + 1);
+            break;
+          }
+          case "speaker_update": {
+            setSnapshot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    speakers: Array.isArray(data.speakers)
+                      ? (data.speakers as SpeakerInfo[])
+                      : prev.speakers,
+                    saved_voiceprints: Array.isArray(data.saved_voiceprints)
+                      ? (data.saved_voiceprints as string[])
+                      : prev.saved_voiceprints,
+                  }
+                : prev
+            );
+            break;
+          }
+          case "status": {
+            setSnapshot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    state: (data.state as StateSnapshot["state"]) || prev.state,
+                    status: typeof data.detail === "string" ? data.detail : prev.status,
+                    running: typeof data.running === "boolean" ? data.running : prev.running,
+                    has_loaded_gpu_models:
+                      typeof data.has_loaded_gpu_models === "boolean"
+                        ? data.has_loaded_gpu_models
+                        : prev.has_loaded_gpu_models,
+                  }
+                : prev
+            );
+            break;
+          }
+          case "config_updated": {
+            if (data.config && typeof data.config === "object") {
+              const cfg = data.config as OverlayConfig;
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      config: cfg,
+                      logging_enabled: Boolean(cfg.transcript_logging_enabled),
+                    }
+                  : prev
+              );
+            }
+            break;
+          }
+          case "analyzer_status": {
+            if (typeof data.message === "string") setAnStatus(data.message);
+            break;
+          }
+          case "analyzer_chunk": {
+            if (typeof data.token === "string") {
+              setAnMarkdown((prev) => prev + data.token);
+            }
+            break;
+          }
+          case "analyzer_done": {
+            setAnRunning(false);
+            setAnStatus("Analysis complete");
+            if (typeof data.markdown === "string") {
+              setAnMarkdown(data.markdown);
+            }
+            break;
+          }
+          case "analyzer_error": {
+            setAnRunning(false);
+            const cancelled = Boolean(data.cancelled);
+            setAnStatus(cancelled ? "Cancelled" : "Failed");
+            setAnError(
+              cancelled ? "" : typeof data.error === "string" ? data.error : "Analysis failed"
+            );
+            break;
+          }
+          default:
+            break;
+        }
+      },
+    });
+    return dispose;
+  }, [bridgeUrl, client, connMode, probeAndConnect, token]);
+
+  const handlePatchConfig = useCallback(
+    async (patch: Partial<OverlayConfig>) => {
+      try {
+        const res = await client.patchConfig(patch);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: res.config,
+                logging_enabled: Boolean(res.config.transcript_logging_enabled),
+              }
+            : prev
+        );
+      } catch (err) {
+        const msg =
+          err instanceof BridgeApiError && err.details?.length
+            ? err.details.join("; ")
+            : err instanceof Error
+              ? err.message
+              : "Config update failed";
+        notify(msg);
+      }
+    },
+    [client, notify]
+  );
+
+  const handleAction = useCallback(
+    async (action: string, params: Record<string, unknown> = {}) => {
+      try {
+        const res = await client.runAction(action, params);
+        if (action === "save_transcript" && typeof res.filename === "string") {
+          notify(`Saved transcript to ${res.filename}`);
+          setSnapshot((prev) =>
+            prev ? { ...prev, bound_filename: res.filename as string, has_unsaved: false } : prev
+          );
+        } else if (action === "apply_look_preset" || action === "apply_model_preset") {
+          if (res.config && typeof res.config === "object") {
+            setSnapshot((prev) =>
+              prev ? { ...prev, config: res.config as OverlayConfig } : prev
+            );
+          }
+          notify(`Applied preset ${String(params.name || "")}`);
+        } else if (action === "save_voiceprint") {
+          notify(res.ok ? "Voiceprint saved." : "Could not save voiceprint yet (needs speech).");
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Action failed");
+      }
+    },
+    [client, notify]
+  );
+
+  const handleStartAnalyze = useCallback(
+    async (params: Record<string, unknown>) => {
+      setAnError("");
+      setAnMarkdown("");
+      setAnStatus("Starting analysis...");
+      setAnRunning(true);
+      try {
+        await client.runAction("analyze", params);
+      } catch (err) {
+        setAnRunning(false);
+        setAnStatus("");
+        setAnError(err instanceof Error ? err.message : "Failed to start analysis");
+      }
+    },
+    [client]
+  );
+
+  const handleCancelAnalyze = useCallback(async () => {
+    try {
+      await client.runAction("cancel_analyze");
+    } catch {
+      // Ignore
+    }
+  }, [client]);
+
+  const handleThemeSelect = (theme: UiTheme) => {
+    setLocalTheme(theme);
+    if (connMode === "connected") {
+      void handlePatchConfig({ ui_theme: theme });
+    }
+  };
+
+  const handlePairSubmit = (nextUrl: string, nextToken: string) => {
+    const norm = saveBridgeUrl(nextUrl);
+    saveStoredToken(norm, nextToken);
+    if (norm === bridgeUrl && nextToken === token) {
+      void probeAndConnect(norm, nextToken);
+    } else {
+      setBridgeUrl(norm);
+      setToken(nextToken);
+    }
+  };
+
+  const handleDisconnect = () => {
+    saveStoredToken(bridgeUrl, "");
+    setToken("");
+    setSnapshot(null);
+    setCaptions([]);
+    setConnMode("unpaired");
+    notify("Unpaired from local bridge.");
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand-group">
+          <BrandMark />
+          <p className="brand-title">Rhythm-ASR</p>
+          {connMode === "connected" && snapshot ? (
+            <div className="status-inline">
+              <span
+                className="status-dot"
+                data-state={wsReconnecting ? "loading" : snapshot.state}
+                aria-hidden="true"
+              />
+              <span className="status-text">
+                {wsReconnecting ? "Reconnecting to local bridge..." : snapshot.status}
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="topbar-controls">
+          <div className="segmented" role="group" aria-label="Color theme">
+            {(["Dark", "OLED", "Light"] as UiTheme[]).map((th) => (
+              <button
+                key={th}
+                type="button"
+                aria-pressed={currentTheme === th}
+                onClick={() => handleThemeSelect(th)}
+              >
+                {th}
+              </button>
+            ))}
+          </div>
+
+          {connMode === "connected" && snapshot ? (
+            <button
+              className={snapshot.running ? "btn btn-primary" : "btn"}
+              type="button"
+              onClick={() => void handleAction("toggle_live")}
+            >
+              {snapshot.running ? <IconPause /> : <IconPlay />}
+              {snapshot.running ? "Pause" : "Start"}
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {connMode !== "connected" || !snapshot ? (
+        <LandingPairView
+          mode={connMode === "connected" ? "probing" : connMode}
+          isHostedOrigin={isHostedOrigin}
+          bridgeUrl={bridgeUrl}
+          health={health}
+          errorMsg={connError}
+          onRetryProbe={(u) => {
+            const target = u ? normalizeBridgeUrl(u) : bridgeUrl;
+            setBridgeUrl(target);
+            void probeAndConnect(target, token);
+          }}
+          onPairSubmit={handlePairSubmit}
+        />
+      ) : (
+        <main>
+          <section className="caption-strip" aria-label="Live captions monitor">
+            <div className="caption-strip-head">
+              <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                {snapshot.config.device || "Windows Default Output"} |{" "}
+                {snapshot.config.model_preset}
+              </span>
+              <div className="caption-actions">
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void handleAction("locate_box")}
+                >
+                  Locate
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void handleAction("test_caption")}
+                >
+                  Test
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void handleAction("toggle_lock")}
+                >
+                  <IconLock locked={snapshot.config.locked} />
+                  {snapshot.config.locked ? "Locked" : "Unlocked"}
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void handleAction("snap_bottom_center")}
+                >
+                  Snap
+                </button>
+                {!snapshot.running && snapshot.has_loaded_gpu_models ? (
+                  <button
+                    className="btn btn-danger"
+                    type="button"
+                    onClick={() => void handleAction("unload_gpu")}
+                  >
+                    Unload GPU
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {captions.length > 0 ? (
+              <div className="caption-lines" aria-live="polite">
+                {captions.map((ln, idx) => (
+                  <p key={idx} className="caption-line">
+                    {ln.speaker_prefix ? (
+                      <span style={{ color: ln.color || "var(--on-primary-container)" }}>
+                        {ln.speaker_prefix}
+                      </span>
+                    ) : null}
+                    <span>{ln.text}</span>
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="caption-empty">
+                {snapshot.running
+                  ? "Listening for speech..."
+                  : "Captions paused. Click Start or press Ctrl+Alt+S."}
+              </p>
+            )}
+          </section>
+
+          <nav className="workspace-nav" aria-label="Workspace views">
+            <div className="workspace-tabs" role="tablist">
+              {(
+                [
+                  ["transcript", "Transcript"],
+                  ["speakers", `Speakers (${snapshot.speakers.length})`],
+                  ["analyzer", "Analyzer"],
+                  ["settings", "Settings"],
+                ] as [WorkspaceTab, string][]
+              ).map(([tabId, label]) => (
+                <button
+                  key={tabId}
+                  id={`tab-${tabId}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tabId}
+                  aria-controls={`panel-${tabId}`}
+                  onClick={() => setActiveTab(tabId)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </nav>
+
+          {activeTab === "transcript" ? (
+            <div id="panel-transcript" role="tabpanel" aria-labelledby="tab-transcript">
+              <VirtualLog
+                client={client}
+                transcriptCount={snapshot.transcript_count}
+                transcriptRev={transcriptRev}
+                loggingEnabled={snapshot.logging_enabled}
+                boundFilename={snapshot.bound_filename}
+                hasUnsaved={snapshot.has_unsaved}
+                speakers={snapshot.speakers}
+                onToggleLogging={() => void handleAction("toggle_logging")}
+                onSaveTranscript={(fn) => void handleAction("save_transcript", { filename: fn })}
+                onClearTranscript={() => void handleAction("clear_transcript")}
+                onNotify={notify}
+              />
+            </div>
+          ) : null}
+
+          {activeTab === "speakers" ? (
+            <div id="panel-speakers" role="tabpanel" aria-labelledby="tab-speakers">
+              <SpeakersTab
+                speakers={snapshot.speakers}
+                savedVoiceprints={snapshot.saved_voiceprints}
+                config={snapshot.config}
+                onPatchConfig={(p) => void handlePatchConfig(p)}
+                onAction={handleAction}
+              />
+            </div>
+          ) : null}
+
+          {activeTab === "analyzer" ? (
+            <div id="panel-analyzer" role="tabpanel" aria-labelledby="tab-analyzer">
+              <AnalyzerTab
+                client={client}
+                config={snapshot.config}
+                modulesMeta={snapshot.analysis_modules || []}
+                speakers={snapshot.speakers}
+                transcriptCount={snapshot.transcript_count}
+                running={anRunning}
+                statusText={anStatus}
+                markdown={anMarkdown}
+                errorText={anError}
+                onPatchConfig={(p) => void handlePatchConfig(p)}
+                onStartAnalyze={handleStartAnalyze}
+                onCancelAnalyze={handleCancelAnalyze}
+                onNotify={notify}
+              />
+            </div>
+          ) : null}
+
+          {activeTab === "settings" ? (
+            <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
+              <SettingsTab
+                config={snapshot.config}
+                lookPresets={snapshot.look_presets || []}
+                modelPresets={snapshot.model_presets || []}
+                devices={snapshot.devices || []}
+                vocabPacks={snapshot.vocab_packs || []}
+                bridgeUrl={bridgeUrl}
+                onPatchConfig={(p) => void handlePatchConfig(p)}
+                onAction={handleAction}
+                onOpenWizard={() => setShowWizard(true)}
+                onDisconnect={handleDisconnect}
+              />
+            </div>
+          ) : null}
+
+          {showWizard ? (
+            <SetupWizard
+              client={client}
+              config={snapshot.config}
+              devices={snapshot.devices || []}
+              modelPresets={snapshot.model_presets || []}
+              onPatchConfig={(p) => void handlePatchConfig(p)}
+              onAction={handleAction}
+              onClose={() => {
+                markWizardDone();
+                setShowWizard(false);
+              }}
+            />
+          ) : null}
+        </main>
+      )}
+
+      {toast ? (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}

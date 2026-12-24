@@ -1,0 +1,185 @@
+export type UiTheme = "Dark" | "OLED" | "Light";
+export type UiMode = "native_gui" | "local_web" | "hosted_pwa";
+export type EngineState = "live" | "loading" | "off" | "error";
+
+export interface HealthResponse {
+  app: string;
+  engine_version: string;
+  api_version: number;
+  ui_mode: UiMode;
+  paired: boolean;
+  port: number;
+  ws_path: string;
+  obs_path: string;
+}
+
+export interface OverlayConfig {
+  font_family: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  uppercase: boolean;
+  text_color: string;
+  text_opacity: number;
+  outline_color: string;
+  outline_width: number;
+  shadow_color: string;
+  shadow_offset: number;
+  shadow_softness: number;
+  background: "none" | "line" | "block";
+  background_color: string;
+  bg_opacity: number;
+  padding_x: number;
+  padding_y: number;
+  corner_radius: number;
+  line_spacing: number;
+  align: "left" | "center" | "right";
+  max_lines: number;
+  max_chars: number;
+  width: number;
+  flow_mode: "rollup" | "pop";
+  animate_rollup: boolean;
+  fade_ms: number;
+  clear_after_s: number;
+  sentence_breaks: boolean;
+  hide_fillers: boolean;
+  smart_formatting: boolean;
+  collapse_stutters: boolean;
+  x: number | null;
+  y: number | null;
+  locked: boolean;
+  visible: boolean;
+  transcript_logging_enabled: boolean;
+  transcript_autosave: boolean;
+  transcript_dir: string;
+  copy_lines_count: number;
+  summary_provider: "ollama" | "lmstudio" | "openai_compat";
+  summary_model: string;
+  summary_base_url: string;
+  summary_api_key_env: string;
+  summary_fast_no_think: boolean;
+  summary_auto_open_on_stop: boolean;
+  summary_auto_save_md: boolean;
+  summary_unload_asr_gpu: boolean;
+  summary_modules: Record<string, boolean>;
+  speaker_id_enabled: boolean;
+  speaker_show_on_overlay: boolean;
+  speaker_colors_enabled: boolean;
+  speaker_threshold: number;
+  speaker_max_count: number;
+  speaker_model: string;
+  speaker_use_vad: boolean;
+  model_preset: string;
+  step_chunks: number;
+  right_frames: number;
+  capture_block_ms: number;
+  use_agc: boolean;
+  enabled_vocab_packs: string[];
+  custom_vocab: string;
+  refiner_enabled: boolean;
+  refiner_model: string;
+  refiner_precision: string;
+  overlay_polish_enabled: boolean;
+  ui_theme: UiTheme;
+  ui_mode: UiMode;
+  provider: "cuda" | "cpu";
+  device: string;
+  autostart_live: boolean;
+  auto_stop_idle_enabled: boolean;
+  auto_stop_idle_min: number;
+  auto_stop_unload_gpu: boolean;
+  standby_audio_remind_enabled: boolean;
+  standby_audio_remind_s: number;
+  standby_audio_cooldown_min: number;
+  web_bridge_enabled: boolean;
+  web_bridge_host: string;
+  web_bridge_port: number;
+  web_bridge_allowed_origins: string[];
+  telemetry_enabled: boolean;
+}
+
+export interface CaptionLine {
+  text: string;
+  speaker_id: string;
+  speaker_prefix: string;
+  color: string;
+}
+
+export interface SpeakerInfo {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export interface VocabPackMeta {
+  pack_id: string;
+  title: string;
+  description: string;
+  rule_count: number;
+}
+
+export interface AnalysisModuleMeta {
+  key: string;
+  label: string;
+  description: string;
+  requires_llm: boolean;
+}
+
+export interface StateSnapshot {
+  api_version?: number;
+  engine_version?: string;
+  state: EngineState;
+  status: string;
+  running: boolean;
+  has_loaded_gpu_models: boolean;
+  config: OverlayConfig;
+  speakers: SpeakerInfo[];
+  saved_voiceprints: string[];
+  devices: string[];
+  transcript_count: number;
+  transcript_tail: string[];
+  bound_filename: string;
+  has_unsaved: boolean;
+  logging_enabled: boolean;
+  look_presets: string[];
+  model_presets: string[];
+  vocab_packs: VocabPackMeta[];
+  analysis_modules: AnalysisModuleMeta[];
+}
+
+export interface TranscriptItem {
+  index: number;
+  line: string;
+  spans: [number, number][];
+}
+
+export interface TranscriptPage {
+  total: number;
+  session_total: number;
+  offset: number;
+  limit: number;
+  items: TranscriptItem[];
+}
+
+export interface OllamaRecommendation {
+  recommended_model: string;
+  tier: string;
+  recommend_unload_asr: boolean;
+  note: string;
+}
+
+export interface OllamaModelsResponse {
+  ok: boolean;
+  provider: string;
+  models: string[];
+  vram_mb: number;
+  recommendation: OllamaRecommendation;
+  error?: string;
+}
+
+export interface WsEnvelope {
+  type: string;
+  seq?: number;
+  ts?: number;
+  data?: Record<string, unknown>;
+}

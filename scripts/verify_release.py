@@ -69,6 +69,10 @@ def stage_2_syntax_ps51_hygiene() -> None:
         "docs/spine/*.md", "docs/spine/*.json", "docs/schemas/*.json",
         "docs/*.jsonl", ".github/*.md", ".github/ISSUE_TEMPLATE/*.yml", ".github/workflows/*.yml",
         "vocab_packs/*.vocab",
+        "web/package.json", "web/tsconfig.json", "web/vite.config.ts", "web/wrangler.jsonc",
+        "web/index.html", "web/public/manifest.webmanifest", "web/public/sw.js", "web/public/icon.svg",
+        "web/src/*.ts", "web/src/*.tsx", "web/src/*.css",
+        "web/src/lib/*.ts", "web/src/lib/*.tsx", "web/src/components/*.tsx",
     ]
     checked_extra = 0
     for pattern in extra_globs:
@@ -83,9 +87,18 @@ def stage_2_syntax_ps51_hygiene() -> None:
             assert "\u2014" not in text, f"Em dash (U+2014) in {rel}"
             checked_extra += 1
 
-    # Hardware-agnostic & personal-path scrub on live UI / config / setup files
-    for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "web_bridge.py", "setup.ps1", "launch.bat", "config.example.json"):
-        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    # Hardware-agnostic & personal-path scrub on live UI / config / setup / PWA files
+    scrub_paths = [
+        REPO_ROOT / rel
+        for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "web_bridge.py", "setup.ps1", "launch.bat", "config.example.json")
+    ]
+    for web_glob in ("web/src/**/*.ts", "web/src/**/*.tsx", "web/src/**/*.css", "web/dist/**/*"):
+        for wp in sorted(REPO_ROOT.glob(web_glob)):
+            if wp.is_file():
+                scrub_paths.append(wp)
+    for sp in scrub_paths:
+        rel = sp.relative_to(REPO_ROOT)
+        txt = sp.read_text(encoding="utf-8")
         assert "5080" not in txt, f"Hardcoded '5080' found in {rel}"
         assert not re.search(r"[A-Za-z]:\\Users\\(?!<)[A-Za-z0-9._-]+", txt, re.IGNORECASE), f"Hardcoded personal user path in {rel}"
 
@@ -480,10 +493,15 @@ def stage_4_unit_regressions() -> None:
     # 8. v2 Wave 0 local HTTP + WebSocket bridge live loopback integration suite (#10)
     _test_web_bridge_v2_wave0()
 
+    # 9. v2 Frontend PWA static bundle & Optional Local GUI parity (#11)
+    assert '"Open Web UI..."' in overlay_src and '"Copy Web Pairing Token"' in overlay_src
+    assert '"Settings..."' in overlay_src, "Optional Local GUI mandate: native Settings... tray item must remain present"
+    _test_pwa_static_bundle()
+
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
-        "v2 Wave 0 Web Bridge #10)"
+        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11)"
     )
 
 
@@ -638,7 +656,8 @@ def _test_web_bridge_v2_wave0() -> None:
         payload = _recv_exact(sock, length, rbuf) if length else b""
         return opcode, payload
 
-    # Direct unit checks: VRAM suggestion tiers & non-finite sanitize_config_patch guard
+    # Direct unit checks: RFC 6455 Section 1.3 golden vector, VRAM suggestion tiers & non-finite guard
+    assert web_bridge._ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert web_bridge.suggest_ollama_model(16000)["recommended_model"] == "qwen3.5:9b"
     assert web_bridge.suggest_ollama_model(8192)["recommended_model"] == "qwen3.5:4b"
     assert web_bridge.suggest_ollama_model(0)["recommended_model"] == ""
@@ -986,6 +1005,71 @@ def _test_web_bridge_v2_wave0() -> None:
         assert closed_ok, f"Bridge port {port} stayed open after stop()!"
 
 
+def _test_pwa_static_bundle() -> None:
+    import gzip
+    import urllib.request
+    import gui_config
+    import web_bridge
+
+    dist_dir = REPO_ROOT / "web" / "dist"
+    assert dist_dir.is_dir(), "web/dist/ missing; run `npm run build` inside web/"
+    for req_file in ("index.html", "manifest.webmanifest", "sw.js", "icon.svg"):
+        assert (dist_dir / req_file).is_file(), f"Missing PWA asset in web/dist/: {req_file}"
+
+    manifest = json.loads((dist_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
+    assert manifest.get("name") == "Rhythm-ASR"
+    assert manifest.get("display") == "standalone"
+    assert isinstance(manifest.get("icons"), list) and len(manifest["icons"]) >= 1
+
+    sw_txt = (dist_dir / "sw.js").read_text(encoding="utf-8")
+    assert '"/api/"' in sw_txt and '"/ws"' in sw_txt and '"/obs"' in sw_txt, "sw.js must never cache /api/, /ws, or /obs"
+
+    total_raw = 0
+    total_gz = 0
+    for p in dist_dir.rglob("*"):
+        if p.is_file():
+            raw = p.read_bytes()
+            total_raw += len(raw)
+            total_gz += len(gzip.compress(raw, compresslevel=9))
+    assert total_raw <= 512_000, f"web/dist/ raw size {total_raw} B exceeds 500 KB LEDGER ceiling"
+    assert total_gz <= 204_800, f"web/dist/ gzip size {total_gz} B exceeds 200 KB Issue #11 budget"
+
+    # Serve real web/dist/ over LocalWebBridge and verify static assets + SPA deep-link routing
+    class _MinAdapter:
+        cfg = gui_config.OverlayConfig()
+        def get_config(self): return self.cfg
+        def get_state_snapshot(self): return {"state": "off", "status": "Standby", "running": False, "config": {}}
+        def get_caption_snapshot(self): return []
+        def get_transcript_entries(self): return []
+        def patch_config(self, updates): return {}
+        def run_action(self, action, params): return {"ok": True}
+        def unload_gpu_models(self): pass
+        def get_vram_mb(self): return 0
+
+    with tempfile.TemporaryDirectory() as td:
+        bridge = web_bridge.LocalWebBridge(
+            _MinAdapter(),
+            host="127.0.0.1",
+            port=0,
+            token_path=Path(td) / "tok.secret",
+            web_dist_dir=dist_dir,
+        )
+        assert bridge.start(timeout=3.0)
+        base = f"http://127.0.0.1:{bridge.bound_port}"
+        try:
+            with urllib.request.urlopen(f"{base}/", timeout=3.0) as r:
+                body = r.read().decode("utf-8")
+                assert r.status == 200 and "<title>Rhythm-ASR</title>" in body
+            with urllib.request.urlopen(f"{base}/manifest.webmanifest", timeout=3.0) as r:
+                assert r.status == 200 and "application/manifest+json" in (r.headers.get("Content-Type") or "")
+            with urllib.request.urlopen(f"{base}/sw.js", timeout=3.0) as r:
+                assert r.status == 200 and b"rhythm-asr-shell" in r.read()
+            with urllib.request.urlopen(f"{base}/settings", timeout=3.0) as r:
+                assert r.status == 200 and "<title>Rhythm-ASR</title>" in r.read().decode("utf-8")
+        finally:
+            bridge.stop(timeout=3.0)
+
+
 def stage_5_audit_stamps() -> None:
     subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "verify_audit_stamps.py")],
@@ -1002,10 +1086,10 @@ def stage_6_privacy_and_deps() -> None:
     for f in forbidden_tracked:
         assert f not in tracked, f"Private runtime file is tracked in Git: {f}"
     for t in tracked:
-        assert not t.startswith(("models/", "transcripts/", "telemetry/", "backups/", ".venv/")), f"Ignored dir tracked: {t}"
+        assert not t.startswith(("models/", "transcripts/", "telemetry/", "backups/", ".venv/", "web/node_modules/", "web/.wrangler/")), f"Ignored dir tracked: {t}"
 
     # Verify .gitignore rules work via git check-ignore
-    for ignored in ("config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "models/test.onnx", ".env"):
+    for ignored in ("config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "models/test.onnx", ".env", "web/node_modules/x.js", "web/.wrangler/state"):
         res = subprocess.run(["git", "check-ignore", "-q", ignored], cwd=REPO_ROOT, check=False)
         assert res.returncode == 0, f"Expected .gitignore to ignore {ignored}"
     res_ex = subprocess.run(["git", "check-ignore", "-q", "config.example.json"], cwd=REPO_ROOT, check=False)

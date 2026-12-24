@@ -1759,6 +1759,37 @@ class SettingsWindow(QWidget):
             self.telemetry_switch,
             subtitle="Logs speaker scores, Pass 2 diffs & latency to telemetry/",
         )
+
+        self.ui_mode_combo = QComboBox()
+        self.ui_mode_combo.addItem("Native GUI (Local)", "native_gui")
+        self.ui_mode_combo.addItem("Local Web (127.0.0.1)", "local_web")
+        self.ui_mode_combo.addItem("Hosted PWA (asr.eudaemon.cloud)", "hosted_pwa")
+        self._compact_combo(self.ui_mode_combo, 220)
+        self.ui_mode_combo.setMinimumWidth(180)
+        self.ui_mode_combo.currentIndexChanged.connect(self._on_captions_changed)
+        as_card.add_row(
+            "Interface Mode",
+            self.ui_mode_combo,
+            subtitle="Native GUI always remains available in system tray",
+        )
+
+        web_btn_wrap = QWidget()
+        wbl = QHBoxLayout(web_btn_wrap)
+        wbl.setContentsMargins(0, 0, 0, 0)
+        wbl.setSpacing(6)
+        self.btn_open_web_ui = QPushButton("Open Web UI")
+        self.btn_open_web_ui.setObjectName("compactPillBtn")
+        self.btn_open_web_ui.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_web_ui.clicked.connect(self.ctrl.open_web_ui)
+        self.btn_copy_web_tok = QPushButton("Copy Token")
+        self.btn_copy_web_tok.setObjectName("compactPillBtn")
+        self.btn_copy_web_tok.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy_web_tok.setToolTip("Copy local Web UI bearer pairing token to clipboard")
+        self.btn_copy_web_tok.clicked.connect(self.ctrl.copy_web_pairing_token)
+        wbl.addWidget(self.btn_open_web_ui)
+        wbl.addWidget(self.btn_copy_web_tok)
+        as_card.add_row("Web / PWA Bridge", web_btn_wrap)
+
         self.audio_sys_disc.body_lay.addWidget(as_card)
         sys_card.add_widget_row(self.audio_sys_disc, pad_x=0, pad_y=0)
         col.addWidget(sys_card)
@@ -2843,6 +2874,9 @@ class SettingsWindow(QWidget):
 
         self.visible_switch.set_checked_instant(bool(cfg.visible))
         self.autostart_switch.set_checked_instant(bool(cfg.autostart_live))
+        idx_um = self.ui_mode_combo.findData(cfg.ui_mode)
+        if idx_um >= 0:
+            self.ui_mode_combo.setCurrentIndex(idx_um)
         self.auto_stop_switch.set_checked_instant(bool(cfg.auto_stop_idle_enabled))
         self.auto_stop_min_spin.setValue(int(cfg.auto_stop_idle_min))
         self.auto_stop_min_spin.setEnabled(bool(cfg.auto_stop_idle_enabled))
@@ -3010,6 +3044,7 @@ class SettingsWindow(QWidget):
         self.standby_remind_s_spin.setEnabled(cfg.standby_audio_remind_enabled)
         self.standby_cooldown_spin.setEnabled(cfg.standby_audio_remind_enabled)
         cfg.telemetry_enabled = self.telemetry_switch.isChecked()
+        cfg.ui_mode = str(self.ui_mode_combo.currentData() or "native_gui")
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
         prov_short = "NVIDIA CUDA" if cfg.provider == "cuda" else "CPU"
         auto_short = " · Auto-start" if cfg.autostart_live else ""
