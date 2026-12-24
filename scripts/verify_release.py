@@ -494,8 +494,8 @@ def stage_4_unit_regressions() -> None:
     _test_web_bridge_v2_wave0()
 
     # 9. v2 Frontend PWA static bundle & Optional Local GUI parity (#11)
-    assert '"Open Web UI..."' in overlay_src and '"Copy Web Pairing Token"' in overlay_src
-    assert '"Settings..."' in overlay_src, "Optional Local GUI mandate: native Settings... tray item must remain present"
+    assert '"Open Web UI"' in overlay_src and '"More Tools"' in overlay_src and '"Copy pairing key"' in overlay_src and '"Restart Rhythm-ASR"' in overlay_src
+    assert '"Desktop Settings..."' in overlay_src, "Optional Local GUI mandate: native Desktop Settings... tray item must remain present"
     _test_pwa_static_bundle()
 
     print(

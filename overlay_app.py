@@ -20,6 +20,7 @@ import ctypes
 import gc
 import logging
 import math
+import subprocess
 import sys
 import threading
 import time
@@ -1915,6 +1916,8 @@ class OverlayApp(QObject):
         self._save_dialog: SaveTranscriptDialog | None = None
         self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
         self._pair_dialog: PairApprovalDialog | None = None
+        self._tools_menu: QMenu | None = None
+        self._restart_requested: bool = False
         self.last_saved_transcript_path: Path | None = None
         self.last_state: str = "loading"
         self.last_status: str = "Starting..."
@@ -1961,37 +1964,49 @@ class OverlayApp(QObject):
 
     def _build_tray_menu(self) -> None:
         menu = QMenu()
-        hdr = menu.addAction("Rhythm-ASR")
-        hdr.setEnabled(False)
+        menu.addAction("Open Web UI", self.open_web_ui)
+        menu.addAction("Desktop Settings...", self.show_settings)
         menu.addSeparator()
+
         self.act_toggle = menu.addAction("Pause captions (Ctrl+Alt+S)", self.toggle_live)
-        self.act_unload_gpu = menu.addAction("Unload GPU models", self.unload_gpu_models)
-        self.act_unload_gpu.setEnabled(False)
-        self.act_logging = menu.addAction("Stop logging", self.toggle_logging)
-        self.act_save_as = menu.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
-        self.act_analyze = menu.addAction(
-            "Analyze / Summarize transcript...",
-            lambda: self.open_transcript_analyzer("tray"),
-        )
-        menu.addSeparator()
         self.act_visible = QAction("Show overlay (Ctrl+Alt+H)", menu, checkable=True)
         self.act_visible.setChecked(self.cfg.visible)
         self.act_visible.triggered.connect(lambda checked: self.set_visible(checked))
         menu.addAction(self.act_visible)
-        self.act_lock = QAction("Lock click-through (Ctrl+Alt+L)", menu, checkable=True)
+        menu.addSeparator()
+
+        tools = QMenu("More Tools", menu)
+        self._tools_menu = tools
+        self.act_logging = tools.addAction("Stop logging", self.toggle_logging)
+        self.act_save_as = tools.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
+        tools.addAction("Copy recent transcript (Ctrl+Alt+C)", self.copy_recent_transcript)
+        self.act_analyze = tools.addAction(
+            "Analyze transcript...",
+            lambda: self.open_transcript_analyzer("tray"),
+        )
+        tools.addSeparator()
+        self.act_lock = QAction("Lock click-through (Ctrl+Alt+L)", tools, checkable=True)
         self.act_lock.setChecked(self.cfg.locked)
         self.act_lock.triggered.connect(lambda checked: self.set_locked(checked))
-        menu.addAction(self.act_lock)
-        menu.addAction("Locate box (5s)", self.locate_box)
-        menu.addAction("Copy recent transcript (Ctrl+Alt+C)", self.copy_recent_transcript)
-        menu.addAction("Reset session speakers", self.reset_speakers)
-        menu.addAction("Snap to bottom center", self.overlay.snap_bottom_center)
+        tools.addAction(self.act_lock)
+        tools.addAction("Locate box (5s)", self.locate_box)
+        tools.addAction("Snap to bottom center", self.overlay.snap_bottom_center)
+        tools.addSeparator()
+        tools.addAction("Reset session speakers", self.reset_speakers)
+        self.act_unload_gpu = tools.addAction("Unload GPU models", self.unload_gpu_models)
+        self.act_unload_gpu.setEnabled(False)
+        tools.addAction("Copy pairing key", self.copy_web_pairing_token)
+        menu.addMenu(tools)
+
         menu.addSeparator()
-        menu.addAction("Open Web UI...", self.open_web_ui)
-        menu.addAction("Copy Web Pairing Token", self.copy_web_pairing_token)
-        menu.addAction("Settings...", self.show_settings)
+        menu.addAction("Restart Rhythm-ASR", self.restart_app)
         menu.addAction("Quit", self.qapp.quit)
         self.tray.setContextMenu(menu)
+
+    def restart_app(self) -> None:
+        """Cleanly shut down audio/GPU/bridge/mutex and relaunch a fresh Rhythm-ASR process."""
+        self._restart_requested = True
+        self.qapp.quit()
 
     def _serialize_caption_lines(self) -> list[dict]:
         out: list[dict] = []
@@ -2245,6 +2260,8 @@ class OverlayApp(QObject):
                 self._pair_dialog = None
         if self.tray.contextMenu() is not None:
             self.tray.contextMenu().setStyleSheet(qss)
+        if self._tools_menu is not None:
+            self._tools_menu.setStyleSheet(qss)
         if persist:
             save_config(self.cfg)
             self._publish_config()
@@ -3016,7 +3033,35 @@ def main() -> int:
     ctrl = OverlayApp(qapp)
     server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.open_preferred_ui()))
     ctrl.start(open_settings=args.settings)
-    return qapp.exec()
+    rc = qapp.exec()
+    server.close()
+    QLocalServer.removeServer(INSTANCE_KEY)
+    if sys.platform == "win32" and _INSTANCE_MUTEX:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(_INSTANCE_MUTEX)
+        except Exception:
+            pass
+        _INSTANCE_MUTEX = None
+    if ctrl._restart_requested:
+        relaunch_argv = [sys.executable, str(Path(__file__).resolve())]
+        if args.settings:
+            relaunch_argv.append("--settings")
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        try:
+            subprocess.Popen(
+                relaunch_argv,
+                cwd=str(APP_DIR),
+                close_fds=True,
+                creationflags=creationflags,
+            )
+        except Exception as exc:
+            logger.error("Failed to relaunch Rhythm-ASR: %s", exc)
+    return rc
 
 
 if __name__ == "__main__":
