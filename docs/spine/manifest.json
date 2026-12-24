@@ -2,24 +2,24 @@
   "schemaVersion": 1,
   "authority": "git-main-canonical",
   "generatedBy": "scripts/sync_spine_manifest.py",
-  "generatedAt": "2026-12-24T04:15:32Z",
+  "generatedAt": "2026-12-24T05:10:02Z",
   "documents": [
     {
       "doc_id": "LEDGER",
       "path": "docs/spine/LEDGER.md",
-      "version": "v1.6",
+      "version": "v1.7",
       "updated": "2026-12-24",
-      "sha256": "59a54d754cc5fd5835f5ab016469fd748a5c8765b19ae3b681d7ce839c5c34e9",
-      "lineCount": 73,
+      "sha256": "7b93a501d5980eb9c83211b5c0806a4ace9cbde41bc1e01a3f059e8b3505772e",
+      "lineCount": 74,
       "hasCanonicalStamp": true,
       "emDashCount": 0
     },
     {
       "doc_id": "INV-CORE",
       "path": "docs/spine/INV-CORE.md",
-      "version": "v1.0",
-      "updated": "2026-12-23",
-      "sha256": "6ffe846e136676c831dfb6bfc74bf18087e0e3e77d54490a5e00f51963565a58",
+      "version": "v1.1",
+      "updated": "2026-12-24",
+      "sha256": "03b247ced00118d12ca5f778a2365a3bec45fab521d5b60f9f3c4a9726f626cb",
       "lineCount": 96,
       "hasCanonicalStamp": true,
       "emDashCount": 0
@@ -27,9 +27,9 @@
     {
       "doc_id": "CONTRACTS",
       "path": "docs/spine/CONTRACTS.md",
-      "version": "v1.4",
+      "version": "v1.5",
       "updated": "2026-12-24",
-      "sha256": "fe250242694d4eb20b5569eda6abbf089b326b7f07ffefd3f3be0deb522c7985",
+      "sha256": "2fee289ea9e4839b7b138a0ab8e01a6494089bbfe8c4a1db0933288d795cd329",
       "lineCount": 80,
       "hasCanonicalStamp": true,
       "emDashCount": 0

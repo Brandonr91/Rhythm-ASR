@@ -70,7 +70,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
         "docs/*.jsonl", ".github/*.md", ".github/ISSUE_TEMPLATE/*.yml", ".github/workflows/*.yml",
         "vocab_packs/*.vocab",
         "web/package.json", "web/tsconfig.json", "web/vite.config.ts", "web/wrangler.jsonc",
-        "web/index.html", "web/public/manifest.webmanifest", "web/public/sw.js", "web/public/icon.svg",
+        "web/*.html", "web/public/manifest.webmanifest", "web/public/sw.js", "web/public/icon.svg",
         "web/src/*.ts", "web/src/*.tsx", "web/src/*.css",
         "web/src/lib/*.ts", "web/src/lib/*.tsx", "web/src/components/*.tsx",
     ]
@@ -493,15 +493,18 @@ def stage_4_unit_regressions() -> None:
     # 8. v2 Wave 0 local HTTP + WebSocket bridge live loopback integration suite (#10)
     _test_web_bridge_v2_wave0()
 
-    # 9. v2 Frontend PWA static bundle & Optional Local GUI parity (#11)
-    assert '"Open Web UI"' in overlay_src and '"More Tools"' in overlay_src and '"Copy pairing key"' in overlay_src and '"Restart Rhythm-ASR"' in overlay_src
+    # 9. v2 Frontend PWA static bundle, OBS /obs Browser Source (#7) & Optional Local GUI parity (#11)
+    assert '"Open Web UI"' in overlay_src and '"More Tools"' in overlay_src and '"Copy pairing key"' in overlay_src and '"Copy OBS URL"' in overlay_src and '"Restart Rhythm-ASR"' in overlay_src
+    assert '"Copy OBS URL"' in settings_src, "Native Desktop Settings must expose 1-click Copy OBS URL button"
+    assert '"speaker_label":' in overlay_src and '"speaker_color":' in overlay_src, "_serialize_caption_lines must expose speaker_label and speaker_color for /obs overrides"
+    assert "def build_obs_url(" in overlay_src and "def copy_obs_url(" in overlay_src
     assert '"Desktop Settings..."' in overlay_src, "Optional Local GUI mandate: native Desktop Settings... tray item must remain present"
     _test_pwa_static_bundle()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
-        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11)"
+        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7)"
     )
 
 
@@ -1242,16 +1245,22 @@ def _test_pwa_static_bundle() -> None:
 
     dist_dir = REPO_ROOT / "web" / "dist"
     assert dist_dir.is_dir(), "web/dist/ missing; run `npm run build` inside web/"
-    for req_file in ("index.html", "manifest.webmanifest", "sw.js", "icon.svg"):
-        assert (dist_dir / req_file).is_file(), f"Missing PWA asset in web/dist/: {req_file}"
+    for req_file in ("index.html", "obs.html", "manifest.webmanifest", "sw.js", "icon.svg"):
+        assert (dist_dir / req_file).is_file(), f"Missing PWA/OBS asset in web/dist/: {req_file}"
+
+    obs_html_txt = (dist_dir / "obs.html").read_text(encoding="utf-8")
+    assert 'id="rhythm-obs-root"' in obs_html_txt and 'data-api-version="1"' in obs_html_txt
+    assert "\u2014" not in obs_html_txt, "Em dash forbidden in obs.html"
 
     manifest = json.loads((dist_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
     assert manifest.get("name") == "Rhythm-ASR"
-    # Verify consumer pairing copy contains zero developer token-file jargon
-    for js_file in (dist_dir / "assets").glob("*.js"):
-        js_txt = js_file.read_text(encoding="utf-8")
-        assert "bridge_token.secret" not in js_txt, f"Developer jargon leaked in {js_file.name}"
-        assert "256-bit bearer token" not in js_txt, f"Developer jargon leaked in {js_file.name}"
+    # Verify consumer pairing & OBS copy contains zero developer token-file jargon or em dashes
+    for asset_file in (dist_dir / "assets").iterdir():
+        if asset_file.suffix in (".js", ".css"):
+            asset_txt = asset_file.read_text(encoding="utf-8")
+            assert "bridge_token.secret" not in asset_txt, f"Developer jargon leaked in {asset_file.name}"
+            assert "256-bit bearer token" not in asset_txt, f"Developer jargon leaked in {asset_file.name}"
+            assert "\u2014" not in asset_txt, f"Em dash leaked in {asset_file.name}"
     assert manifest.get("display") == "standalone"
     assert isinstance(manifest.get("icons"), list) and len(manifest["icons"]) >= 1
 
@@ -1300,6 +1309,11 @@ def _test_pwa_static_bundle() -> None:
                 assert r.status == 200 and b"rhythm-asr-shell" in r.read()
             with urllib.request.urlopen(f"{base}/settings", timeout=3.0) as r:
                 assert r.status == 200 and "<title>Rhythm-ASR</title>" in r.read().decode("utf-8")
+            for obs_route in ("/obs", "/obs/"):
+                with urllib.request.urlopen(f"{base}{obs_route}", timeout=3.0) as r:
+                    obs_body = r.read().decode("utf-8")
+                    assert r.status == 200, f"Expected 200 on {obs_route}, got {r.status}"
+                    assert "Rhythm-ASR OBS Browser Source" in obs_body and "rhythm-obs-root" in obs_body
         finally:
             bridge.stop(timeout=3.0)
 

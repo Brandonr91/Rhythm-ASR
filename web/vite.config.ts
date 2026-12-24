@@ -10,6 +10,12 @@ export default defineConfig({
     sourcemap: false,
     target: "es2022",
     cssMinify: true,
+    rollupOptions: {
+      input: {
+        main: "index.html",
+        obs: "obs.html",
+      },
+    },
   },
   server: {
     host: "127.0.0.1",

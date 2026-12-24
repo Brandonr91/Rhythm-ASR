@@ -1,6 +1,6 @@
 # Rhythm-ASR Operating Invariants & Templates
 
-**Canonical Stamp:** `doc_id=INV-CORE | version=v1.0 | updated=2026-12-23 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=INV-CORE | version=v1.1 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Agents MUST load `[GLOBAL]` plus ONLY the scope tag(s) matching the active GitHub Issue (`[AUDIO-ASR]`, `[SPEAKER-ID]`, `[VOCAB-TEXT]`, `[UI-PARITY]`, `[RELEASE]`). Always read `docs/spine/LEDGER.md` first for live baselines, metering ceilings, and Gate A/B/C rules.*
 
@@ -33,7 +33,7 @@
 
 * **Fixed-Shape GPU Embedding Stability:** `ReDimNet2-B6` runs fixed `6.0 s` input on CUDA (`~18.5 to 21 ms` flat, `0 ms` drift) with SHA-256 verification on download (`download_pro_models.py`).
 * **Anti-Fragmentation Guards:** Preserve Silero VAD v5 + pyannote-segmentation-3.0 overlap masking (`> 25%` skipped), `threshold - 0.05` new-speaker deadband, 2-hit phantom guard, and `MAX_EXEMPLARS = 8` farthest-first diversity pruning.
-* **Multi-Hour LRU Stale-Guest Recycling:** Support `2..25` session speakers (16-color OLED-safe palette) and recycle only unnamed guest slots idle `>= 600 s` using monotonic guest IDs; NEVER evict saved voiceprints, user-named speakers, or active speakers.
+* **Multi-Hour LRU Stale-Guest Recycling:** Support `2..50` session speakers (16-color OLED-safe palette) with tiered unnamed-guest recycling (brief `1-2`-turn unnamed glitches idle `>= 900 s` evict first; established `3+`-turn unnamed guests retain `>= 3600 s`) using monotonic guest IDs; NEVER evict saved voiceprints, user-named speakers, or active speakers.
 * **Offline Audit Safety:** `audit_voiceprints.py` stays read-only by default; all mutations require `--apply` and create a timestamped backup first.
 
 ---

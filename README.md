@@ -55,19 +55,28 @@ flowchart LR
 * **Default GPU Speaker Model:** **ReDimNet2-B6** (`192-D`, fixed `6.0 s` waveform input on CUDA at `~18.5 to 21 ms` flat with zero cuDNN shape-eviction stalls), plus selectable **WeSpeaker ResNet293-LM** (`256-D`, CUDA) and **CAM++** (CPU, 0 VRAM).
 * **Overlap-Aware Turn Slicing:** Streaming **Silero VAD v5** (CPU) and **pyannote-segmentation-3.0** (`5.7 MB` CPU ONNX, 0 VRAM) with `p >= 0.70` confidence-gated single-speaker extraction and overlap masking (`> 25%` simultaneous crosstalk skipped).
 * **Anti-Fragmentation & Multi-Hour Scaling:**
-  * Supports up to **25 concurrent session speakers** with a **16-color OLED-safe palette**, quality-weighted multi-exemplar memory (`MAX_EXEMPLARS=8` with farthest-first diversity pruning), and Pass 2 full-utterance speaker verification.
+  * Supports up to **50 concurrent session speakers** with a **16-color OLED-safe palette**, quality-weighted multi-exemplar memory (`MAX_EXEMPLARS=8` with farthest-first diversity pruning), and Pass 2 full-utterance speaker verification.
   * `threshold - 0.05` new-speaker deadband + 2-hit phantom-speaker guard prevent expressive voice dips from spawning ghost speakers.
-  * Automatic duplicate/orphan speaker merging, similarity-ranked 1-click manual speaker merge, model-scoped persistent `voiceprints.json`, and **LRU stale-guest recycling** (recycles unnamed guest slots idle `>= 10 min` using monotonic session IDs while strictly protecting saved, user-named, and active speakers).
+  * Automatic duplicate/orphan speaker merging, similarity-ranked 1-click manual speaker merge (including all saved voiceprints and `>= 50%` suggested merge cards with persistent Ignore), model-scoped persistent `voiceprints.json`, and **tiered LRU stale-guest recycling** (recycles brief `1-2`-turn unnamed glitches after `15 min` and established `3+`-turn unnamed guests after `60 min` using monotonic session IDs while permanently protecting saved and user-named speakers).
 
 ### 4. High-DPI Click-Through Overlay & 4-Screen iOS-Styled Settings UI (`overlay_app.py`, `settings_window.py`, `ui_theme.py`, `ios_widgets.py`)
 * **Broadcast-Grade Transparent Overlay:** Frameless, click-through transparent overlay with cached vector-outlined + Gaussian-shadow pixmap rendering, pixel-snapped smooth roll-up (`160 ms`) or pop-on flow, completed-turn `custom_vocab` caching in `CaptionBuffer`, and a zero-leak module-level Win32 `HotkeyFilter`.
 * **4-Screen iOS Redesign (`Dark` / `OLED` / `Light` Themes):**
   * **Look Tab:** Visual presets, typography, outline/shadow disclosure card, background pill/block opacity, caption flow, and overlay sizing.
   * **Captions & Audio Tab:** 7 `Role · Model (Lang)` presets, latency/lookahead/WASAPI tuning, AGC, Pass 2 refiner & precision selector, text formatting toggles, live `custom_vocab` (`heard => Replacement`) editor, and collapsible **Audio Device & Startup** card (device, CUDA/CPU provider, auto-start, opt-in diagnostic telemetry).
-  * **Transcript Tab:** Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), `Analyze...`, speaker rename/merge/voiceprint controls, collapsible **Speaker Detection** card (`ReDimNet2-B6` / Match threshold / Max Speakers `2..25`), and a debounced non-destructive **Live Log** search & speaker filter bar.
+  * **Transcript Tab:** Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), `Analyze...`, speaker rename/merge/voiceprint controls, collapsible **Speaker Detection** card (`ReDimNet2-B6` / Match threshold / Max Speakers `2..50`), and a debounced non-destructive **Live Log** search & speaker filter bar.
   * **Transcript Analyzer Dialog:** Non-blocking end-of-recording intelligence panel (detailed below).
 
-### 5. End-of-Recording Transcript Analyzer & X Spaces Workflow Pack (`transcript_analyzer.py`, `settings_window.py`)
+### 5. Web / PWA Companion & OBS Studio Transparent Browser Source (`/obs`) (`web_bridge.py`, `web/`)
+* **100% Local Bridge + Optional Hosted PWA:** Pure-stdlib `asyncio` HTTP/1.1 + RFC 6455 WebSocket bridge on `127.0.0.1:8765` with per-install bearer authentication and 1-click desktop Allow/Deny pairing (`http://127.0.0.1:8765/` offline or `https://asr.eudaemon.cloud/` installable PWA), while keeping the native PySide6 desktop GUI always accessible from the system tray.
+* **OBS Studio Transparent Browser Source (`/obs`):** Zero-chrome, `rgba(0,0,0,0)` alpha-transparent live closed-captioning overlay for OBS Studio, Twitch, and YouTube streams that mirrors your active Look preset, speaker colors, behind-fill vector outline, drop shadow, `160 ms` roll-up, silence fade-out, and retroactive Pass 2 Cohere/TDT polish:
+  1. Click **Copy OBS URL** in Rhythm-ASR (`Settings -> Web / PWA Bridge`, Web UI `Settings`, or system tray `More Tools -> Copy OBS URL`).
+  2. In OBS Studio, add **Sources -> `+` -> Browser**, paste the copied URL into **URL**, and set **Width** to `1200` and **Height** to `240` (no custom CSS required; `#token=` stays in the local URL fragment and is stripped automatically after pairing).
+  3. *(Optional)* Add query overrides before `#token=` to customize OBS independently of your desktop overlay, for example:
+     `http://127.0.0.1:8765/obs?lines=2&size=36&align=center&speakers=1&bg=none#token=...`
+     Supported query overrides: `lines` (`1..12`), `size` (`12..120`), `align` (`left` | `center` | `right`), `speakers` (`1` | `0`), `colors` (`1` | `0`), `bg` (`none` | `line` | `block`), `bg_opacity` (`0..100`), `outline` (`0..12`), `shadow` (`0..30`), `fade` (`0..2000`), `rollup` (`1` | `0`), `uppercase` (`1` | `0`), `font` (font family name).
+
+### 6. End-of-Recording Transcript Analyzer & X Spaces Workflow Pack (`transcript_analyzer.py`, `settings_window.py`)
 * **Multi-Backend Local & Custom LLM Support:** Zero-dependency HTTP/SSE streaming client for **Ollama** (e.g., `qwen3.5:9b` with `keep_alive: 0` instant VRAM release and optional `Fast (No Think)` mode), **LM Studio**, and custom OpenAI-compatible endpoints (environment-variable-only API keys; raw secrets are never saved to `config.json`).
 * **10 A-La-Carte Toggle-able Modules (None Locked):**
   1. `Full Document Summary`
@@ -227,6 +236,8 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `transcript_analyzer.py` | Zero-dep toggle-able local LLM & `$0` stats analyzer (Ollama / LM Studio / OpenAI-compat), vocab hint extractor, recent transcript scanner, map-reduce engine |
 | `gui_config.py` | Persistent `config.json` dataclass, 7 `MODEL_PRESETS`, `LEGACY_PRESET_ALIASES`, 6 `LOOK_PRESETS`, Analyzer & telemetry settings |
 | `ui_theme.py` / `ios_widgets.py` | Dark / OLED / Light QSS themes, custom PySide6 switches, collapsible disclosure cards, segmented controls, and vector quick-action tiles |
+| `web_bridge.py` / `web/` | Pure-stdlib `asyncio` HTTP + RFC 6455 WebSocket loopback bridge (`127.0.0.1:8765`), 1-click pairing, local Ollama proxy, Vite/React 19 PWA (`web/dist/`), and transparent OBS Browser Source (`/obs`) |
+| `vocab_packs/*.vocab` | 6 audited toggle-able community vocabulary packs (`tech_ai`, `finance_macro`, `yeshivish_torah`, `yiddish_conversational`, `medical_clinical`, `legal_litigation`) |
 | `telemetry.py` | Opt-in, non-blocking background JSONL diagnostic telemetry logger (64-bit Win32 RSS + `gc_objects` + `nvidia-smi` VRAM; zero allocation when OFF) |
 | `analyze_telemetry.py` | `$0` local scorecard CLI for `telemetry/*.jsonl` latency, speaker cosine histograms, Pass 2 diffs, and steady-state RAM/VRAM drift |
 | `cuda_env.py` / `verify_cuda.py` | Windows `.venv` CUDA 12 / cuDNN 9 DLL bootstrap, tuned `CUDAExecutionProvider` options, and GPU verification script |

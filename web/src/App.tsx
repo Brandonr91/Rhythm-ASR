@@ -9,7 +9,9 @@ import { VirtualLog } from "./components/VirtualLog";
 import {
   BridgeApiError,
   BridgeClient,
+  buildObsBrowserSourceUrl,
   consumeUrlPairHash,
+  copyTextToClipboard,
   createManagedWebSocket,
   getDefaultBridgeUrl,
   getInitialUrlPairHash,
@@ -430,6 +432,16 @@ export function App(): React.ReactElement {
     notify("Disconnected from Rhythm-ASR.");
   };
 
+  const handleCopyObsUrl = useCallback(async () => {
+    const url = buildObsBrowserSourceUrl(bridgeUrl, token);
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      notify("Copied OBS Browser Source URL (recommended size: 1200 x 240).");
+    } else {
+      notify("Could not access clipboard. Use Copy OBS URL from the Rhythm-ASR tray menu.");
+    }
+  }, [bridgeUrl, notify, token]);
+
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
 
   const captionView = useMemo(() => {
@@ -751,6 +763,7 @@ export function App(): React.ReactElement {
                 bridgeUrl={bridgeUrl}
                 onPatchConfig={(p) => void handlePatchConfig(p)}
                 onAction={handleAction}
+                onCopyObsUrl={() => void handleCopyObsUrl()}
                 onOpenWizard={() => setShowWizard(true)}
                 onDisconnect={handleDisconnect}
               />

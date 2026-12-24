@@ -10,6 +10,7 @@ interface SettingsTabProps {
   bridgeUrl: string;
   onPatchConfig: (patch: Partial<OverlayConfig>) => void;
   onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
+  onCopyObsUrl: () => void;
   onOpenWizard: () => void;
   onDisconnect: () => void;
 }
@@ -23,6 +24,7 @@ export function SettingsTab({
   bridgeUrl,
   onPatchConfig,
   onAction,
+  onCopyObsUrl,
   onOpenWizard,
   onDisconnect,
 }: SettingsTabProps): React.ReactElement {
@@ -84,10 +86,13 @@ export function SettingsTab({
           <div className="setting-meta">
             <span className="setting-label">Connected bridge</span>
             <span className="setting-sub">
-              <code>{bridgeUrl}</code> | OBS Browser Source: <code>{bridgeUrl}/obs</code>
+              <code>{bridgeUrl}</code> | OBS Browser Source: <code>{bridgeUrl}/obs</code> (1200 x 240)
             </span>
           </div>
           <div className="setting-ctrl">
+            <button className="btn" type="button" onClick={onCopyObsUrl}>
+              Copy OBS URL
+            </button>
             <button className="btn" type="button" onClick={onOpenWizard}>
               Setup wizard
             </button>

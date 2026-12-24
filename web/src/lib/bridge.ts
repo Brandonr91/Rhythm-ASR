@@ -32,44 +32,101 @@ export function normalizeBridgeUrl(raw: string): string {
   }
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota / sandboxed CEF errors
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore sandboxed CEF errors
+  }
+}
+
 export function getDefaultBridgeUrl(): string {
   // When served directly by the local Python bridge (any loopback port in production build),
   // prefer the live loopback origin over any stale localStorage port.
   if (isLocalLoopbackHost(window.location.hostname) && !import.meta.env.DEV) {
     return window.location.origin;
   }
-  const saved = window.localStorage.getItem(STORAGE_BRIDGE_URL);
+  const saved = safeStorageGet(STORAGE_BRIDGE_URL);
   if (saved) return normalizeBridgeUrl(saved);
   return "http://127.0.0.1:8765";
 }
 
 export function saveBridgeUrl(url: string): string {
   const norm = normalizeBridgeUrl(url);
-  window.localStorage.setItem(STORAGE_BRIDGE_URL, norm);
+  safeStorageSet(STORAGE_BRIDGE_URL, norm);
   return norm;
 }
 
 export function getStoredToken(bridgeUrl: string): string {
   const key = STORAGE_TOKEN_PREFIX + normalizeBridgeUrl(bridgeUrl);
-  return (window.localStorage.getItem(key) || "").trim();
+  return (safeStorageGet(key) || "").trim();
 }
 
 export function saveStoredToken(bridgeUrl: string, token: string): void {
   const key = STORAGE_TOKEN_PREFIX + normalizeBridgeUrl(bridgeUrl);
   const clean = token.trim();
   if (clean) {
-    window.localStorage.setItem(key, clean);
+    safeStorageSet(key, clean);
   } else {
-    window.localStorage.removeItem(key);
+    safeStorageRemove(key);
   }
 }
 
 export function isWizardDone(): boolean {
-  return window.localStorage.getItem(STORAGE_WIZARD_DONE) === "1";
+  return safeStorageGet(STORAGE_WIZARD_DONE) === "1";
 }
 
 export function markWizardDone(): void {
-  window.localStorage.setItem(STORAGE_WIZARD_DONE, "1");
+  safeStorageSet(STORAGE_WIZARD_DONE, "1");
+}
+
+export function buildObsBrowserSourceUrl(bridgeUrl: string, token: string): string {
+  const norm = normalizeBridgeUrl(bridgeUrl);
+  const cleanTok = token.trim();
+  if (!cleanTok) return `${norm}/obs`;
+  return `${norm}/obs#token=${encodeURIComponent(cleanTok)}`;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "true");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 let _initialPairCache: { token: string; bridgeUrl?: string } | null | undefined;

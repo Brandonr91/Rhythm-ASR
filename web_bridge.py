@@ -1286,7 +1286,7 @@ class LocalWebBridge:
             await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
             return
 
-        if path == "/obs":
+        if path in ("/obs", "/obs/"):
             dist = self.web_dist_dir
             if dist.is_dir():
                 root_resolved = dist.resolve()

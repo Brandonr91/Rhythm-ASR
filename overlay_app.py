@@ -1995,6 +1995,7 @@ class OverlayApp(QObject):
         tools.addAction("Reset session speakers", self.reset_speakers)
         self.act_unload_gpu = tools.addAction("Unload GPU models", self.unload_gpu_models)
         self.act_unload_gpu.setEnabled(False)
+        tools.addAction("Copy OBS URL", self.copy_obs_url)
         tools.addAction("Copy pairing key", self.copy_web_pairing_token)
         menu.addMenu(tools)
 
@@ -2012,13 +2013,17 @@ class OverlayApp(QObject):
         out: list[dict] = []
         use_colors = bool(self.cfg.speaker_colors_enabled)
         for dl in self._logical_caption_lines:
-            color = _qt_argb_to_css_hex(speaker_color(dl.speaker_id)) if (use_colors and dl.speaker_id) else ""
+            sid = dl.speaker_id
+            raw_sp_color = _qt_argb_to_css_hex(speaker_color(sid)) if sid else ""
+            sp_label = self.diarizer.display_name(sid) if sid else ""
             out.append(
                 {
                     "text": dl.text,
-                    "speaker_id": dl.speaker_id,
+                    "speaker_id": sid,
+                    "speaker_label": sp_label,
                     "speaker_prefix": dl.speaker_prefix,
-                    "color": color,
+                    "color": raw_sp_color if use_colors else "",
+                    "speaker_color": raw_sp_color,
                 }
             )
         return out
@@ -2143,13 +2148,16 @@ class OverlayApp(QObject):
         else:
             self._sync_standby_watchdog(clear_cooldown=True)
 
-    def build_web_ui_url(self, *, mode: str | None = None, include_pair_hash: bool = True) -> str:
+    def _local_bridge_origin(self) -> str:
         port = self.web_bridge.bound_port or int(self.cfg.web_bridge_port)
         host = (self.cfg.web_bridge_host or "127.0.0.1").strip()
         local_host = "127.0.0.1" if host in ("", "127.0.0.1", "localhost", "0.0.0.0", "::", "::1") else host
         if ":" in local_host and not local_host.startswith("["):
             local_host = f"[{local_host}]"
-        local_origin = f"http://{local_host}:{port}"
+        return f"http://{local_host}:{port}"
+
+    def build_web_ui_url(self, *, mode: str | None = None, include_pair_hash: bool = True) -> str:
+        local_origin = self._local_bridge_origin()
         target_mode = (mode or self.cfg.ui_mode or "local_web").strip()
         if target_mode == "hosted_pwa" and DEFAULT_HOSTED_ORIGINS:
             base = DEFAULT_HOSTED_ORIGINS[0].rstrip("/")
@@ -2165,6 +2173,28 @@ class OverlayApp(QObject):
         if not include_pair_hash:
             return f"{local_origin}/"
         return f"{local_origin}/#pair={quote(self.web_bridge.token, safe='')}"
+
+    def build_obs_url(self, *, include_token_hash: bool = True) -> str:
+        local_origin = self._local_bridge_origin()
+        if not include_token_hash:
+            return f"{local_origin}/obs"
+        return f"{local_origin}/obs#token={quote(self.web_bridge.token, safe='')}"
+
+    def copy_obs_url(self) -> None:
+        """Start local bridge if needed and copy the transparent OBS Browser Source URL to clipboard."""
+        if not self.web_bridge.running and not self.web_bridge.start():
+            err = self.web_bridge.start_error or "port unavailable"
+            self._notify_tray(
+                f"Could not start local Web UI bridge ({err}).",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3500,
+            )
+            return
+        self.qapp.clipboard().setText(self.build_obs_url(include_token_hash=True))
+        self._notify_tray(
+            "Copied OBS Browser Source URL (recommended size: 1200 x 240).",
+            ms=3000,
+        )
 
     def open_web_ui(self, *, mode: str | None = None) -> bool:
         """Open Local Web or Hosted PWA in the default browser with 1-click hash pairing."""

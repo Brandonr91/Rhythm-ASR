@@ -115,8 +115,10 @@ export interface OverlayConfig {
 export interface CaptionLine {
   text: string;
   speaker_id: string;
+  speaker_label?: string;
   speaker_prefix: string;
   color: string;
+  speaker_color?: string;
 }
 
 export interface MergeCandidate {
