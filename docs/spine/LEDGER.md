@@ -1,6 +1,6 @@
 # Rhythm-ASR Master Schema Ledger
 
-**Canonical Stamp:** `doc_id=LEDGER | version=v1.1 | updated=2026-12-23 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=LEDGER | version=v1.2 | updated=2026-12-23 | authority=git-main-canonical`
 
 **Canonical Source-of-Truth Policy (Git-Native Canonical Spine + GitHub Issues):**
 `docs/spine/` on `main` (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json`) is the sole active write layer for enforceable engineering rules, baselines, performance ceilings, and interface contracts. GitHub Issues on `Brandonr91/Rhythm-ASR` is the sole task and roadmap tracker (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2; never use Linear `RHY` for Rhythm-ASR). Self-hosted Hindsight (`laptop_hindsight`, bank `rhythm-asr-memory`) serves strictly as optional, non-blocking derived memory for 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas; on any conflict, Git `docs/spine/` and live repo code always win.
@@ -16,9 +16,9 @@
 
 | ID | Document / Schema | Path | Scope Tag | Version | Last Updated | Status |
 |---|---|---|---|---|---|---|
-| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.1` | `2026-12-23` | Active |
+| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.2` | `2026-12-23` | Active |
 | `INV-CORE` | Operating Invariants & Issue/Closeout Templates | `docs/spine/INV-CORE.md` | `[GLOBAL]` + Scoped | `v1.0` | `2026-12-23` | Active |
-| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.1` | `2026-12-23` | Active |
+| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.2` | `2026-12-23` | Active |
 | `SCH-STAMP` | Append-Only Audit Stamp JSON Schema | `docs/schemas/audit-stamp.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-REL` | Append-Only Release Ledger JSON Schema | `docs/schemas/release-ledger.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-MODEL` | ONNX Model Manifest JSON Schema | `docs/schemas/model-manifest.schema.json` | `[AUDIO-ASR]` | `v1.0` | `2026-12-23` | Active |
@@ -64,5 +64,6 @@
 
 ## 4. Ledger Version Changelog (Rolling 10-Version Window)
 
+* `2026-12-23 (v1.2):` Implemented `v2 Wave 0` (`#10` pure-stdlib `asyncio` HTTP/1.1 + RFC 6455 WebSocket local control bridge `web_bridge.py` with strict `127.0.0.1:8765` bind, gitignored 256-bit `bridge_token.secret` bearer auth, DNS-rebinding Host + strict Origin/CORS/CSWSH + LNA guards, local Ollama/LM Studio proxy with VRAM-matched model suggestion and streaming WS analyzer, `/obs` transparent hook, safe `web/dist/` static serving, `QtBridgeAdapter` main-thread marshaling in `overlay_app.py`, `82/82` `OverlayConfig` parity, and live loopback integration tests in `verify_release.py`).
 * `2026-12-23 (v1.1):` Implemented `v1.1 Core Polish` batch (`#8` 6 toggle-able community `.vocab` packs + personal last-wins merger + Settings UI import/export, `#1` full-session Live Log search + inline match highlighting + Prev/Next jump + Context/Filter toggle + `Ctrl+F`/`Enter`/`Esc`, `#2` 5-min inactivity auto-stop with optional GPU unload + 15-s 0-VRAM standby WASAPI audio reminder with clickable tray toast), expanded `OverlayConfig` to `77/77` parity, and extended `verify_release.py` Stages 2-4 with deterministic CI tests.
 * `2026-12-23 (v1.0):` Initialized Rhythm-ASR Git-native Governance Kernel (`main @ be321c2`, 3 canonical spine docs + SHA-256 `manifest.json`, Draft 2020-12 JSON schemas, `verify_release.py` 10-stage framework, GitHub Issues `#1`-`#12` organized under `v1.1` / `v2.0` / `v2.1` with native sub-issues `#10`-`#12` under `#3` and `blocked-by` dependencies).

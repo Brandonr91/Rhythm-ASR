@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.1 | updated=2026-12-23 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.2 | updated=2026-12-23 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -15,6 +15,9 @@
   * `vram_mb < 3500` -> `Eco · Low VRAM (EN)` (`provider="cpu"`, `refiner_enabled=False`, `speaker_model="campplus"`)
 * **Non-Destructive Load:** `load_config()` runs `default_config_for_hardware()` ONLY when `config.json` does not exist on disk and NEVER overwrites an existing `config.json`.
 * **Legacy Preset Compatibility:** Renamed presets MUST remain mapped in `LEGACY_PRESET_ALIASES` so older `config.json` files upgrade silently.
+* **v2 Wave 0 Local Bridge Config (`v1.2`, Issue `#10`):**
+  * `ui_mode: str = "native_gui"` (`native_gui` | `local_web` | `hosted_pwa`; Local GUI always remains available).
+  * `web_bridge_enabled: bool = True`, `web_bridge_host: str = "127.0.0.1"`, `web_bridge_port: int = 8765` (`1024..65535`), `web_bridge_allowed_origins: list[str] = []` (strict `scheme://host[:port]` only; wildcards `*` are rejected by `normalize_bridge_origins()`).
 * **Community Vocab Packs & Idle Watchdog Defaults (`v1.1`):**
   * `enabled_vocab_packs: list[str] = []` (ordered pack IDs matching `vocab_packs/<id>.vocab`; personal `custom_vocab` always overrides packs via last-wins compilation).
   * `auto_stop_idle_enabled: bool = True`, `auto_stop_idle_min: int = 5` (`1..60`), `auto_stop_unload_gpu: bool = True`.
@@ -54,14 +57,20 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 
 ---
 
-## 5. v2 Local Web/PWA Bridge Contract (Issue `#3` & `#7`, Planned)
-* **Bind & Auth:** Default bind `127.0.0.1:8765` (configurable; optional explicit Tailscale/LAN opt-in). Random 256-bit bearer token generated on first launch; strict origin allowlist (local `http://127.0.0.1:8765` + configured hosted PWA origin, never `*`); responds to Chrome/Edge Local Network Access (`Access-Control-Allow-Private-Network: true`).
-* **Required Handshake (`GET /api/health`, unauthenticated metadata only):**
+## 5. v2 Local Web/PWA Bridge Contract (`web_bridge.py`, Issue `#10`, Wave 0 Active)
+* **Zero-Dependency Runtime:** Pure Python stdlib `asyncio` HTTP/1.1 + RFC 6455 WebSocket server (zero extra pip dependencies; 100% live-socket testable in headless CI).
+* **Bind, Secret Isolation & Auth:** Default bind `127.0.0.1:8765` (configurable; optional explicit Tailscale/LAN opt-in). Per-install random 256-bit bearer token (`secrets.token_urlsafe(32)`) stored exclusively in gitignored `bridge_token.secret` (never inside `config.json`, never logged, never echoed by `/api/health`); verified via constant-time `hmac.compare_digest`.
+* **Strict Origin / CORS / CSWSH & LNA:** Always allows local `http://127.0.0.1:<port>`, `http://localhost:<port>`, the official hosted PWA origin `https://asr.eudaemon.cloud` (`DEFAULT_HOSTED_ORIGINS`), plus any user-configured validated `web_bridge_allowed_origins` (never `*`). Rejects unauthorized `Origin` headers with `403` on both HTTP and `WS /ws` handshake (preventing Cross-Site WebSocket Hijacking). Sets `Access-Control-Allow-Private-Network: true` and `Vary: Origin` on allowed responses and `OPTIONS` preflights.
+* **Required Handshake (`GET /api/health`, unauthenticated metadata only, zero transcript/speaker/token leakage):**
   ```json
-  { "app": "rhythm-asr", "engine_version": "2.0.0", "api_version": 1, "ui_mode": "hosted_pwa", "paired": false }
+  { "app": "rhythm-asr", "engine_version": "2.0.0-alpha.1", "api_version": 1, "ui_mode": "native_gui", "paired": false, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
   ```
-* **Authenticated Endpoints (`Authorization: Bearer <token>`):**
-  * `GET /api/state`, `PATCH /api/config`, `POST /api/action` (`toggle_live`, `unload_gpu`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `save_transcript`, `analyze`, `catch_me_up`, `save_replay_clip`)
-  * `GET /api/ollama/models` (proxied to local Ollama/LM Studio)
-  * `WS /ws` (pushes live `caption`, `transcript_line`, `speaker_update`, `status`, `telemetry`, `analyzer_chunk`, `keyword_alert` events)
-  * `GET /obs` (transparent Browser Source page for OBS Studio, Issue `#7`)
+* **Authenticated Endpoints (`Authorization: Bearer <token>`, or `?token=<token>` for `WS /ws`):**
+  * `GET /api/state` (controller state, sanitized config, speakers, voiceprints, audio devices, vocab packs, presets, transcript counts)
+  * `GET /api/transcript?query=&speaker=&offset=0&limit=500` (full-session search via `search_transcript_entries()`)
+  * `PATCH /api/config` (validates & applies allowed `OverlayConfig` fields; blocks remote mutation of `web_bridge_host`/`web_bridge_port`/`web_bridge_allowed_origins`/`web_bridge_enabled`)
+  * `POST /api/action` (`toggle_live`, `start_live`, `pause_live`, `unload_gpu`, `toggle_lock`, `toggle_visible`, `locate_box`, `test_caption`, `snap_bottom_center`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `delete_voiceprint`, `reset_speakers`, `toggle_logging`, `clear_transcript`, `save_transcript`, `apply_look_preset`, `apply_model_preset`, `analyze`, `cancel_analyze`, plus `501` placeholders `catch_me_up`, `save_replay_clip`)
+  * `GET /api/ollama/models` (proxied to local Ollama/LM Studio via `transcript_analyzer.list_backend_models()` + VRAM-matched suggestion; browser never calls port `11434`)
+  * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error` with bounded per-client send queues; speaker colors on wire use CSS `#RRGGBB` keyed by canonical `speaker_id`)
+  * `GET /` (serves static `web/dist/` safely when `#11` PWA bundle exists; lightweight local status fallback otherwise) and `GET /obs` (OBS transparent Browser Source hook for `#7`)
+* **Clean Teardown:** `LocalWebBridge.stop()` closes the listening socket, cancels active WS connections, stops the `asyncio` loop, and joins the worker thread with `0` stray listening sockets.

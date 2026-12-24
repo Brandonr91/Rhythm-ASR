@@ -84,7 +84,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
             checked_extra += 1
 
     # Hardware-agnostic & personal-path scrub on live UI / config / setup files
-    for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "setup.ps1", "launch.bat", "config.example.json"):
+    for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "web_bridge.py", "setup.ps1", "launch.bat", "config.example.json"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "5080" not in txt, f"Hardcoded '5080' found in {rel}"
         assert not re.search(r"[A-Za-z]:\\Users\\(?!<)[A-Za-z0-9._-]+", txt, re.IGNORECASE), f"Hardcoded personal user path in {rel}"
@@ -147,6 +147,19 @@ def stage_3_contracts_tiers_vocab() -> None:
                 "auto_stop_idle_min": True,
                 "standby_audio_remind_s": 999,
                 "standby_audio_cooldown_min": "invalid",
+                "ui_mode": "invalid_mode",
+                "web_bridge_port": True,
+                "web_bridge_host": "   ",
+                "web_bridge_allowed_origins": [
+                    "*",
+                    "https://*.evil.com",
+                    "HTTPS://App.Example.com/",
+                    "http://127.0.0.1:8765/path",
+                    "javascript:alert(1)",
+                    "http://:8080",
+                    "https://bad:99999",
+                    "https://user:pass@evil.com",
+                ],
             }),
             encoding="utf-8",
         )
@@ -155,6 +168,13 @@ def stage_3_contracts_tiers_vocab() -> None:
         assert norm_cfg.auto_stop_idle_min == 5
         assert norm_cfg.standby_audio_remind_s == 120
         assert norm_cfg.standby_audio_cooldown_min == 10
+        assert norm_cfg.ui_mode == "native_gui"
+        assert norm_cfg.web_bridge_port == 8765
+        assert norm_cfg.web_bridge_host == "127.0.0.1"
+        assert norm_cfg.web_bridge_allowed_origins == ["https://app.example.com"]
+        bad_port_p = Path(td) / "low_port.json"
+        bad_port_p.write_text(json.dumps({"web_bridge_port": 80}), encoding="utf-8")
+        assert gui_config.load_config(bad_port_p).web_bridge_port == 1024
 
     # 3. setup.ps1 preset_map parity with gui_config.MODEL_PRESETS
     setup_txt = (REPO_ROOT / "setup.ps1").read_text(encoding="utf-8")
@@ -457,10 +477,513 @@ def stage_4_unit_regressions() -> None:
     settings_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
     assert 'pk.title.replace("&", "&&")' in settings_src, "Vocab pack pill titles must escape '&' as '&&'"
 
+    # 8. v2 Wave 0 local HTTP + WebSocket bridge live loopback integration suite (#10)
+    _test_web_bridge_v2_wave0()
+
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
-        "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2)"
+        "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
+        "v2 Wave 0 Web Bridge #10)"
     )
+
+
+def _test_web_bridge_v2_wave0() -> None:
+    import base64
+    import socket
+    import struct
+    import threading
+    from dataclasses import asdict
+    import gui_config
+    import web_bridge
+
+    class _DummyAdapter:
+        def __init__(self) -> None:
+            self.cfg = gui_config.OverlayConfig(web_bridge_allowed_origins=["https://app.example.com"])
+            self.running = False
+            self.unloaded_count = 0
+            self.entries = [
+                "[12:00:01] Alice: Polymarket volume spiked today.",
+                "[12:00:05] Bob: Agreed, watching the Polymarket odds.",
+            ]
+
+        def get_config(self) -> gui_config.OverlayConfig:
+            return self.cfg
+
+        def get_state_snapshot(self) -> dict:
+            return {
+                "state": "live" if self.running else "off",
+                "status": "Listening" if self.running else "Standby",
+                "running": self.running,
+                "has_loaded_gpu_models": self.unloaded_count == 0,
+                "config": asdict(self.cfg),
+                "speakers": [{"id": "Speaker 1", "label": "Alice", "color": "#FFFFFF"}],
+                "saved_voiceprints": [],
+                "devices": ["Mock Loopback"],
+                "transcript_count": len(self.entries),
+                "transcript_tail": list(self.entries),
+                "bound_filename": "",
+                "has_unsaved": False,
+                "logging_enabled": True,
+            }
+
+        def get_caption_snapshot(self) -> list[dict]:
+            return [{"text": "Initial caption", "speaker_id": "Speaker 1", "speaker_prefix": "Alice: ", "color": "#FFFFFF"}]
+
+        def get_transcript_entries(self) -> list[str]:
+            return list(self.entries)
+
+        def patch_config(self, updates: dict) -> dict:
+            for k, v in updates.items():
+                setattr(self.cfg, k, v)
+            return asdict(self.cfg)
+
+        def run_action(self, action: str, params: dict) -> dict:
+            if action == "toggle_live":
+                self.running = not self.running
+                return {"ok": True, "running": self.running}
+            raise ValueError(f"unknown action: {action!r}")
+
+        def unload_gpu_models(self) -> None:
+            self.unloaded_count += 1
+
+        def get_vram_mb(self) -> int:
+            return 16000
+
+    def _raw_http(port: int, method: str, target: str, headers: dict[str, str] | None = None, body: bytes = b"") -> tuple[int, list[tuple[str, str]], bytes]:
+        hdrs = dict(headers or {})
+        hdrs.setdefault("Host", f"127.0.0.1:{port}")
+        if body:
+            hdrs.setdefault("Content-Length", str(len(body)))
+        lines = [f"{method} {target} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()]
+        req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(req)
+            chunks = []
+            while True:
+                data = s.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        raw = b"".join(chunks)
+        head, _, resp_body = raw.partition(b"\r\n\r\n")
+        head_lines = head.decode("latin-1").split("\r\n")
+        status = int(head_lines[0].split(" ", 2)[1])
+        resp_hdrs: list[tuple[str, str]] = []
+        for ln in head_lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                resp_hdrs.append((k.strip().lower(), v.strip()))
+        return status, resp_hdrs, resp_body
+
+    def _ws_send_client_frame(
+        sock: socket.socket,
+        opcode: int,
+        payload: bytes,
+        *,
+        masked: bool = True,
+        fin: bool = True,
+        rsv: int = 0,
+    ) -> None:
+        hdr = bytearray([(0x80 if fin else 0x00) | ((rsv & 0x07) << 4) | (opcode & 0x0F)])
+        mask_bit = 0x80 if masked else 0x00
+        n = len(payload)
+        if n < 126:
+            hdr.append(mask_bit | n)
+        elif n <= 0xFFFF:
+            hdr.append(mask_bit | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(mask_bit | 127)
+            hdr.extend(struct.pack("!Q", n))
+        if masked:
+            mkey = b"\x12\x34\x56\x78"
+            hdr.extend(mkey)
+            body = bytes(b ^ mkey[i & 3] for i, b in enumerate(payload))
+        else:
+            body = payload
+        sock.sendall(bytes(hdr) + body)
+
+    def _recv_exact(sock: socket.socket, n: int, rbuf: bytearray) -> bytes:
+        while len(rbuf) < n:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("unexpected eof")
+            rbuf.extend(chunk)
+        out = bytes(rbuf[:n])
+        del rbuf[:n]
+        return out
+
+    def _ws_handshake(sock: socket.socket, req_lines: list[str]) -> tuple[bytes, bytearray]:
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("unexpected eof during ws handshake")
+            buf.extend(chunk)
+        idx = buf.index(b"\r\n\r\n")
+        head = bytes(buf[:idx])
+        del buf[: idx + 4]
+        return head, buf
+
+    def _ws_recv_server_frame(sock: socket.socket, rbuf: bytearray) -> tuple[int, bytes]:
+        b0, b1 = _recv_exact(sock, 2, rbuf)
+        opcode = b0 & 0x0F
+        assert not (b1 & 0x80), "Server WS frames must be unmasked"
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _recv_exact(sock, 2, rbuf))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _recv_exact(sock, 8, rbuf))[0]
+        payload = _recv_exact(sock, length, rbuf) if length else b""
+        return opcode, payload
+
+    # Direct unit checks: VRAM suggestion tiers & non-finite sanitize_config_patch guard
+    assert web_bridge.suggest_ollama_model(16000)["recommended_model"] == "qwen3.5:9b"
+    assert web_bridge.suggest_ollama_model(8192)["recommended_model"] == "qwen3.5:4b"
+    assert web_bridge.suggest_ollama_model(0)["recommended_model"] == ""
+    _c_nan, errs_nan = web_bridge.sanitize_config_patch({"clear_after_s": float("nan"), "outline_width": float("inf")})
+    assert len(errs_nan) == 2
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        token_file = td_path / "bridge_token.secret"
+        dist_dir = td_path / "web_dist"
+        dist_dir.mkdir()
+        (dist_dir / "index.html").write_text("<html><body>PWA_OK</body></html>", encoding="utf-8")
+        (td_path / "outside.txt").write_text("SECRET_OUTSIDE", encoding="utf-8")
+
+        adapter = _DummyAdapter()
+        bridge = web_bridge.LocalWebBridge(
+            adapter,
+            host="127.0.0.1",
+            port=0,
+            allowed_origins=["https://app.example.com"],
+            token_path=token_file,
+            web_dist_dir=dist_dir,
+        )
+        assert bridge.start(timeout=3.0) and bridge.running and bridge.bound_port > 0
+        port = bridge.bound_port
+        tok = bridge.token
+        assert len(tok) >= 32 and web_bridge.load_or_create_bridge_token(token_file) == tok
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+
+        idle_conn: socket.socket | None = None
+        try:
+            # 1. /api/health metadata-only handshake (zero leakage)
+            st, _h, body = _raw_http(port, "GET", "/api/health")
+            assert st == 200 and tok.encode("utf-8") not in body
+            health = json.loads(body.decode("utf-8"))
+            assert health["app"] == "rhythm-asr" and health["api_version"] == 1 and health["paired"] is False
+            st, _h, body = _raw_http(port, "GET", "/api/health", headers=auth_hdr)
+            assert st == 200 and json.loads(body.decode("utf-8"))["paired"] is True
+
+            # 2. Host DNS-rebinding, duplicate headers, Transfer-Encoding & Origin/CORS/LNA checks
+            st, _h, _b = _raw_http(port, "GET", "/api/health", headers={"Host": "evil.attacker.com"})
+            assert st == 403
+            st, _h, _b = _raw_http(port, "GET", "/api/health", headers={"Origin": "https://evil.example"})
+            assert st == 403
+            st, _h, _b = _raw_http(port, "OPTIONS", "/api/state", headers={"Origin": "https://evil.example"})
+            assert st == 403
+            st, hdrs, _b = _raw_http(port, "OPTIONS", "/api/state", headers={"Origin": "https://app.example.com"})
+            assert st == 204
+            hdr_map = dict(hdrs)
+            assert hdr_map.get("access-control-allow-origin") == "https://app.example.com"
+            assert hdr_map.get("vary") == "Origin"
+            pna_vals = [v for k, v in hdrs if k == "access-control-allow-private-network"]
+            assert pna_vals == ["true"], f"Expected single LNA header, got {pna_vals}"
+            # Official default hosted PWA origin (https://asr.eudaemon.cloud) allowed out-of-the-box with LNA
+            st, hdrs_def, _b = _raw_http(port, "OPTIONS", "/api/health", headers={"Origin": "https://asr.eudaemon.cloud"})
+            assert st == 204
+            hdr_def_map = dict(hdrs_def)
+            assert hdr_def_map.get("access-control-allow-origin") == "https://asr.eudaemon.cloud"
+            assert hdr_def_map.get("access-control-allow-private-network") == "true"
+            # Duplicate Host header -> 400
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s_dup:
+                s_dup.sendall(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n".encode("latin-1"))
+                assert s_dup.recv(256).startswith(b"HTTP/1.1 400 ")
+            # Transfer-Encoding on POST -> 501
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers={**auth_hdr, "Transfer-Encoding": "chunked"})
+            assert st == 501
+
+            # 3. Bearer auth enforcement across all protected routes
+            for meth, ep in (
+                ("GET", "/api/state"),
+                ("GET", "/api/transcript"),
+                ("PATCH", "/api/config"),
+                ("POST", "/api/action"),
+                ("GET", "/api/ollama/models"),
+            ):
+                st, _h, _b = _raw_http(port, meth, ep)
+                assert st == 401, f"Expected 401 unauthenticated on {meth} {ep}, got {st}"
+                st, _h, _b = _raw_http(port, meth, ep, headers={"Authorization": "Bearer wrong-token"})
+                assert st == 401
+
+            # 4. Authenticated GET /api/state & GET /api/transcript search
+            st, _h, body = _raw_http(port, "GET", "/api/state", headers=auth_hdr)
+            assert st == 200 and tok.encode("utf-8") not in body
+            state = json.loads(body.decode("utf-8"))
+            assert state["transcript_count"] == 2 and len(state["vocab_packs"]) >= 6
+            st, _h, body = _raw_http(port, "GET", "/api/transcript?query=polymarket&speaker=Alice", headers=auth_hdr)
+            assert st == 200
+            tx_res = json.loads(body.decode("utf-8"))
+            assert tx_res["total"] == 1 and tx_res["items"][0]["index"] == 0 and len(tx_res["items"][0]["spans"]) == 1
+
+            # 5. Authenticated PATCH /api/config validation, all 4 forbidden keys, bounds & NaN/Infinity
+            patch_ok = json.dumps({"font_size": 42, "ui_mode": "local_web", "summary_base_url": "http://127.0.0.1:11434"}).encode("utf-8")
+            st, _h, body = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=patch_ok)
+            assert st == 200 and adapter.cfg.font_size == 42 and adapter.cfg.ui_mode == "local_web"
+            for bad_patch in (
+                {"web_bridge_enabled": False},
+                {"web_bridge_host": "0.0.0.0"},
+                {"web_bridge_port": 9999},
+                {"web_bridge_allowed_origins": ["https://evil.example"]},
+                {"summary_api_key_env": "sk-proj-raw-secret"},
+                {"summary_base_url": "file:///etc/passwd"},
+                {"font_size": 99999},
+                {"provider": "invalid"},
+            ):
+                st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(bad_patch).encode("utf-8"))
+                assert st == 400, f"Expected 400 for bad patch {bad_patch}, got {st}"
+            for bad_raw_json in (b'{"clear_after_s": NaN}', b'{"outline_width": Infinity}', b'{"line_spacing": -Infinity}'):
+                st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=bad_raw_json)
+                assert st == 400, f"Expected 400 for non-finite JSON {bad_raw_json!r}, got {st}"
+
+            # 6. Authenticated GET /api/ollama/models proxy + SSRF/key guards
+            st, _h, _b = _raw_http(port, "GET", "/api/ollama/models?base_url=file:///etc/passwd", headers=auth_hdr)
+            assert st == 400
+            st, _h, _b = _raw_http(port, "GET", "/api/ollama/models?api_key_env=sk-raw", headers=auth_hdr)
+            assert st == 400
+            with unittest.mock.patch.object(web_bridge, "list_backend_models", return_value=["qwen3.5:9b"]):
+                st, _h, body = _raw_http(port, "GET", "/api/ollama/models", headers=auth_hdr)
+                assert st == 200
+                oll = json.loads(body.decode("utf-8"))
+                assert oll["ok"] is True and oll["models"] == ["qwen3.5:9b"]
+                assert oll["recommendation"]["recommended_model"] == "qwen3.5:9b"
+
+            # 7. Authenticated POST /api/action, v2.1 501 placeholders & analyze SSRF/raw-key guards
+            st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "toggle_live"}).encode("utf-8"))
+            assert st == 200 and adapter.running is True
+            for planned in ("catch_me_up", "save_replay_clip"):
+                st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": planned}).encode("utf-8"))
+                assert st == 501
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"base_url": "file:///etc/passwd"}}).encode("utf-8"))
+            assert st == 400
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"api_key_env": "sk-raw"}}).encode("utf-8"))
+            assert st == 400
+
+            # 8. Static bundle, /obs hook, path-traversal blocks & symlink escape defense
+            st, _h, body = _raw_http(port, "GET", "/obs")
+            assert st == 200 and b"rhythm-obs-root" in body
+            st, _h, body = _raw_http(port, "GET", "/")
+            assert st == 200 and b"PWA_OK" in body
+            for bad_path in ("/../../outside.txt", "/%2e%2e/outside.txt", "/%5c..%5coutside.txt"):
+                st, _h, body = _raw_http(port, "GET", bad_path)
+                assert st == 403 and b"SECRET_OUTSIDE" not in body, f"Path traversal not blocked for {bad_path}: {st}"
+            # Verify symlink confinement on /obs and sub/index.html when OS permits symlink creation
+            sub_dir = dist_dir / "sub"
+            sub_dir.mkdir()
+            outside = td_path / "outside.txt"
+            sym_obs = dist_dir / "obs.html"
+            sym_sub = sub_dir / "index.html"
+            try:
+                os.symlink(outside, sym_obs)
+                os.symlink(outside, sym_sub)
+                st, _h, body = _raw_http(port, "GET", "/obs")
+                assert st == 403 and b"SECRET_OUTSIDE" not in body
+                st, _h, body = _raw_http(port, "GET", "/sub")
+                assert st == 403 and b"SECRET_OUTSIDE" not in body
+                sym_obs.unlink()
+                sym_sub.unlink()
+            except (OSError, NotImplementedError):
+                pass
+            # Fallback HTML when web_dist_dir does not exist
+            orig_dist = bridge.web_dist_dir
+            bridge.web_dist_dir = td_path / "no_dist_dir"
+            st, _h, body = _raw_http(port, "GET", "/")
+            assert st == 200 and b"Rhythm-ASR Local Bridge Ready" in body
+            bridge.web_dist_dir = orig_dist
+
+            # 9. CSWSH blocked on /ws with evil Origin, unauthenticated /ws, bad method & bad version
+            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            ws_base_hdrs = {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": ws_key,
+                "Sec-WebSocket-Version": "13",
+            }
+            st, _h, _b = _raw_http(port, "GET", f"/ws?token={tok}", headers={**ws_base_hdrs, "Origin": "https://evil.example"})
+            assert st == 403
+            st, _h, _b = _raw_http(port, "GET", "/ws", headers={**ws_base_hdrs, "Origin": "https://app.example.com"})
+            assert st == 401
+            st, _h, _b = _raw_http(port, "POST", f"/ws?token={tok}", headers=ws_base_hdrs)
+            assert st == 405
+            st, _h, _b = _raw_http(port, "GET", f"/ws?token={tok}", headers={**ws_base_hdrs, "Sec-WebSocket-Version": "8"})
+            assert st == 426
+
+            # 10. Live RFC 6455 WebSocket handshake (Bearer header), hello, fragmented + interleaved PING, publish & analyze
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as ws:
+                req_lines = [
+                    "GET /ws HTTP/1.1",
+                    f"Host: 127.0.0.1:{port}",
+                    f"Authorization: Bearer {tok}",
+                    "Origin: https://app.example.com",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    f"Sec-WebSocket-Key: {ws_key}",
+                    "Sec-WebSocket-Version: 13",
+                ]
+                hs_head, rbuf = _ws_handshake(ws, req_lines)
+                assert hs_head.startswith(b"HTTP/1.1 101 ")
+                assert web_bridge._ws_accept_key(ws_key).encode("ascii") in hs_head
+                op, pl = _ws_recv_server_frame(ws, rbuf)
+                assert op == 0x1
+                hello_msg = json.loads(pl.decode("utf-8"))
+                assert hello_msg["type"] == "hello" and hello_msg["data"]["captions"][0]["text"] == "Initial caption"
+
+                # Fragmented text frame with interleaved RFC 6455 control PING (0x9 -> 0xA)
+                _ws_send_client_frame(ws, 0x1, b'{"type":', masked=True, fin=False)
+                _ws_send_client_frame(ws, 0x9, b"hb", masked=True, fin=True)
+                _ws_send_client_frame(ws, 0x0, b'"ping"}', masked=True, fin=True)
+                op1, pl1 = _ws_recv_server_frame(ws, rbuf)
+                op2, pl2 = _ws_recv_server_frame(ws, rbuf)
+                assert (op1, pl1) == (0xA, b"hb")
+                assert op2 == 0x1 and json.loads(pl2.decode("utf-8"))["type"] == "pong"
+
+                # Server broadcast caption event
+                bridge.publish("caption", {"lines": [{"text": "Live caption test"}]})
+                op, pl = _ws_recv_server_frame(ws, rbuf)
+                cap_msg = json.loads(pl.decode("utf-8"))
+                assert op == 0x1 and cap_msg["type"] == "caption" and cap_msg["data"]["lines"][0]["text"] == "Live caption test"
+
+                # Streaming analyze proxy (null params fallback, unload GPU, 409 conflict & cancel_analyze)
+                started_evt = threading.Event()
+                release_evt = threading.Event()
+
+                def _fake_run_analysis(turns, opts, source_label="", cancel_evt=None, on_status=None, on_token=None):
+                    started_evt.set()
+                    release_evt.wait(timeout=2.0)
+                    if cancel_evt is not None and cancel_evt.is_set():
+                        raise InterruptedError("cancelled")
+                    if on_token:
+                        on_token("Summary OK")
+                    return "# Summary OK"
+
+                with unittest.mock.patch.object(web_bridge, "run_analysis", side_effect=_fake_run_analysis):
+                    st, _h, _b = _raw_http(
+                        port,
+                        "POST",
+                        "/api/action",
+                        headers=auth_hdr,
+                        body=json.dumps({
+                            "action": "analyze",
+                            "params": {"provider": "ollama", "base_url": None, "api_key_env": None, "unload_asr_gpu": True},
+                        }).encode("utf-8"),
+                    )
+                    assert st == 202 and adapter.unloaded_count == 1
+                    assert started_evt.wait(timeout=2.0)
+                    # Second concurrent analyze must return 409 Conflict
+                    st_dup, _h, _b = _raw_http(
+                        port,
+                        "POST",
+                        "/api/action",
+                        headers=auth_hdr,
+                        body=json.dumps({"action": "analyze", "params": {"provider": "ollama"}}).encode("utf-8"),
+                    )
+                    assert st_dup == 409
+                    release_evt.set()
+                    seen_types: list[str] = []
+                    seen_tokens: list[str] = []
+                    for _ in range(10):
+                        op, pl = _ws_recv_server_frame(ws, rbuf)
+                        if op != 0x1:
+                            continue
+                        ev = json.loads(pl.decode("utf-8"))
+                        seen_types.append(ev["type"])
+                        if ev["type"] == "analyzer_chunk":
+                            seen_tokens.append(ev["data"]["token"])
+                        if ev["type"] == "analyzer_done":
+                            break
+                    assert "analyzer_chunk" in seen_types and "analyzer_done" in seen_types
+                    assert "Summary OK" in seen_tokens
+
+                    # Test cancel_analyze cleanly cancels an in-flight job
+                    started_evt.clear()
+                    release_evt.clear()
+                    st_c, _h, _b = _raw_http(
+                        port,
+                        "POST",
+                        "/api/action",
+                        headers=auth_hdr,
+                        body=json.dumps({"action": "analyze", "params": {"provider": "ollama", "unload_asr_gpu": False}}).encode("utf-8"),
+                    )
+                    assert st_c == 202 and started_evt.wait(timeout=2.0)
+                    st_can, _h, body_can = _raw_http(
+                        port,
+                        "POST",
+                        "/api/action",
+                        headers=auth_hdr,
+                        body=json.dumps({"action": "cancel_analyze"}).encode("utf-8"),
+                    )
+                    assert st_can == 200 and json.loads(body_can.decode("utf-8"))["cancelled"] is True
+                    release_evt.set()
+                    cancelled_seen = False
+                    for _ in range(10):
+                        op, pl = _ws_recv_server_frame(ws, rbuf)
+                        if op == 0x1:
+                            ev = json.loads(pl.decode("utf-8"))
+                            if ev["type"] == "analyzer_error" and ev["data"].get("cancelled"):
+                                cancelled_seen = True
+                                break
+                    assert cancelled_seen
+
+                _ws_send_client_frame(ws, 0x8, struct.pack("!H", 1000), masked=True)
+
+            # 11. RFC 6455 protocol errors: unmasked -> 1002, non-zero RSV -> 1002, oversized -> 1009
+            for case_name, send_fn, exp_code in (
+                ("unmasked", lambda s: _ws_send_client_frame(s, 0x1, b'{"type":"ping"}', masked=False), 1002),
+                ("rsv", lambda s: _ws_send_client_frame(s, 0x1, b"{}", masked=True, rsv=1), 1002),
+                ("oversized", lambda s: s.sendall(bytes([0x81, 0xFF]) + struct.pack("!Q", web_bridge.MAX_WS_FRAME_BYTES + 1) + b"\x00\x00\x00\x00"), 1009),
+            ):
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as ws_bad:
+                    req_lines = [
+                        f"GET /ws?token={tok} HTTP/1.1",
+                        f"Host: 127.0.0.1:{port}",
+                        "Upgrade: websocket",
+                        "Connection: Upgrade",
+                        f"Sec-WebSocket-Key: {ws_key}",
+                        "Sec-WebSocket-Version: 13",
+                    ]
+                    _hs, rbuf_bad = _ws_handshake(ws_bad, req_lines)
+                    op, _pl = _ws_recv_server_frame(ws_bad, rbuf_bad)
+                    assert op == 0x1  # hello
+                    send_fn(ws_bad)
+                    op, pl = _ws_recv_server_frame(ws_bad, rbuf_bad)
+                    assert op == 0x8 and struct.unpack("!H", pl[:2])[0] == exp_code, f"Case {case_name}: got op={op}, pl={pl!r}"
+
+            # Keep an idle open TCP connection to prove Python 3.13 stop() does not hang for 3 s
+            idle_conn = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            idle_conn.sendall(b"GET /api/he")
+        finally:
+            t_stop = time.monotonic()
+            bridge.stop(timeout=3.0)
+            stop_dt = time.monotonic() - t_stop
+            if idle_conn is not None:
+                try:
+                    idle_conn.close()
+                except Exception:
+                    pass
+
+        # 12. Teardown gate: fast stop (< 1.5 s even with idle HTTP conn) & 0 stray listening sockets
+        assert stop_dt < 1.5, f"Bridge stop() stalled for {stop_dt:.2f}s (expected < 1.5s)"
+        assert not bridge.running and bridge._thread is None
+        closed_ok = False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                pass
+        except OSError:
+            closed_ok = True
+        assert closed_ok, f"Bridge port {port} stayed open after stop()!"
 
 
 def stage_5_audit_stamps() -> None:
@@ -474,7 +997,7 @@ def stage_5_audit_stamps() -> None:
 def stage_6_privacy_and_deps() -> None:
     tracked = set(_git_ls_files())
     forbidden_tracked = [
-        "config.json", "voiceprints.json", "rhythm-asr.log", "parakeet-asr.log", ".env",
+        "config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "parakeet-asr.log", ".env",
     ]
     for f in forbidden_tracked:
         assert f not in tracked, f"Private runtime file is tracked in Git: {f}"
@@ -482,7 +1005,7 @@ def stage_6_privacy_and_deps() -> None:
         assert not t.startswith(("models/", "transcripts/", "telemetry/", "backups/", ".venv/")), f"Ignored dir tracked: {t}"
 
     # Verify .gitignore rules work via git check-ignore
-    for ignored in ("config.json", "voiceprints.json", "rhythm-asr.log", "models/test.onnx", ".env"):
+    for ignored in ("config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "models/test.onnx", ".env"):
         res = subprocess.run(["git", "check-ignore", "-q", ignored], cwd=REPO_ROOT, check=False)
         assert res.returncode == 0, f"Expected .gitignore to ignore {ignored}"
     res_ex = subprocess.run(["git", "check-ignore", "-q", "config.example.json"], cwd=REPO_ROOT, check=False)

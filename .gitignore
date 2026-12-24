@@ -37,3 +37,5 @@ transcripts/
 .env.*
 *.key
 *.pem
+*.secret
+bridge_token.secret

@@ -77,6 +77,7 @@
   "refiner_precision": "q4f16",
   "overlay_polish_enabled": true,
   "ui_theme": "Dark",
+  "ui_mode": "native_gui",
   "provider": "cuda",
   "device": "",
   "autostart_live": true,
@@ -86,5 +87,9 @@
   "standby_audio_remind_enabled": true,
   "standby_audio_remind_s": 15,
   "standby_audio_cooldown_min": 10,
+  "web_bridge_enabled": true,
+  "web_bridge_host": "127.0.0.1",
+  "web_bridge_port": 8765,
+  "web_bridge_allowed_origins": [],
   "telemetry_enabled": false
 }

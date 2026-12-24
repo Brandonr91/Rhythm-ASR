@@ -1,0 +1,1565 @@
+"""Zero-dependency stdlib asyncio HTTP/1.1 + RFC 6455 WebSocket bridge for Rhythm-ASR v2 (Wave 0).
+
+Contracts governed by docs/spine/CONTRACTS.md Sections 4 & 5:
+  - Bound strictly to 127.0.0.1:8765 by default (opt-in host override for Tailscale/LAN).
+  - Random 256-bit bearer token stored exclusively in gitignored bridge_token.secret
+    (never in config.json, never logged, never exposed by /api/health).
+  - Strict Origin allowlist (never '*'), DNS-rebinding Host validation, CSWSH Origin check
+    on WS /ws upgrades, and Chrome/Edge Access-Control-Allow-Private-Network: true.
+  - Local Ollama/LM Studio proxy (/api/ollama/models + streaming WS analyzer) so the browser
+    never calls Ollama port 11434 directly.
+  - Clean socket & event-loop teardown with zero stray listening ports on stop().
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import math
+import mimetypes
+import os
+import re
+import secrets
+import struct
+import threading
+import time
+from dataclasses import asdict, fields
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from gui_config import (
+    LOOK_PRESETS,
+    MODEL_PRESETS,
+    OverlayConfig,
+    VALID_UI_MODES,
+    detect_gpu_vram_mb,
+    normalize_bridge_origins,
+)
+from text_format import list_vocab_packs, search_transcript_entries
+from transcript_analyzer import (
+    ANALYSIS_MODULES,
+    AnalysisOptions,
+    list_backend_models,
+    normalize_summary_modules,
+    parse_transcript_lines,
+    run_analysis,
+    validate_analysis_options,
+)
+
+logger = logging.getLogger("parakeet_web_bridge")
+
+ENGINE_VERSION = "2.0.0-alpha.1"
+API_VERSION = 1
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_TOKEN_PATH = APP_DIR / "bridge_token.secret"
+DEFAULT_WEB_DIST_DIR = APP_DIR / "web" / "dist"
+DEFAULT_HOSTED_ORIGINS: tuple[str, ...] = ("https://asr.eudaemon.cloud",)
+
+_WS_MAGIC_GUID = "258EAFA5-E914-47CE-95DA-CAA5AB0DC85B"
+MAX_HTTP_HEADER_BYTES = 16_384
+MAX_HTTP_BODY_BYTES = 1_048_576
+MAX_WS_FRAME_BYTES = 262_144
+MAX_WS_CLIENTS = 32
+WS_CLIENT_QUEUE_MAX = 128
+
+# Security boundary: bridge network/security settings cannot be rewritten over HTTP
+PATCH_FORBIDDEN_CONFIG_KEYS = frozenset(
+    {
+        "web_bridge_enabled",
+        "web_bridge_host",
+        "web_bridge_port",
+        "web_bridge_allowed_origins",
+    }
+)
+_VALID_CONFIG_KEYS = frozenset(f.name for f in fields(OverlayConfig))
+
+_STATUS_PHRASES = {
+    101: "Switching Protocols",
+    200: "OK",
+    202: "Accepted",
+    204: "No Content",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    413: "Payload Too Large",
+    426: "Upgrade Required",
+    500: "Internal Server Error",
+    501: "Not Implemented",
+    503: "Service Unavailable",
+}
+
+_LOCAL_FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rhythm-ASR Local Bridge</title>
+<style>
+  body { background:#0b0d12; color:#eaeaea; font-family:system-ui,-apple-system,Segoe UI,sans-serif; margin:0; padding:32px; }
+  .card { max-width:560px; margin:48px auto; padding:24px 28px; background:#141821; border:1px solid #262c38; border-radius:14px; }
+  h1 { margin:0 0 8px; font-size:20px; }
+  p { margin:8px 0; color:#b6bcc8; line-height:1.5; font-size:14px; }
+  code { background:#1d2330; padding:2px 6px; border-radius:5px; color:#7ae59b; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Rhythm-ASR Local Bridge Ready</h1>
+    <p>Wave 0 HTTP + WebSocket bridge is active on loopback. Full PWA UI assets will mount here once <code>web/dist/</code> is built (Issue #11).</p>
+    <p>Health endpoint: <code>GET /api/health</code> | WebSocket: <code>/ws</code> | OBS route: <code>/obs</code></p>
+  </div>
+</body>
+</html>
+"""
+
+_OBS_PLACEHOLDER_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rhythm-ASR OBS Browser Source</title>
+<style>
+  html, body { margin:0; padding:0; background:rgba(0,0,0,0); overflow:hidden; color:#eaeaea; font-family:Segoe UI,sans-serif; }
+</style>
+</head>
+<body>
+  <div id="rhythm-obs-root" data-api-version="1"></div>
+</body>
+</html>
+"""
+
+
+class BridgeAdapter(Protocol):
+    """Thread-safe controller boundary decoupling web_bridge.py from PySide6."""
+
+    def get_config(self) -> OverlayConfig: ...
+    def get_state_snapshot(self) -> dict[str, Any]: ...
+    def get_caption_snapshot(self) -> list[dict[str, Any]]: ...
+    def get_transcript_entries(self) -> list[str]: ...
+    def patch_config(self, updates: dict[str, Any]) -> dict[str, Any]: ...
+    def run_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]: ...
+    def unload_gpu_models(self) -> None: ...
+    def get_vram_mb(self) -> int: ...
+
+
+def load_or_create_bridge_token(path: Path = DEFAULT_TOKEN_PATH) -> str:
+    """Load or generate a persistent 256-bit random bearer token in gitignored bridge_token.secret."""
+    token_path = Path(path)
+    if token_path.is_file():
+        try:
+            existing = token_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32 and not any(ch.isspace() for ch in existing):
+                return existing
+        except Exception:
+            pass
+    token = secrets.token_urlsafe(32)
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = token_path.with_suffix(token_path.suffix + ".tmp")
+    if os.name != "nt":
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(token + "\n")
+    else:
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(token + "\n")
+    tmp.replace(token_path)
+    return token
+
+
+def suggest_ollama_model(vram_mb: int) -> dict[str, Any]:
+    """Return VRAM-matched local Ollama suggestion per docs/spine/CONTRACTS.md Section 4."""
+    v = max(0, int(vram_mb))
+    if v >= 11500:
+        return {
+            "recommended_model": "qwen3.5:9b",
+            "tier": "high_vram",
+            "recommend_unload_asr": False,
+            "note": "Plenty of VRAM to run qwen3.5:9b with keep_alive=0 release.",
+        }
+    if v >= 7500:
+        return {
+            "recommended_model": "qwen3.5:4b",
+            "tier": "mid_vram",
+            "recommend_unload_asr": True,
+            "note": "Use qwen3.5:4b or enable Unload ASR GPU during analysis.",
+        }
+    return {
+        "recommended_model": "",
+        "tier": "low_vram_or_cpu",
+        "recommend_unload_asr": True,
+        "note": "Use $0 Speaker Talk Stats or configure an OpenAI-compatible env-var API key.",
+    }
+
+
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_STRICT_ENUM_CONFIG: dict[str, frozenset[str]] = {
+    "ui_mode": VALID_UI_MODES,
+    "ui_theme": frozenset({"Dark", "OLED", "Light"}),
+    "provider": frozenset({"cuda", "cpu"}),
+    "summary_provider": frozenset({"ollama", "lmstudio", "openai_compat"}),
+    "align": frozenset({"left", "center", "right"}),
+    "background": frozenset({"none", "line", "block"}),
+    "flow_mode": frozenset({"rollup", "pop"}),
+}
+_INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
+    "font_size": (12, 120),
+    "text_opacity": (10, 100),
+    "bg_opacity": (0, 100),
+    "padding_x": (0, 120),
+    "padding_y": (0, 80),
+    "corner_radius": (0, 48),
+    "max_lines": (1, 12),
+    "max_chars": (20, 240),
+    "width": (240, 5120),
+    "fade_ms": (0, 2000),
+    "copy_lines_count": (1, 500),
+    "speaker_max_count": (2, 25),
+}
+_INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
+    "step_chunks": frozenset({1, 2, 3}),
+    "right_frames": frozenset({8, 16}),
+    "capture_block_ms": frozenset({5, 10, 25}),
+}
+_FLOAT_BOUNDS_CONFIG: dict[str, tuple[float, float]] = {
+    "outline_width": (0.0, 12.0),
+    "shadow_offset": (0.0, 20.0),
+    "shadow_softness": (0.0, 30.0),
+    "line_spacing": (0.8, 3.0),
+    "clear_after_s": (0.5, 120.0),
+    "speaker_threshold": (0.20, 0.95),
+}
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _loads_strict_json(raw_bytes: bytes) -> Any:
+    return json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+
+
+def _resolve_within_dist(candidate: Path, root_resolved: Path) -> Path | None:
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root_resolved)
+        return resolved
+    except (ValueError, OSError):
+        return None
+
+
+def _validate_http_base_url(raw: str) -> tuple[bool, str]:
+    s = raw.strip()
+    if not s:
+        return True, ""
+    if any(ch.isspace() for ch in s):
+        return False, "base_url must not contain whitespace"
+    parts = urlsplit(s)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False, "base_url must be an http:// or https:// URL"
+    try:
+        _ = parts.port
+    except ValueError:
+        return False, "base_url has an invalid port"
+    return True, s
+
+
+def _validate_env_var_name(raw: str) -> tuple[bool, str]:
+    s = raw.strip()
+    if not s:
+        return True, ""
+    if not _ENV_VAR_RE.match(s):
+        return False, "summary_api_key_env must be an environment variable name (never a raw API key)"
+    return True, s
+
+
+def sanitize_config_patch(updates: object) -> tuple[dict[str, Any], list[str]]:
+    """Validate incoming PATCH /api/config payloads fail-closed against OverlayConfig."""
+    if not isinstance(updates, dict):
+        return {}, ["body must be a JSON object"]
+    clean: dict[str, Any] = {}
+    errors: list[str] = []
+    defaults = asdict(OverlayConfig())
+    for k, v in updates.items():
+        if not isinstance(k, str):
+            errors.append("non-string config key")
+            continue
+        if k in PATCH_FORBIDDEN_CONFIG_KEYS:
+            errors.append(f"field {k!r} cannot be modified over HTTP")
+            continue
+        if k not in _VALID_CONFIG_KEYS:
+            errors.append(f"unknown config field {k!r}")
+            continue
+        if k in _STRICT_ENUM_CONFIG:
+            if not isinstance(v, str) or v.strip() not in _STRICT_ENUM_CONFIG[k]:
+                errors.append(f"invalid {k} {v!r}")
+                continue
+            clean[k] = v.strip()
+        elif k == "summary_modules":
+            if not isinstance(v, dict):
+                errors.append("summary_modules must be an object")
+                continue
+            clean[k] = normalize_summary_modules(v)
+        elif k == "enabled_vocab_packs":
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                errors.append("enabled_vocab_packs must be a list of strings")
+                continue
+            seen: set[str] = set()
+            packs: list[str] = []
+            for x in v:
+                s = x.strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    packs.append(s)
+            clean[k] = packs
+        elif k in ("auto_stop_idle_min", "standby_audio_remind_s", "standby_audio_cooldown_min"):
+            bounds = {
+                "auto_stop_idle_min": (1, 60),
+                "standby_audio_remind_s": (5, 120),
+                "standby_audio_cooldown_min": (1, 60),
+            }
+            lo, hi = bounds[k]
+            if isinstance(v, bool) or not isinstance(v, int):
+                errors.append(f"{k} must be an integer")
+                continue
+            clean[k] = max(lo, min(hi, v))
+        elif k == "summary_api_key_env":
+            if not isinstance(v, str):
+                errors.append("summary_api_key_env must be a string")
+                continue
+            ok_env, env_val = _validate_env_var_name(v)
+            if not ok_env:
+                errors.append(env_val)
+                continue
+            clean[k] = env_val
+        elif k == "summary_base_url":
+            if not isinstance(v, str):
+                errors.append("summary_base_url must be a string")
+                continue
+            ok_url, url_val = _validate_http_base_url(v)
+            if not ok_url:
+                errors.append(f"summary_base_url: {url_val}")
+                continue
+            clean[k] = url_val
+        elif k in ("x", "y"):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                errors.append(f"{k} must be an integer or null")
+                continue
+            clean[k] = v
+        else:
+            ref = defaults[k]
+            if isinstance(ref, bool):
+                if not isinstance(v, bool):
+                    errors.append(f"{k} must be a boolean")
+                    continue
+                clean[k] = v
+            elif isinstance(ref, int):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    errors.append(f"{k} must be an integer")
+                    continue
+                if k in _INT_ENUM_CONFIG and v not in _INT_ENUM_CONFIG[k]:
+                    errors.append(f"invalid {k} {v!r}")
+                    continue
+                if k in _INT_BOUNDS_CONFIG:
+                    lo, hi = _INT_BOUNDS_CONFIG[k]
+                    if v < lo or v > hi:
+                        errors.append(f"{k} must be between {lo} and {hi}")
+                        continue
+                clean[k] = v
+            elif isinstance(ref, float):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    errors.append(f"{k} must be a number")
+                    continue
+                fval = float(v)
+                if not math.isfinite(fval):
+                    errors.append(f"{k} must be a finite number")
+                    continue
+                if k in _FLOAT_BOUNDS_CONFIG:
+                    lo, hi = _FLOAT_BOUNDS_CONFIG[k]
+                    if fval < lo or fval > hi:
+                        errors.append(f"{k} must be between {lo} and {hi}")
+                        continue
+                clean[k] = fval
+            elif isinstance(ref, str):
+                if not isinstance(v, str):
+                    errors.append(f"{k} must be a string")
+                    continue
+                clean[k] = v
+            else:
+                clean[k] = v
+    return clean, errors
+
+
+def _ws_accept_key(client_key: str) -> str:
+    digest = hashlib.sha1((client_key.strip() + _WS_MAGIC_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _ws_encode_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """Encode an unmasked server-to-client RFC 6455 frame."""
+    header = bytearray()
+    header.append(0x80 | (opcode & 0x0F))
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n <= 0xFFFF:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
+
+
+class _WSFragState:
+    __slots__ = ("opcode", "fragments", "total_len")
+
+    def __init__(self) -> None:
+        self.opcode: int | None = None
+        self.fragments: list[bytes] = []
+        self.total_len: int = 0
+
+    def reset(self) -> None:
+        self.opcode = None
+        self.fragments.clear()
+        self.total_len = 0
+
+
+async def _ws_read_frame(
+    reader: asyncio.StreamReader,
+    frag_state: _WSFragState | None = None,
+) -> tuple[int, bytes] | None:
+    """Read one masked client-to-server RFC 6455 frame (preserving fragmentation across control frames)."""
+    state = frag_state if frag_state is not None else _WSFragState()
+
+    while True:
+        try:
+            hdr = await reader.readexactly(2)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            return None
+        b0, b1 = hdr[0], hdr[1]
+        if b0 & 0x70:
+            raise ValueError("ws_protocol_rsv_nonzero")
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+            raise ValueError("ws_protocol_reserved_opcode")
+        masked = bool(b1 & 0x80)
+        if not masked:
+            raise ValueError("ws_protocol_unmasked_client_frame")
+
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+
+        if length > MAX_WS_FRAME_BYTES:
+            raise OverflowError("ws_frame_too_large")
+        if opcode < 0x8 and (state.total_len + length) > MAX_WS_FRAME_BYTES:
+            raise OverflowError("ws_frame_too_large")
+
+        mask_key = await reader.readexactly(4)
+        raw = await reader.readexactly(length) if length else b""
+        unmasked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw))
+
+        # Control frames (close=8, ping=9, pong=10) MUST NOT be fragmented and MUST be <= 125 bytes
+        if opcode >= 0x8:
+            if not fin or length > 125:
+                raise ValueError("ws_protocol_invalid_control_frame")
+            return opcode, unmasked
+
+        if opcode == 0x0:
+            if state.opcode is None:
+                raise ValueError("ws_protocol_unexpected_continuation")
+            state.fragments.append(unmasked)
+            state.total_len += len(unmasked)
+        else:
+            if state.opcode is not None:
+                raise ValueError("ws_protocol_interleaved_data_frame")
+            state.opcode = opcode
+            state.fragments = [unmasked]
+            state.total_len = len(unmasked)
+
+        if fin:
+            done_op = state.opcode
+            done_bytes = b"".join(state.fragments)
+            state.reset()
+            return done_op, done_bytes
+
+
+class _WSClient:
+    __slots__ = ("client_id", "writer", "queue")
+
+    def __init__(self, client_id: int, writer: asyncio.StreamWriter) -> None:
+        self.client_id = client_id
+        self.writer = writer
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=WS_CLIENT_QUEUE_MAX)
+
+
+class LocalWebBridge:
+    """Async HTTP/1.1 + WebSocket local control bridge running on a dedicated daemon thread."""
+
+    def __init__(
+        self,
+        adapter: BridgeAdapter,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        allowed_origins: list[str] | None = None,
+        token_path: Path = DEFAULT_TOKEN_PATH,
+        web_dist_dir: Path = DEFAULT_WEB_DIST_DIR,
+    ) -> None:
+        self.adapter = adapter
+        self.host = (host or "127.0.0.1").strip() or "127.0.0.1"
+        self.port = int(port)
+        self._extra_origins = normalize_bridge_origins(list(DEFAULT_HOSTED_ORIGINS) + list(allowed_origins or []))
+        self.token_path = Path(token_path)
+        self.web_dist_dir = Path(web_dist_dir)
+        self.token = load_or_create_bridge_token(self.token_path)
+
+        self.bound_port: int = 0
+        self.running: bool = False
+        self.start_error: str = ""
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self._thread: threading.Thread | None = None
+        self._ready_evt = threading.Event()
+        self._clients: dict[int, _WSClient] = {}
+        self._active_writers: set[asyncio.StreamWriter] = set()
+        self._ws_clients_count: int = 0
+        self._next_client_id: int = 1
+        self._event_seq: int = 0
+        self._seq_lock = threading.Lock()
+        self._analysis_lock = threading.Lock()
+        self._analysis_active: bool = False
+        self._analysis_cancel: threading.Event | None = None
+        self._analysis_thread: threading.Thread | None = None
+        self._analysis_job_id: int = 0
+
+    def _allowed_origins(self) -> set[str]:
+        p = self.bound_port or self.port
+        allowed = {
+            f"http://127.0.0.1:{p}",
+            f"http://localhost:{p}",
+            f"http://[::1]:{p}",
+        }
+        h_low = self.host.lower()
+        if h_low not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
+            h_fmt = f"[{h_low}]" if (":" in h_low and not h_low.startswith("[")) else h_low
+            allowed.add(f"http://{h_fmt}:{p}")
+        for orig in self._extra_origins:
+            allowed.add(orig)
+        cfg = self.adapter.get_config()
+        for orig in normalize_bridge_origins(list(getattr(cfg, "web_bridge_allowed_origins", []))):
+            allowed.add(orig)
+        return allowed
+
+    def _allowed_host_headers(self) -> set[str]:
+        p = self.bound_port or self.port
+        hosts = {
+            "127.0.0.1",
+            f"127.0.0.1:{p}",
+            "localhost",
+            f"localhost:{p}",
+            "[::1]",
+            f"[::1]:{p}",
+        }
+        h_low = self.host.lower()
+        if h_low not in ("0.0.0.0", "::"):
+            h_fmt = f"[{h_low}]" if (":" in h_low and not h_low.startswith("[")) else h_low
+            hosts.add(h_fmt)
+            hosts.add(f"{h_fmt}:{p}")
+        return hosts
+
+    def _is_host_allowed(self, headers: dict[str, str]) -> bool:
+        host_hdr = headers.get("host", "").strip().lower()
+        if not host_hdr:
+            return False
+        if self.host in ("0.0.0.0", "::"):
+            # Explicit multi-interface bind still requires non-empty valid Host header without whitespace
+            return not any(ch.isspace() for ch in host_hdr)
+        return host_hdr in self._allowed_host_headers()
+
+    def _check_origin(self, headers: dict[str, str]) -> tuple[bool, str]:
+        """Return (allowed, matched_origin). Rejects non-allowlisted browser Origins fail-closed."""
+        raw_origin = headers.get("origin", "").strip()
+        if not raw_origin:
+            return True, ""
+        norm = raw_origin.rstrip("/").lower()
+        if norm in self._allowed_origins():
+            return True, raw_origin.rstrip("/")
+        return False, ""
+
+    def _extract_bearer(self, headers: dict[str, str], query_params: dict[str, list[str]] | None = None) -> str:
+        auth = headers.get("authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        if query_params is not None:
+            toks = query_params.get("token")
+            if toks:
+                return toks[0].strip()
+        return ""
+
+    def _is_authorized(self, headers: dict[str, str], query_params: dict[str, list[str]] | None = None) -> bool:
+        cand = self._extract_bearer(headers, query_params=query_params)
+        if not cand:
+            return False
+        return hmac.compare_digest(cand.encode("utf-8"), self.token.encode("utf-8"))
+
+    def start(self, timeout: float = 3.0) -> bool:
+        if self.running:
+            return True
+        self.start_error = ""
+        self._ready_evt.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            daemon=True,
+            name="rhythm-web-bridge",
+        )
+        self._thread.start()
+        if not self._ready_evt.wait(timeout=timeout):
+            self.start_error = "Timed out starting local web bridge"
+            logger.warning("%s", self.start_error)
+            return False
+        return self.running
+
+    def stop(self, timeout: float = 3.0) -> None:
+        with self._analysis_lock:
+            if self._analysis_cancel is not None:
+                self._analysis_cancel.set()
+            ath = self._analysis_thread
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop)
+            try:
+                fut.result(timeout=timeout)
+            except Exception:
+                pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+        if ath is not None and ath.is_alive():
+            ath.join(timeout=min(1.5, timeout))
+        self._thread = None
+        self._loop = None
+        self._server = None
+        self.running = False
+        self.bound_port = 0
+        self._ws_clients_count = 0
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Thread-safe broadcast of a structured JSON event to all connected WS clients."""
+        if not self.running or self._ws_clients_count <= 0:
+            return
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        with self._seq_lock:
+            self._event_seq += 1
+            seq = self._event_seq
+        msg = {
+            "type": event_type,
+            "seq": seq,
+            "ts": round(time.time(), 3),
+            "data": payload,
+        }
+        frame = _ws_encode_frame(
+            0x1,
+            json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8"),
+        )
+        try:
+            loop.call_soon_threadsafe(self._fanout_frame, event_type, frame)
+        except RuntimeError:
+            pass
+
+    def _fanout_frame(self, event_type: str, frame: bytes) -> None:
+        for client in list(self._clients.values()):
+            q = client.queue
+            if q.full():
+                # Drop oldest queued frame for live streaming events so slow tabs never bloat RAM
+                if event_type in ("caption", "transcript_line", "status"):
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                else:
+                    continue
+            try:
+                q.put_nowait(frame)
+            except asyncio.QueueFull:
+                pass
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._start_server_async())
+            self.running = True
+            self._ready_evt.set()
+            loop.run_forever()
+        except Exception as exc:
+            self.start_error = str(exc)
+            self.running = False
+            logger.warning("Local web bridge failed to bind %s:%s (%s)", self.host, self.port, exc)
+            self._ready_evt.set()
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            loop.close()
+            self.running = False
+            self._ws_clients_count = 0
+
+    async def _start_server_async(self) -> None:
+        # On Windows, reuse_address=False prevents silently double-binding an occupied port
+        server = await asyncio.start_server(
+            self._handle_connection,
+            host=self.host,
+            port=self.port,
+            reuse_address=(os.name != "nt"),
+        )
+        self._server = server
+        if server.sockets:
+            self.bound_port = int(server.sockets[0].getsockname()[1])
+        logger.info("Local web bridge listening on http://%s:%d", self.host, self.bound_port)
+
+    async def _shutdown_async(self) -> None:
+        close_frame = _ws_encode_frame(0x8, struct.pack("!H", 1001))
+        for client in list(self._clients.values()):
+            # Make room for both CLOSE frame and None sentinel without racing writer.drain()
+            while client.queue.qsize() >= max(1, client.queue.maxsize - 1):
+                try:
+                    client.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                client.queue.put_nowait(close_frame)
+                client.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+        await asyncio.sleep(0.02)
+        for client in list(self._clients.values()):
+            try:
+                client.writer.close()
+            except Exception:
+                pass
+        self._clients.clear()
+        self._ws_clients_count = 0
+        for w in list(self._active_writers):
+            try:
+                w.close()
+            except Exception:
+                pass
+        self._active_writers.clear()
+        if self._server is not None:
+            self._server.close()
+            close_clients = getattr(self._server, "close_clients", None)
+            if callable(close_clients):
+                try:
+                    close_clients()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=0.5)
+            except asyncio.TimeoutError:
+                abort_clients = getattr(self._server, "abort_clients", None)
+                if callable(abort_clients):
+                    try:
+                        abort_clients()
+                    except Exception:
+                        pass
+            self._server = None
+
+    async def _send_http(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        body: bytes = b"",
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        origin: str = "",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        phrase = _STATUS_PHRASES.get(status, "OK")
+        lines = [
+            f"HTTP/1.1 {status} {phrase}",
+            f"Content-Length: {len(body)}",
+            "Connection: close",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+        ]
+        if body or status not in (204,):
+            lines.append(f"Content-Type: {content_type}")
+        if origin:
+            lines.append(f"Access-Control-Allow-Origin: {origin}")
+            lines.append("Vary: Origin")
+            lines.append("Access-Control-Allow-Private-Network: true")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                lines.append(f"{k}: {v}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+        writer.write(raw)
+        await writer.drain()
+
+    async def _send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        data: dict[str, Any],
+        *,
+        origin: str = "",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = json.dumps(data, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        await self._send_http(writer, status, body, origin=origin, extra_headers=extra_headers)
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        self._active_writers.add(writer)
+        ws_upgraded = False
+        matched_origin = ""
+        try:
+            try:
+                raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+                if len(raw_head) > MAX_HTTP_HEADER_BYTES:
+                    await self._send_json(writer, 413, {"error": "headers_too_large"})
+                    return
+            except asyncio.LimitOverrunError:
+                await self._send_json(writer, 413, {"error": "headers_too_large"})
+                return
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, OSError):
+                return
+
+            head_text = raw_head[:-4].decode("latin-1")
+            head_lines = head_text.split("\r\n")
+            if not head_lines:
+                await self._send_json(writer, 400, {"error": "empty_request"})
+                return
+            req_parts = head_lines[0].split(" ", 2)
+            if len(req_parts) != 3:
+                await self._send_json(writer, 400, {"error": "malformed_request_line"})
+                return
+            method, target, _proto = req_parts[0].upper(), req_parts[1], req_parts[2]
+
+            headers: dict[str, str] = {}
+            for ln in head_lines[1:]:
+                if ":" not in ln:
+                    continue
+                k, v = ln.split(":", 1)
+                kl = k.strip().lower()
+                if kl in ("host", "origin", "content-length") and kl in headers:
+                    await self._send_json(writer, 400, {"error": f"duplicate_{kl}_header"})
+                    return
+                headers[kl] = v.strip()
+
+            if not self._is_host_allowed(headers):
+                await self._send_json(writer, 403, {"error": "forbidden_host"})
+                return
+
+            origin_ok, matched_origin = self._check_origin(headers)
+            if not origin_ok:
+                await self._send_json(writer, 403, {"error": "forbidden_origin"})
+                return
+
+            parsed = urlsplit(target)
+            path = parsed.path or "/"
+            query = parse_qs(parsed.query, keep_blank_values=False)
+
+            if method == "OPTIONS":
+                cors_extra = {
+                    "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                    "Access-Control-Max-Age": "600",
+                }
+                if not matched_origin:
+                    cors_extra["Access-Control-Allow-Private-Network"] = "true"
+                await self._send_http(
+                    writer,
+                    204,
+                    b"",
+                    origin=matched_origin,
+                    extra_headers=cors_extra,
+                )
+                return
+
+            # WebSocket upgrade on /ws
+            if path == "/ws":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=matched_origin)
+                    return
+                if headers.get("upgrade", "").lower() != "websocket":
+                    await self._send_json(writer, 426, {"error": "websocket_upgrade_required"}, origin=matched_origin)
+                    return
+                if headers.get("sec-websocket-version", "").strip() != "13":
+                    await self._send_json(
+                        writer,
+                        426,
+                        {"error": "unsupported_ws_version"},
+                        origin=matched_origin,
+                        extra_headers={"Sec-WebSocket-Version": "13"},
+                    )
+                    return
+                if not self._is_authorized(headers, query_params=query):
+                    await self._send_json(writer, 401, {"error": "unauthorized"}, origin=matched_origin)
+                    return
+                ws_key = headers.get("sec-websocket-key", "").strip()
+                if not ws_key or not ws_key.isascii() or any(ch.isspace() for ch in ws_key):
+                    await self._send_json(writer, 400, {"error": "invalid_ws_key"}, origin=matched_origin)
+                    return
+                if len(self._clients) >= MAX_WS_CLIENTS:
+                    await self._send_json(writer, 503, {"error": "too_many_ws_clients"}, origin=matched_origin)
+                    return
+                ws_upgraded = True
+                await self._handle_websocket(reader, writer, ws_key, matched_origin)
+                return
+
+            # Read request body if Content-Length present
+            body_bytes = b""
+            if method in ("POST", "PATCH", "PUT"):
+                if "transfer-encoding" in headers:
+                    await self._send_json(writer, 501, {"error": "transfer_encoding_not_supported"}, origin=matched_origin)
+                    return
+                raw_cl = headers.get("content-length", "0").strip()
+                try:
+                    cl = int(raw_cl)
+                except ValueError:
+                    await self._send_json(writer, 400, {"error": "invalid_content_length"}, origin=matched_origin)
+                    return
+                if cl < 0 or cl > MAX_HTTP_BODY_BYTES:
+                    await self._send_json(writer, 413, {"error": "body_too_large"}, origin=matched_origin)
+                    return
+                if cl > 0:
+                    body_bytes = await asyncio.wait_for(reader.readexactly(cl), timeout=10.0)
+
+            await self._dispatch_http(method, path, query, headers, body_bytes, writer, matched_origin)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        except Exception:
+            logger.exception("Bridge request error")
+            if not ws_upgraded:
+                try:
+                    await self._send_json(writer, 500, {"error": "internal_server_error"}, origin=matched_origin)
+                except Exception:
+                    pass
+        finally:
+            self._active_writers.discard(writer)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _dispatch_http(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+        body_bytes: bytes,
+        writer: asyncio.StreamWriter,
+        origin: str,
+    ) -> None:
+        # 1. Unauthenticated metadata-only handshake (CONTRACTS.md Section 5)
+        if path == "/api/health":
+            if method != "GET":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                return
+            cfg = self.adapter.get_config()
+            payload = {
+                "app": "rhythm-asr",
+                "engine_version": ENGINE_VERSION,
+                "api_version": API_VERSION,
+                "ui_mode": cfg.ui_mode,
+                "paired": self._is_authorized(headers),
+                "port": self.bound_port or self.port,
+                "ws_path": "/ws",
+                "obs_path": "/obs",
+            }
+            await self._send_json(writer, 200, payload, origin=origin)
+            return
+
+        # 2. Authenticated /api/* routes (header bearer token strictly required)
+        if path.startswith("/api/"):
+            if not self._is_authorized(headers):
+                await self._send_json(writer, 401, {"error": "unauthorized"}, origin=origin)
+                return
+
+            if path == "/api/state":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                    return
+                state = await asyncio.to_thread(self.adapter.get_state_snapshot)
+                state.setdefault("api_version", API_VERSION)
+                state.setdefault("engine_version", ENGINE_VERSION)
+                state.setdefault("look_presets", list(LOOK_PRESETS.keys()))
+                state.setdefault("model_presets", list(MODEL_PRESETS.keys()))
+                state.setdefault(
+                    "vocab_packs",
+                    [
+                        {
+                            "pack_id": pk.pack_id,
+                            "title": pk.title,
+                            "description": pk.description,
+                            "rule_count": pk.rule_count,
+                        }
+                        for pk in list_vocab_packs()
+                    ],
+                )
+                state.setdefault(
+                    "analysis_modules",
+                    [
+                        {
+                            "key": m.key,
+                            "label": m.label,
+                            "description": m.description,
+                            "requires_llm": m.requires_llm,
+                        }
+                        for m in ANALYSIS_MODULES
+                    ],
+                )
+                await self._send_json(writer, 200, state, origin=origin)
+                return
+
+            if path == "/api/transcript":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                    return
+                q_text = (query.get("query") or [""])[0]
+                sp_filter = (query.get("speaker") or [""])[0]
+                try:
+                    offset = max(0, int((query.get("offset") or ["0"])[0]))
+                    limit = max(1, min(2000, int((query.get("limit") or ["500"])[0])))
+                except ValueError:
+                    await self._send_json(writer, 400, {"error": "invalid_pagination"}, origin=origin)
+                    return
+                entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
+                if q_text.strip() or sp_filter.strip():
+                    matches = search_transcript_entries(entries, query=q_text, speaker_filter=sp_filter)
+                    page = matches[offset : offset + limit]
+                    items = [
+                        {"index": m.entry_index, "line": m.line, "spans": [list(sp) for sp in m.spans]}
+                        for m in page
+                    ]
+                    total = len(matches)
+                else:
+                    page_lines = entries[offset : offset + limit]
+                    items = [
+                        {"index": offset + i, "line": ln, "spans": []}
+                        for i, ln in enumerate(page_lines)
+                    ]
+                    total = len(entries)
+                await self._send_json(
+                    writer,
+                    200,
+                    {"total": total, "session_total": len(entries), "offset": offset, "limit": limit, "items": items},
+                    origin=origin,
+                )
+                return
+
+            if path == "/api/config":
+                if method != "PATCH":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                    return
+                try:
+                    raw_patch = _loads_strict_json(body_bytes) if body_bytes else {}
+                except Exception:
+                    await self._send_json(writer, 400, {"error": "invalid_json"}, origin=origin)
+                    return
+                clean, errs = sanitize_config_patch(raw_patch)
+                if errs:
+                    await self._send_json(writer, 400, {"error": "invalid_config_patch", "details": errs}, origin=origin)
+                    return
+                updated = await asyncio.to_thread(self.adapter.patch_config, clean)
+                self.publish("config_updated", {"config": updated})
+                await self._send_json(writer, 200, {"ok": True, "config": updated}, origin=origin)
+                return
+
+            if path == "/api/ollama/models":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                    return
+                cfg = self.adapter.get_config()
+                provider = ((query.get("provider") or [cfg.summary_provider or "ollama"])[0]).strip().lower()
+                if provider not in ("ollama", "lmstudio", "openai_compat"):
+                    await self._send_json(writer, 400, {"error": "invalid_provider"}, origin=origin)
+                    return
+                raw_base_url = ((query.get("base_url") or [cfg.summary_base_url or ""])[0]).strip()
+                ok_url, base_url = _validate_http_base_url(raw_base_url)
+                if not ok_url:
+                    await self._send_json(writer, 400, {"error": base_url}, origin=origin)
+                    return
+                raw_env = ((query.get("api_key_env") or [cfg.summary_api_key_env or ""])[0]).strip()
+                ok_env, api_key_env = _validate_env_var_name(raw_env)
+                if not ok_env:
+                    await self._send_json(writer, 400, {"error": api_key_env}, origin=origin)
+                    return
+                vram_mb = await asyncio.to_thread(self.adapter.get_vram_mb)
+                rec = suggest_ollama_model(vram_mb)
+                try:
+                    models = await asyncio.to_thread(
+                        list_backend_models,
+                        provider,
+                        base_url=base_url,
+                        api_key_env=api_key_env,
+                        timeout=3.0,
+                    )
+                    await self._send_json(
+                        writer,
+                        200,
+                        {
+                            "ok": True,
+                            "provider": provider,
+                            "models": models,
+                            "vram_mb": vram_mb,
+                            "recommendation": rec,
+                        },
+                        origin=origin,
+                    )
+                except Exception as exc:
+                    await self._send_json(
+                        writer,
+                        200,
+                        {
+                            "ok": False,
+                            "provider": provider,
+                            "models": [],
+                            "error": str(exc),
+                            "vram_mb": vram_mb,
+                            "recommendation": rec,
+                        },
+                        origin=origin,
+                    )
+                return
+
+            if path == "/api/action":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                    return
+                try:
+                    req = _loads_strict_json(body_bytes) if body_bytes else {}
+                except Exception:
+                    await self._send_json(writer, 400, {"error": "invalid_json"}, origin=origin)
+                    return
+                if not isinstance(req, dict) or not isinstance(req.get("action"), str):
+                    await self._send_json(writer, 400, {"error": "missing_action"}, origin=origin)
+                    return
+                action = req["action"].strip()
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+                if action in ("catch_me_up", "save_replay_clip"):
+                    issue_num = 5 if action == "catch_me_up" else 4
+                    await self._send_json(
+                        writer,
+                        501,
+                        {"error": "planned_v2_1", "action": action, "issue": issue_num},
+                        origin=origin,
+                    )
+                    return
+                if action == "analyze":
+                    status, resp = await self._start_analysis_job(params)
+                    await self._send_json(writer, status, resp, origin=origin)
+                    return
+                if action == "cancel_analyze":
+                    cancelled = self._cancel_analysis_job()
+                    await self._send_json(writer, 200, {"ok": True, "cancelled": cancelled}, origin=origin)
+                    return
+
+                try:
+                    result = await asyncio.to_thread(self.adapter.run_action, action, params)
+                    code = 200 if result.get("ok", True) else int(result.get("status", 400))
+                    await self._send_json(writer, code, result, origin=origin)
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"ok": False, "error": str(exc)}, origin=origin)
+                return
+
+            await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+            return
+
+        # 3. OBS transparent Browser Source route (#7 hook) & static PWA bundle (#11 hook)
+        if method != "GET":
+            await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+            return
+
+        if path == "/obs":
+            dist = self.web_dist_dir
+            if dist.is_dir():
+                root_resolved = dist.resolve()
+                obs_candidate = dist / "obs.html"
+                if obs_candidate.exists() or obs_candidate.is_symlink():
+                    obs_resolved = _resolve_within_dist(obs_candidate, root_resolved)
+                    if obs_resolved is None:
+                        await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+                        return
+                    if obs_resolved.is_file():
+                        await self._send_static_file(writer, obs_resolved, root_resolved, origin=origin)
+                        return
+            await self._send_http(
+                writer,
+                200,
+                _OBS_PLACEHOLDER_HTML.encode("utf-8"),
+                content_type="text/html; charset=utf-8",
+                origin=origin,
+            )
+            return
+
+        await self._serve_static_or_fallback(writer, path, origin=origin)
+
+    async def _serve_static_or_fallback(
+        self,
+        writer: asyncio.StreamWriter,
+        req_path: str,
+        *,
+        origin: str = "",
+    ) -> None:
+        decoded_path = unquote(req_path)
+        if "\x00" in decoded_path or "\\" in decoded_path:
+            await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+            return
+        dist = self.web_dist_dir
+        if not dist.is_dir():
+            if decoded_path in ("/", "/index.html"):
+                await self._send_http(
+                    writer,
+                    200,
+                    _LOCAL_FALLBACK_HTML.encode("utf-8"),
+                    content_type="text/html; charset=utf-8",
+                    origin=origin,
+                )
+            else:
+                await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+            return
+
+        rel = decoded_path.lstrip("/") or "index.html"
+        root_resolved = dist.resolve()
+        candidate = _resolve_within_dist(dist / rel, root_resolved)
+        if candidate is None:
+            await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+            return
+        if candidate.is_dir():
+            dir_idx = candidate / "index.html"
+            if dir_idx.exists() or dir_idx.is_symlink():
+                dir_resolved = _resolve_within_dist(dir_idx, root_resolved)
+                if dir_resolved is None:
+                    await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+                    return
+                candidate = dir_resolved
+            else:
+                candidate = dir_idx
+        if not candidate.is_file():
+            # SPA client-side route fallback to index.html if no file extension
+            spa_idx = root_resolved / "index.html"
+            if "." not in Path(rel).name and (spa_idx.exists() or spa_idx.is_symlink()):
+                spa_resolved = _resolve_within_dist(spa_idx, root_resolved)
+                if spa_resolved is None:
+                    await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+                    return
+                if spa_resolved.is_file():
+                    candidate = spa_resolved
+                else:
+                    await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+                    return
+            else:
+                await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+                return
+        await self._send_static_file(writer, candidate, root_resolved, origin=origin)
+
+    async def _send_static_file(
+        self,
+        writer: asyncio.StreamWriter,
+        file_path: Path,
+        root_resolved: Path,
+        *,
+        origin: str = "",
+    ) -> None:
+        safe_path = _resolve_within_dist(file_path, root_resolved)
+        if safe_path is None:
+            await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
+            return
+        ctype, _ = mimetypes.guess_type(str(safe_path))
+        if safe_path.suffix.lower() == ".webmanifest":
+            ctype = "application/manifest+json; charset=utf-8"
+        elif not ctype:
+            ctype = "application/octet-stream"
+        elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype = f"{ctype}; charset=utf-8"
+        data = await asyncio.to_thread(safe_path.read_bytes)
+        await self._send_http(writer, 200, data, content_type=ctype, origin=origin)
+
+    async def _start_analysis_job(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cfg = self.adapter.get_config()
+        entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
+        turns = parse_transcript_lines(entries)
+        if not turns:
+            return 400, {"ok": False, "error": "no_transcript_lines"}
+
+        provider = str(params.get("provider") or cfg.summary_provider or "ollama").strip().lower()
+        if provider not in ("ollama", "lmstudio", "openai_compat"):
+            return 400, {"ok": False, "error": "invalid_provider"}
+        model = str(params.get("model") or cfg.summary_model or "qwen3.5:9b").strip()
+        raw_base_url = str(
+            params["base_url"] if params.get("base_url") is not None else (cfg.summary_base_url or "")
+        ).strip()
+        ok_url, base_url = _validate_http_base_url(raw_base_url)
+        if not ok_url:
+            return 400, {"ok": False, "error": base_url}
+        raw_env = str(
+            params["api_key_env"] if params.get("api_key_env") is not None else (cfg.summary_api_key_env or "")
+        ).strip()
+        ok_env, api_key_env = _validate_env_var_name(raw_env)
+        if not ok_env:
+            return 400, {"ok": False, "error": api_key_env}
+        fast_no_think = bool(
+            params["fast_no_think"] if params.get("fast_no_think") is not None else cfg.summary_fast_no_think
+        )
+        raw_modules = params["modules"] if params.get("modules") is not None else cfg.summary_modules
+        modules = normalize_summary_modules(raw_modules)
+        unload_asr = bool(
+            params["unload_asr_gpu"] if params.get("unload_asr_gpu") is not None else cfg.summary_unload_asr_gpu
+        )
+        start_idx = params.get("start_index")
+        end_idx = params.get("end_index")
+        speaker_focus = str(params.get("speaker_focus") or "").strip()
+        isolate_speaker = bool(params.get("isolate_speaker", False))
+        custom_prompt = str(params.get("custom_prompt") or "").strip()
+
+        opts = AnalysisOptions(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            fast_no_think=fast_no_think,
+            modules=modules,
+            start_index=start_idx if isinstance(start_idx, int) and not isinstance(start_idx, bool) else None,
+            end_index=end_idx if isinstance(end_idx, int) and not isinstance(end_idx, bool) else None,
+            speaker_focus=speaker_focus,
+            isolate_speaker=isolate_speaker,
+            custom_prompt=custom_prompt,
+        )
+        try:
+            _filtered, llm_mods, has_custom, _want_stats = validate_analysis_options(turns, opts)
+        except Exception as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
+        with self._analysis_lock:
+            if self._analysis_active or (self._analysis_thread is not None and self._analysis_thread.is_alive()):
+                return 409, {"ok": False, "error": "analysis_already_running"}
+            self._analysis_active = True
+            self._analysis_job_id += 1
+            job_id = self._analysis_job_id
+            cancel_evt = threading.Event()
+            self._analysis_cancel = cancel_evt
+
+        needs_llm = bool(llm_mods or has_custom)
+        if needs_llm and unload_asr and provider in ("ollama", "lmstudio"):
+            try:
+                self.publish("analyzer_status", {"job_id": job_id, "message": "Unloading ASR GPU models..."})
+                await asyncio.to_thread(self.adapter.unload_gpu_models)
+            except Exception as exc:
+                with self._analysis_lock:
+                    self._analysis_active = False
+                    self._analysis_cancel = None
+                self.publish("analyzer_error", {"job_id": job_id, "error": str(exc), "cancelled": False})
+                return 500, {"ok": False, "error": "unload_gpu_failed"}
+
+        if cancel_evt.is_set() or not self.running:
+            with self._analysis_lock:
+                self._analysis_active = False
+                self._analysis_cancel = None
+            self.publish("analyzer_error", {"job_id": job_id, "error": "cancelled", "cancelled": True})
+            return 200, {"ok": False, "job_id": job_id, "cancelled": True}
+
+        def _worker() -> None:
+            try:
+                self.publish("analyzer_status", {"job_id": job_id, "message": "Running analysis..."})
+                md = run_analysis(
+                    turns,
+                    opts,
+                    source_label="Active Session",
+                    cancel_evt=cancel_evt,
+                    on_status=lambda msg: self.publish("analyzer_status", {"job_id": job_id, "message": msg}),
+                    on_token=lambda tok: self.publish("analyzer_chunk", {"job_id": job_id, "token": tok}),
+                )
+                self.publish("analyzer_done", {"job_id": job_id, "markdown": md})
+            except InterruptedError:
+                self.publish("analyzer_error", {"job_id": job_id, "error": "cancelled", "cancelled": True})
+            except Exception as exc:
+                self.publish("analyzer_error", {"job_id": job_id, "error": str(exc), "cancelled": False})
+            finally:
+                with self._analysis_lock:
+                    self._analysis_active = False
+                    if self._analysis_cancel is cancel_evt:
+                        self._analysis_cancel = None
+
+        th = threading.Thread(target=_worker, daemon=True, name=f"rhythm-bridge-analyze-{job_id}")
+        with self._analysis_lock:
+            self._analysis_thread = th
+        th.start()
+        return 202, {"ok": True, "job_id": job_id, "status": "started"}
+
+    def _cancel_analysis_job(self) -> bool:
+        with self._analysis_lock:
+            if self._analysis_cancel is not None and (
+                self._analysis_active or (self._analysis_thread is not None and self._analysis_thread.is_alive())
+            ):
+                self._analysis_cancel.set()
+                return True
+        return False
+
+    @staticmethod
+    def _try_enqueue_ws(client: _WSClient, frame: bytes) -> bool:
+        try:
+            client.queue.put_nowait(frame)
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    async def _handle_websocket(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        ws_key: str,
+        origin: str,
+    ) -> None:
+        cid: int | None = None
+        client: _WSClient | None = None
+        wtask: asyncio.Task[None] | None = None
+        close_payload: bytes | None = None
+        try:
+            accept = _ws_accept_key(ws_key)
+            hs_lines = [
+                "HTTP/1.1 101 Switching Protocols",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Accept: {accept}",
+            ]
+            if origin:
+                hs_lines.append(f"Access-Control-Allow-Origin: {origin}")
+                hs_lines.append("Vary: Origin")
+                hs_lines.append("Access-Control-Allow-Private-Network: true")
+            writer.write(("\r\n".join(hs_lines) + "\r\n\r\n").encode("latin-1"))
+            await writer.drain()
+
+            cid = self._next_client_id
+            self._next_client_id += 1
+            client = _WSClient(cid, writer)
+
+            # Enqueue initial hello snapshot BEFORE registering client so hello is guaranteed first
+            try:
+                snap = await asyncio.to_thread(self.adapter.get_state_snapshot)
+                caps = await asyncio.to_thread(self.adapter.get_caption_snapshot)
+                hello = {
+                    "type": "hello",
+                    "seq": self._event_seq,
+                    "ts": round(time.time(), 3),
+                    "data": {
+                        "api_version": API_VERSION,
+                        "engine_version": ENGINE_VERSION,
+                        "state": snap,
+                        "captions": caps,
+                    },
+                }
+                hello_bytes = json.dumps(hello, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                client.queue.put_nowait(_ws_encode_frame(0x1, hello_bytes))
+            except Exception:
+                pass
+
+            self._clients[cid] = client
+            self._ws_clients_count = len(self._clients)
+
+            async def _writer_task() -> None:
+                try:
+                    while True:
+                        frame = await client.queue.get()
+                        if frame is None:
+                            break
+                        writer.write(frame)
+                        await writer.drain()
+                except (ConnectionError, OSError, asyncio.CancelledError):
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+            wtask = asyncio.create_task(_writer_task())
+            frag_state = _WSFragState()
+            while True:
+                res = await _ws_read_frame(reader, frag_state)
+                if res is None:
+                    break
+                opcode, payload = res
+                if opcode == 0x8:  # CLOSE
+                    close_payload = payload[:2]
+                    break
+                if opcode == 0x9:  # PING
+                    if not self._try_enqueue_ws(client, _ws_encode_frame(0xA, payload)):
+                        close_payload = struct.pack("!H", 1008)
+                        break
+                elif opcode == 0x1:  # TEXT
+                    try:
+                        msg = _loads_strict_json(payload)
+                    except Exception:
+                        continue
+                    if isinstance(msg, dict) and msg.get("type") == "ping":
+                        pong = json.dumps(
+                            {"type": "pong", "ts": round(time.time(), 3)},
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8")
+                        if not self._try_enqueue_ws(client, _ws_encode_frame(0x1, pong)):
+                            close_payload = struct.pack("!H", 1008)
+                            break
+        except (ValueError, OverflowError) as exc:
+            code = 1009 if isinstance(exc, OverflowError) else 1002
+            close_payload = struct.pack("!H", code)
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            if cid is not None:
+                self._clients.pop(cid, None)
+                self._ws_clients_count = len(self._clients)
+            if client is not None and wtask is not None:
+                needed = 2 if close_payload is not None else 1
+                while client.queue.qsize() > max(0, client.queue.maxsize - needed):
+                    try:
+                        client.queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                if close_payload is not None:
+                    try:
+                        client.queue.put_nowait(_ws_encode_frame(0x8, close_payload))
+                    except asyncio.QueueFull:
+                        pass
+                try:
+                    client.queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    wtask.cancel()
+                try:
+                    await asyncio.wait_for(wtask, timeout=0.5)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    wtask.cancel()

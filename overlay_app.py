@@ -14,6 +14,7 @@ Hotkeys:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import ctypes
 import gc
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from dataclasses import asdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -37,6 +39,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     Qt,
+    QThread,
     QTimer,
     QUrl,
     QVariantAnimation,
@@ -68,6 +71,9 @@ from PySide6.QtWidgets import (
 from engine import SAMPLE_RATE, ParakeetUnifiedEngine
 from gui_config import (
     OverlayConfig,
+    apply_look_preset,
+    apply_model_preset,
+    detect_gpu_vram_mb,
     load_config,
     save_config,
 )
@@ -78,6 +84,7 @@ from speaker_id import SpeakerDiarizer, speaker_color
 from telemetry import TelemetryLogger
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
 from ui_theme import UI_THEMES, build_stylesheet
+from web_bridge import LocalWebBridge
 
 APP_DIR = Path(__file__).resolve().parent
 MODEL_DIR = APP_DIR / "models" / "parakeet-unified-en-0.6b-streaming-240ms"
@@ -1561,6 +1568,288 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
+def _qt_argb_to_css_hex(color_hex: str) -> str:
+    """Convert Qt #AARRGGBB hex (e.g. #FF8ECAE6) to CSS #RRGGBB (#8ECAE6) for web/OBS clients."""
+    s = (color_hex or "").strip()
+    if len(s) == 9 and s.startswith("#"):
+        return f"#{s[3:]}"
+    return s
+
+
+class QtBridgeAdapter(QObject):
+    """Thread-safe adapter marshaling LocalWebBridge HTTP/WS requests onto the Qt GUI main thread."""
+
+    _invoke_req = Signal(object, object)  # (callable, concurrent.futures.Future)
+
+    def __init__(self, ctrl: "OverlayApp") -> None:
+        super().__init__(ctrl)
+        self.ctrl = ctrl
+        self._lock = threading.Lock()
+        self._closing = False
+        self._pending_futures: set[concurrent.futures.Future] = set()
+        self._cached_vram_mb: int | None = None
+        self._devices_cache: tuple[float, list[str]] = (0.0, [])
+        self._invoke_req.connect(self._on_invoke_req, Qt.ConnectionType.QueuedConnection)
+
+    def begin_shutdown(self) -> None:
+        with self._lock:
+            self._closing = True
+            pending = list(self._pending_futures)
+            self._pending_futures.clear()
+        for fut in pending:
+            if not fut.done():
+                try:
+                    fut.set_exception(RuntimeError("app_shutting_down"))
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+    def _on_invoke_req(self, fn, fut: concurrent.futures.Future) -> None:
+        if self._closing:
+            if not fut.done():
+                try:
+                    fut.set_exception(RuntimeError("app_shutting_down"))
+                except concurrent.futures.InvalidStateError:
+                    pass
+            return
+        if not fut.set_running_or_notify_cancel():
+            return
+        try:
+            res = fn()
+        except Exception as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(res)
+
+    def _call_on_qt(self, fn, timeout: float = 5.0):
+        if QThread.currentThread() == self.thread():
+            if self._closing:
+                raise RuntimeError("app_shutting_down")
+            return fn()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("app_shutting_down")
+            self._pending_futures.add(fut)
+        try:
+            self._invoke_req.emit(fn, fut)
+            return fut.result(timeout=timeout)
+        finally:
+            with self._lock:
+                self._pending_futures.discard(fut)
+
+    def get_config(self) -> OverlayConfig:
+        return self.ctrl.cfg
+
+    def get_vram_mb(self) -> int:
+        if self._cached_vram_mb is None:
+            self._cached_vram_mb = detect_gpu_vram_mb()
+        return self._cached_vram_mb
+
+    def _list_devices_cached(self) -> list[str]:
+        now = time.monotonic()
+        ts, names = self._devices_cache
+        if (now - ts) > 5.0 or not names:
+            names = list_loopback_names()
+            self._devices_cache = (now, names)
+        return list(names)
+
+    def get_caption_snapshot(self) -> list[dict]:
+        def _do() -> list[dict]:
+            return self.ctrl._serialize_caption_lines()
+        return self._call_on_qt(_do)
+
+    def get_transcript_entries(self) -> list[str]:
+        return self._call_on_qt(lambda: self.ctrl.transcript.entries)
+
+    def get_state_snapshot(self) -> dict:
+        devices = self._list_devices_cached()
+
+        def _do() -> dict:
+            c = self.ctrl
+            sp_list = [
+                {"id": sid, "label": lbl, "color": _qt_argb_to_css_hex(speaker_color(sid))}
+                for sid, lbl in c.diarizer.list_speakers()
+            ]
+            return {
+                "state": c.last_state,
+                "status": c.last_status,
+                "running": bool(c.worker.running),
+                "has_loaded_gpu_models": c.has_loaded_gpu_models(),
+                "config": asdict(c.cfg),
+                "speakers": sp_list,
+                "saved_voiceprints": c.diarizer.list_saved_voiceprints(),
+                "devices": devices,
+                "transcript_count": c.transcript.record_count,
+                "transcript_tail": c.transcript.tail_entries(100),
+                "bound_filename": c.transcript.bound_filename,
+                "has_unsaved": c.transcript.has_unsaved,
+                "logging_enabled": bool(c.cfg.transcript_logging_enabled),
+            }
+
+        return self._call_on_qt(_do)
+
+    def patch_config(self, updates: dict) -> dict:
+        def _do() -> dict:
+            c = self.ctrl
+            cfg = c.cfg
+            need_switch = False
+            need_restart = False
+            need_live_params = False
+            need_theme = False
+            need_speaker_cfg = False
+
+            for k, v in updates.items():
+                if not hasattr(cfg, k):
+                    continue
+                old = getattr(cfg, k)
+                if old == v:
+                    continue
+                if k == "transcript_logging_enabled":
+                    flushed = c.transcript.force_flush(cfg, logging_enabled=bool(old))
+                    if not v:
+                        c.transcript.flush_disk_sync()
+                    if old and flushed is not None:
+                        idx, line = flushed
+                        if idx >= 0 and line:
+                            if c.settings_win and c.settings_win.isVisible():
+                                c.settings_win.sync_transcript_view()
+                            c._publish_transcript_event("append")
+                setattr(cfg, k, v)
+                if k in ("device", "provider", "speaker_model", "refiner_model", "refiner_precision", "refiner_enabled", "speaker_id_enabled"):
+                    need_switch = True
+                elif k == "capture_block_ms":
+                    need_restart = True
+                elif k in ("step_chunks", "right_frames", "use_agc"):
+                    need_live_params = True
+                elif k == "ui_theme":
+                    need_theme = True
+                elif k in ("speaker_threshold", "speaker_max_count", "speaker_use_vad"):
+                    need_speaker_cfg = True
+
+            if need_theme:
+                c.apply_ui_theme(cfg.ui_theme, persist=False)
+            if need_speaker_cfg and not need_switch:
+                c.diarizer.configure(
+                    cfg.speaker_threshold,
+                    cfg.speaker_max_count,
+                    model_choice=cfg.speaker_model,
+                    provider=cfg.provider,
+                    use_vad=cfg.speaker_use_vad,
+                )
+            if need_switch:
+                c.switch_models(reason="web bridge config patch", notify_bridge=False)
+            elif need_restart:
+                save_config(cfg)
+                c.worker.restart()
+            elif need_live_params:
+                save_config(cfg)
+                c.worker.apply_live_engine_params()
+
+            c.apply_overlay_settings(notify_bridge=False)
+            return asdict(cfg)
+
+        return self._call_on_qt(_do)
+
+    def unload_gpu_models(self) -> None:
+        self._call_on_qt(self.ctrl.unload_gpu_models)
+
+    def run_action(self, action: str, params: dict) -> dict:
+        def _do() -> dict:
+            c = self.ctrl
+            if action == "toggle_live":
+                c.toggle_live()
+                return {"ok": True, "running": bool(c.worker.running)}
+            if action == "start_live":
+                if not c.worker.running:
+                    c.toggle_live()
+                return {"ok": True, "running": bool(c.worker.running)}
+            if action == "pause_live":
+                if c.worker.running:
+                    c.toggle_live()
+                return {"ok": True, "running": bool(c.worker.running)}
+            if action == "unload_gpu":
+                c.unload_gpu_models()
+                return {"ok": True, "has_loaded_gpu_models": c.has_loaded_gpu_models()}
+            if action == "toggle_lock":
+                c.toggle_lock()
+                return {"ok": True, "locked": bool(c.cfg.locked)}
+            if action == "toggle_visible":
+                c.toggle_visible()
+                return {"ok": True, "visible": bool(c.cfg.visible)}
+            if action == "locate_box":
+                c.locate_box()
+                return {"ok": True}
+            if action == "test_caption":
+                c.show_test_caption()
+                return {"ok": True}
+            if action == "snap_bottom_center":
+                c.overlay.snap_bottom_center()
+                return {"ok": True}
+            if action == "rename_speaker":
+                sid = str(params.get("speaker_id") or "").strip()
+                new_name = str(params.get("new_name") or "").strip()
+                if not sid:
+                    raise ValueError("speaker_id is required")
+                canon = c.rename_speaker(sid, new_name)
+                return {"ok": True, "speaker_id": canon}
+            if action == "merge_speakers":
+                src = str(params.get("source_id") or "").strip()
+                tgt = str(params.get("target_id") or "").strip()
+                if not src or not tgt or src == tgt:
+                    raise ValueError("distinct source_id and target_id are required")
+                ok = c.merge_speakers(src, tgt)
+                return {"ok": bool(ok)}
+            if action == "save_voiceprint":
+                sid = str(params.get("speaker_id") or "").strip()
+                if not sid:
+                    raise ValueError("speaker_id is required")
+                ok = c.save_speaker_voiceprint(sid)
+                return {"ok": bool(ok)}
+            if action == "delete_voiceprint":
+                name = str(params.get("name") or "").strip()
+                if not name:
+                    raise ValueError("name is required")
+                ok = c.delete_speaker_voiceprint(name)
+                return {"ok": bool(ok)}
+            if action == "reset_speakers":
+                c.reset_speakers()
+                return {"ok": True}
+            if action == "toggle_logging":
+                c.toggle_logging()
+                return {"ok": True, "logging_enabled": bool(c.cfg.transcript_logging_enabled)}
+            if action == "clear_transcript":
+                c.clear_transcript()
+                return {"ok": True}
+            if action == "save_transcript":
+                raw_name = str(params.get("filename") or "").strip()
+                clean_name = c.transcript.sanitize_filename(raw_name or c.transcript.bound_filename or c.transcript.default_filename())
+                target = c.transcript.target_dir(c.cfg) / clean_name
+                saved = c.transcript.save_to_file(
+                    target,
+                    c.cfg,
+                    bind_session=bool(params.get("bind", True)),
+                    include_pending=bool(c.cfg.transcript_logging_enabled),
+                )
+                c.last_saved_transcript_path = saved
+                c._sync_menus()
+                return {"ok": True, "filename": saved.name}
+            if action == "apply_look_preset":
+                name = str(params.get("name") or "").strip()
+                if not apply_look_preset(c.cfg, name):
+                    raise ValueError(f"unknown look preset: {name!r}")
+                c.apply_overlay_settings()
+                return {"ok": True, "config": asdict(c.cfg)}
+            if action == "apply_model_preset":
+                name = str(params.get("name") or "").strip()
+                if not apply_model_preset(c.cfg, name):
+                    raise ValueError(f"unknown model preset: {name!r}")
+                c.switch_models(reason=f"web preset '{name}'")
+                return {"ok": True, "config": asdict(c.cfg)}
+            raise ValueError(f"unknown action: {action!r}")
+
+        return self._call_on_qt(_do)
+
+
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str)
     speaker_polished = Signal(int, str)
@@ -1590,12 +1879,20 @@ class OverlayApp(QObject):
         )
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
+        self._logical_caption_lines: list[DisplayLine] = []
         self.telemetry = TelemetryLogger(APP_DIR / "telemetry", enabled=bool(self.cfg.telemetry_enabled))
         self._sync_telemetry_callbacks()
         self.overlay = CaptionOverlay(self.cfg)
         self.worker = CaptureWorker(self.cfg, self.diarizer)
         self.worker.telemetry = self.telemetry
         self.standby_watchdog = StandbyAudioWatchdog(self.cfg)
+        self.bridge_adapter = QtBridgeAdapter(self)
+        self.web_bridge = LocalWebBridge(
+            self.bridge_adapter,
+            host=self.cfg.web_bridge_host,
+            port=self.cfg.web_bridge_port,
+            allowed_origins=self.cfg.web_bridge_allowed_origins,
+        )
         self._reminder_pending: bool = False
         self._reminder_ts: float = 0.0
         self.settings_win: SettingsWindow | None = None
@@ -1677,13 +1974,70 @@ class OverlayApp(QObject):
         menu.addAction("Quit", self.qapp.quit)
         self.tray.setContextMenu(menu)
 
+    def _serialize_caption_lines(self) -> list[dict]:
+        out: list[dict] = []
+        use_colors = bool(self.cfg.speaker_colors_enabled)
+        for dl in self._logical_caption_lines:
+            color = _qt_argb_to_css_hex(speaker_color(dl.speaker_id)) if (use_colors and dl.speaker_id) else ""
+            out.append(
+                {
+                    "text": dl.text,
+                    "speaker_id": dl.speaker_id,
+                    "speaker_prefix": dl.speaker_prefix,
+                    "color": color,
+                }
+            )
+        return out
+
+    def _set_overlay_lines(self, dlines: list[DisplayLine]) -> None:
+        self._logical_caption_lines = list(dlines)
+        self.overlay.set_lines(dlines)
+        self._publish_captions()
+
+    def _publish_captions(self) -> None:
+        if self.web_bridge._ws_clients_count <= 0:
+            return
+        self.web_bridge.publish("caption", {"lines": self._serialize_caption_lines()})
+
+    def _publish_config(self) -> None:
+        if self.web_bridge._ws_clients_count <= 0:
+            return
+        self.web_bridge.publish("config_updated", {"config": asdict(self.cfg)})
+
+    def _publish_transcript_event(self, action: str = "update") -> None:
+        if self.web_bridge._ws_clients_count <= 0:
+            return
+        tail = self.transcript.tail_entries(1)
+        self.web_bridge.publish(
+            "transcript_line",
+            {
+                "action": action,
+                "count": self.transcript.record_count,
+                "tail_line": tail[0] if tail else "",
+            },
+        )
+
+    def _publish_speakers(self) -> None:
+        if self.web_bridge._ws_clients_count <= 0:
+            return
+        self.web_bridge.publish(
+            "speaker_update",
+            {
+                "speakers": [
+                    {"id": sid, "label": lbl, "color": _qt_argb_to_css_hex(speaker_color(sid))}
+                    for sid, lbl in self.diarizer.list_speakers()
+                ],
+                "saved_voiceprints": self.diarizer.list_saved_voiceprints(),
+            },
+        )
+
     def _render_buffer(self) -> None:
         dlines = self.buffer.display_lines(
             self.cfg,
             fits_px=self.overlay.make_fits_fn(),
             resolve_name=self.diarizer.display_name,
         )
-        self.overlay.set_lines(dlines)
+        self._set_overlay_lines(dlines)
 
     def _notify_tray(
         self,
@@ -1723,6 +2077,8 @@ class OverlayApp(QObject):
             self._on_state("off", "Paused · Standby (Ctrl+Alt+S to start)")
         if open_settings:
             self.show_settings()
+        if self.cfg.web_bridge_enabled:
+            self.web_bridge.start()
         if self.cfg.autostart_live:
             self._start_live_capture()
         else:
@@ -1745,6 +2101,7 @@ class OverlayApp(QObject):
             self.tray.contextMenu().setStyleSheet(qss)
         if persist:
             save_config(self.cfg)
+            self._publish_config()
 
     @staticmethod
     def _apply_win_titlebar_theme(widget: QWidget, dark: bool) -> None:
@@ -1811,6 +2168,9 @@ class OverlayApp(QObject):
             if tx_changed:
                 self.settings_win.sync_transcript_view()
             self.settings_win.refresh_speakers()
+        if tx_changed:
+            self._publish_transcript_event("update")
+        self._publish_speakers()
         return speaker_id
 
     def merge_speakers(self, source_id: str, target_id: str) -> bool:
@@ -1839,28 +2199,38 @@ class OverlayApp(QObject):
 
         vp_note = " (saved voiceprint updated)" if persisted else ""
         self._notify_tray(f"Merged '{src_label}' into '{tgt_label}'{vp_note}.", ms=2500)
+        if tx_changed:
+            self._publish_transcript_event("update")
+        self._publish_speakers()
         return True
 
-    def save_speaker_voiceprint(self, speaker_id: str) -> None:
+    def save_speaker_voiceprint(self, speaker_id: str) -> bool:
         try:
             saved_name = self.diarizer.save_voiceprint(speaker_id)
             self._notify_tray(
                 f"Saved voiceprint for '{saved_name}' across future sessions.",
                 ms=2500,
             )
+            self._publish_speakers()
+            return True
         except Exception as exc:
             self._notify_tray(str(exc), QSystemTrayIcon.MessageIcon.Warning, 2500)
+            return False
 
-    def delete_speaker_voiceprint(self, name: str) -> None:
+    def delete_speaker_voiceprint(self, name: str) -> bool:
         if self.diarizer.delete_voiceprint(name):
             self._notify_tray(f"Deleted saved voiceprint '{name}'.", ms=2000)
+            self._publish_speakers()
+            return True
+        return False
 
     def reset_speakers(self) -> None:
         self.diarizer.reset(keep_saved=True)
         self.buffer.clear()
-        self.overlay.set_lines([])
+        self._set_overlay_lines([])
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.refresh_speakers()
+        self._publish_speakers()
 
     def copy_recent_transcript(self) -> None:
         text = self.transcript.recent_text(self.cfg.copy_lines_count)
@@ -1877,6 +2247,7 @@ class OverlayApp(QObject):
         self._turn_start_seq = self.buffer.current_seq()
         if self.settings_win:
             self.settings_win.sync_transcript_view()
+        self._publish_transcript_event("clear")
 
     def has_loaded_gpu_models(self) -> bool:
         return bool(
@@ -1890,7 +2261,7 @@ class OverlayApp(QObject):
         if self.worker.running:
             self.worker.stop()
             self.buffer.clear()
-            self.overlay.set_lines([])
+            self._set_overlay_lines([])
         self.worker.unload_engine()
         self.refiner.unload()
         self.diarizer.unload()
@@ -1910,10 +2281,13 @@ class OverlayApp(QObject):
             self.transcript.flush_disk_sync()
             if flushed is not None:
                 idx, line = flushed
-                if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
-                    self.settings_win.sync_transcript_view()
+                if idx >= 0 and line:
+                    if self.settings_win and self.settings_win.isVisible():
+                        self.settings_win.sync_transcript_view()
+                    self._publish_transcript_event("append")
             self.cfg.transcript_logging_enabled = False
             save_config(self.cfg)
+            self._publish_config()
             last_path = self.transcript.session_file
             need_save_prompt = self.transcript.has_unsaved
             if not need_save_prompt and self.transcript.bound_filename:
@@ -1932,6 +2306,7 @@ class OverlayApp(QObject):
             self.transcript.force_flush(self.cfg, logging_enabled=False)
             self.cfg.transcript_logging_enabled = True
             save_config(self.cfg)
+            self._publish_config()
             self._sync_menus()
 
     def prompt_save_transcript(self, reason: str = "save_as") -> None:
@@ -2017,11 +2392,13 @@ class OverlayApp(QObject):
             self.transcript.flush_disk_sync()
             if flushed is not None:
                 idx, line = flushed
-                if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
-                    self.settings_win.sync_transcript_view()
+                if idx >= 0 and line:
+                    if self.settings_win and self.settings_win.isVisible():
+                        self.settings_win.sync_transcript_view()
+                    self._publish_transcript_event("append")
         self.worker.stop(emit_state=False)
         self.buffer.clear()
-        self.overlay.set_lines([])
+        self._set_overlay_lines([])
         unloaded = False
         if self.cfg.auto_stop_unload_gpu and self.has_loaded_gpu_models():
             self.worker.unload_engine()
@@ -2074,11 +2451,13 @@ class OverlayApp(QObject):
                 self.transcript.flush_disk_sync()
                 if flushed is not None:
                     idx, line = flushed
-                    if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
-                        self.settings_win.sync_transcript_view()
+                    if idx >= 0 and line:
+                        if self.settings_win and self.settings_win.isVisible():
+                            self.settings_win.sync_transcript_view()
+                        self._publish_transcript_event("append")
             self.worker.stop()
             self.buffer.clear()
-            self.overlay.set_lines([])
+            self._set_overlay_lines([])
             self._sync_standby_watchdog(clear_cooldown=True)
             self._sync_menus()
             if self.transcript.has_unsaved:
@@ -2089,7 +2468,7 @@ class OverlayApp(QObject):
             self._start_live_capture()
             self._sync_menus()
 
-    def switch_models(self, reason: str = "model switch") -> None:
+    def switch_models(self, reason: str = "model switch", *, notify_bridge: bool = True) -> None:
         """Cleanly stop active pipelines, unload superseded ONNX sessions, GC VRAM, and reload."""
         cfg = self.cfg
         save_config(cfg)
@@ -2140,6 +2519,8 @@ class OverlayApp(QObject):
         else:
             self._sync_standby_watchdog(clear_cooldown=False)
         self._sync_menus()
+        if notify_bridge:
+            self._publish_config()
 
     def toggle_lock(self) -> None:
         self.set_locked(not self.cfg.locked)
@@ -2151,6 +2532,7 @@ class OverlayApp(QObject):
         if not locked and self.cfg.visible:
             self.overlay.flash_guide("Unlocked: drag to move, Ctrl+Alt+L to lock", ms=3000)
         self._sync_menus()
+        self._publish_config()
 
     def toggle_visible(self) -> None:
         self.set_visible(not self.cfg.visible)
@@ -2160,6 +2542,7 @@ class OverlayApp(QObject):
         save_config(self.cfg)
         self.overlay.apply_config()
         self._sync_menus()
+        self._publish_config()
 
     def _sync_telemetry_callbacks(self) -> None:
         cb = self._emit_telemetry if self.telemetry.enabled else None
@@ -2190,7 +2573,7 @@ class OverlayApp(QObject):
             speaker_max_count=int(self.cfg.speaker_max_count),
         )
 
-    def apply_overlay_settings(self) -> None:
+    def apply_overlay_settings(self, *, notify_bridge: bool = True) -> None:
         save_config(self.cfg)
         was_telem = self.telemetry.enabled
         self.telemetry.set_enabled(bool(self.cfg.telemetry_enabled))
@@ -2202,6 +2585,8 @@ class OverlayApp(QObject):
         self.overlay.apply_config()
         self._render_buffer()
         self._sync_menus()
+        if notify_bridge:
+            self._publish_config()
 
     def _on_overlay_geometry(self, x: int, y: int, width: int) -> None:
         self.cfg.x, self.cfg.y, self.cfg.width = x, y, width
@@ -2215,6 +2600,7 @@ class OverlayApp(QObject):
                     self._analyzer_dialog.refresh_resume_state()
             except RuntimeError:
                 self._analyzer_dialog = None
+        self._publish_config()
 
     def _on_overlay_font(self, size: int) -> None:
         self.cfg.font_size = size
@@ -2228,6 +2614,7 @@ class OverlayApp(QObject):
                     self._analyzer_dialog.refresh_resume_state()
             except RuntimeError:
                 self._analyzer_dialog = None
+        self._publish_config()
 
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
@@ -2274,14 +2661,18 @@ class OverlayApp(QObject):
                     self._turn_spans.pop(oldest, None)
                 self._turn_start_seq = end_seq
                 logged_lines = [line for idx, line in finalized if idx >= 0 and line]
-                if logged_lines and self.settings_win and self.settings_win.isVisible():
-                    self.settings_win.schedule_transcript_sync()
+                if logged_lines:
+                    if self.settings_win and self.settings_win.isVisible():
+                        self.settings_win.schedule_transcript_sync()
+                    self._publish_transcript_event("append")
                 self._maybe_submit_refine(last_idx)
 
     def _on_transcript_refined(self, entry_idx: int, polished_text: str) -> None:
         updated = self.transcript.replace_entry_text(entry_idx, polished_text, self.cfg)
-        if updated and self.settings_win and self.settings_win.isVisible():
-            self.settings_win.schedule_transcript_sync()
+        if updated:
+            if self.settings_win and self.settings_win.isVisible():
+                self.settings_win.schedule_transcript_sync()
+            self._publish_transcript_event("update")
         if self.cfg.overlay_polish_enabled and entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
@@ -2301,6 +2692,9 @@ class OverlayApp(QObject):
             if updated:
                 self.settings_win.schedule_transcript_sync()
             self.settings_win.refresh_speakers()
+        if updated:
+            self._publish_transcript_event("update")
+        self._publish_speakers()
 
     def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:
         if not old_id or not canonical_id or old_id == canonical_id:
@@ -2316,10 +2710,14 @@ class OverlayApp(QObject):
             self.settings_win.refresh_speakers()
             if tx_changed:
                 self.settings_win.sync_transcript_view()
+        if tx_changed:
+            self._publish_transcript_event("update")
+        self._publish_speakers()
 
     def _on_speakers_changed(self) -> None:
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.refresh_speakers()
+        self._publish_speakers()
 
     def _on_tick(self) -> None:
         now = time.monotonic()
@@ -2327,7 +2725,7 @@ class OverlayApp(QObject):
             now - self.buffer.last_activity > self.cfg.clear_after_s
         ):
             self.buffer.clear()
-            self.overlay.set_lines([])
+            self._set_overlay_lines([])
         flushed = self.transcript.flush_if_quiet(
             now=now,
             cfg=self.cfg,
@@ -2341,8 +2739,10 @@ class OverlayApp(QObject):
                 oldest = next(iter(self._turn_spans))
                 self._turn_spans.pop(oldest, None)
             self._turn_start_seq = end_seq
-            if idx >= 0 and line and self.settings_win and self.settings_win.isVisible():
-                self.settings_win.schedule_transcript_sync()
+            if idx >= 0 and line:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event("append")
             self._maybe_submit_refine(idx, keep_tail_s=0.0)
 
     def _on_state(self, state: str, detail: str, reason: str = "") -> None:
@@ -2369,6 +2769,17 @@ class OverlayApp(QObject):
         if state == "live" and self.cfg.refiner_enabled and self.refiner.is_available():
             self.refiner.prewarm_async()
         self._sync_menus()
+        if self.web_bridge._ws_clients_count > 0:
+            self.web_bridge.publish(
+                "status",
+                {
+                    "state": state,
+                    "detail": detail,
+                    "reason": reason,
+                    "running": bool(self.worker.running),
+                    "has_loaded_gpu_models": self.has_loaded_gpu_models(),
+                },
+            )
         logger.info("State %s: %s", state, detail)
 
     def _on_tray_click(self, reason) -> None:
@@ -2405,6 +2816,8 @@ class OverlayApp(QObject):
         if self._analyzer_dialog is not None:
             self._analyzer_dialog.close()
             self._analyzer_dialog = None
+        self.bridge_adapter.begin_shutdown()
+        self.web_bridge.stop()
         self.standby_watchdog.stop()
         self.worker.stop()
         self.worker.unload_engine()

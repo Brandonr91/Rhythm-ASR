@@ -6,10 +6,40 @@ import json
 import subprocess
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from transcript_analyzer import default_summary_modules, normalize_summary_modules
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+VALID_UI_MODES = frozenset({"native_gui", "local_web", "hosted_pwa"})
+
+
+def normalize_bridge_origins(raw: object) -> list[str]:
+    """Validate and deduplicate strict scheme://host[:port] CORS/WS origins (never '*')."""
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        s = item.strip().rstrip("/")
+        if not s or "*" in s or any(ch.isspace() for ch in s):
+            continue
+        parts = urlsplit(s)
+        if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
+            continue
+        try:
+            _ = parts.port
+        except ValueError:
+            continue
+        if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+            continue
+        norm = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
 
 
 @dataclass
@@ -94,6 +124,7 @@ class OverlayConfig:
 
     # Engine & audio
     ui_theme: str = "Dark"            # Dark | OLED | Light (iOS 27.3 stylized menu)
+    ui_mode: str = "native_gui"       # native_gui | local_web | hosted_pwa (optional Local GUI always kept)
     provider: str = "cuda"            # cuda | cpu
     device: str = ""                  # "" = Windows default output loopback
     autostart_live: bool = True
@@ -103,6 +134,10 @@ class OverlayConfig:
     standby_audio_remind_enabled: bool = True   # 0-VRAM standby loopback reminder on sustained audio
     standby_audio_remind_s: int = 15            # 5..120 seconds of sustained audio before toast
     standby_audio_cooldown_min: int = 10        # 1..60 minutes anti-spam cooldown between reminders
+    web_bridge_enabled: bool = True             # v2 Wave 0 local HTTP/WS bridge (strict 127.0.0.1 default)
+    web_bridge_host: str = "127.0.0.1"          # strict loopback default; explicit opt-in for Tailscale/LAN
+    web_bridge_port: int = 8765                 # 1024..65535 bounded port
+    web_bridge_allowed_origins: list[str] = field(default_factory=list)  # explicit HTTPS origins (never '*')
     telemetry_enabled: bool = False   # opt-in JSONL diagnostic telemetry in telemetry/
 
 
@@ -416,6 +451,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("auto_stop_idle_min", 1, 60, 5),
             ("standby_audio_remind_s", 5, 120, 15),
             ("standby_audio_cooldown_min", 1, 60, 10),
+            ("web_bridge_port", 1024, 65535, 8765),
         ):
             if key in filtered:
                 val = filtered[key]
@@ -426,6 +462,14 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
                         filtered[key] = max(lo, min(hi, int(val)))
                     except (TypeError, ValueError):
                         filtered[key] = default_val
+        if "ui_mode" in filtered:
+            mode = str(filtered["ui_mode"]).strip() if isinstance(filtered["ui_mode"], str) else ""
+            filtered["ui_mode"] = mode if mode in VALID_UI_MODES else "native_gui"
+        if "web_bridge_host" in filtered:
+            host = filtered["web_bridge_host"].strip() if isinstance(filtered["web_bridge_host"], str) else ""
+            filtered["web_bridge_host"] = host or "127.0.0.1"
+        if "web_bridge_allowed_origins" in filtered:
+            filtered["web_bridge_allowed_origins"] = normalize_bridge_origins(filtered["web_bridge_allowed_origins"])
         return OverlayConfig(**filtered)
     except Exception:
         return OverlayConfig()
