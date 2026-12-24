@@ -397,6 +397,46 @@ export function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">ShadowPlay RAM replay buffer (Ctrl+Alt+K)</span>
+            <span className="setting-sub">
+              Opt-in rolling audio buffer (~1.8 MB RAM at 60 s, 0 MB VRAM, cleared on stop)
+            </span>
+          </div>
+          <div className="setting-ctrl">
+            <input
+              aria-label="Replay buffer seconds"
+              className="input tabular"
+              type="number"
+              min={15}
+              max={120}
+              style={{ width: 76 }}
+              disabled={!config.replay_buffer_enabled}
+              value={config.replay_buffer_seconds}
+              onChange={(e) =>
+                onPatchConfig({
+                  replay_buffer_seconds: Math.max(15, Math.min(120, Number(e.target.value) || 60)),
+                })
+              }
+            />
+            <button
+              type="button"
+              role="switch"
+              aria-label="Enable ShadowPlay RAM replay buffer"
+              aria-checked={config.replay_buffer_enabled}
+              className="switch-btn"
+              onClick={() =>
+                onPatchConfig({
+                  replay_buffer_enabled: !config.replay_buffer_enabled,
+                })
+              }
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="section-block">

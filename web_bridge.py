@@ -227,6 +227,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "width": (240, 5120),
     "fade_ms": (0, 2000),
     "copy_lines_count": (1, 500),
+    "replay_buffer_seconds": (15, 120),
     "speaker_max_count": (2, 50),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
@@ -1252,12 +1253,11 @@ class LocalWebBridge:
                 action = req["action"].strip()
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-                if action in ("catch_me_up", "save_replay_clip"):
-                    issue_num = 5 if action == "catch_me_up" else 4
+                if action == "catch_me_up":
                     await self._send_json(
                         writer,
                         501,
-                        {"error": "planned_v2_1", "action": action, "issue": issue_num},
+                        {"error": "planned_v2_1", "action": action, "issue": 5},
                         origin=origin,
                     )
                     return

@@ -1877,6 +1877,18 @@ class SettingsWindow(QWidget):
         self.standby_cooldown_spin.valueChanged.connect(self._on_captions_changed)
         as_card.add_row("Reminder Cooldown", self.standby_cooldown_spin)
 
+        self.replay_buf_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "ShadowPlay Replay Buffer (RAM)",
+            self.replay_buf_switch,
+            subtitle="Opt-in rolling RAM clip (~1.8 MB at 60 s, Ctrl+Alt+K)",
+        )
+        self.replay_buf_s_spin = QSpinBox()
+        self.replay_buf_s_spin.setRange(15, 120)
+        self.replay_buf_s_spin.setSuffix(" s")
+        self.replay_buf_s_spin.valueChanged.connect(self._on_captions_changed)
+        as_card.add_row("Replay Window", self.replay_buf_s_spin)
+
         self.telemetry_switch = self._new_switch(self._on_captions_changed)
         as_card.add_row(
             "Diagnostic Telemetry (.jsonl)",
@@ -3017,6 +3029,9 @@ class SettingsWindow(QWidget):
         self.standby_remind_s_spin.setEnabled(bool(cfg.standby_audio_remind_enabled))
         self.standby_cooldown_spin.setValue(int(cfg.standby_audio_cooldown_min))
         self.standby_cooldown_spin.setEnabled(bool(cfg.standby_audio_remind_enabled))
+        self.replay_buf_switch.set_checked_instant(bool(cfg.replay_buffer_enabled))
+        self.replay_buf_s_spin.setValue(int(cfg.replay_buffer_seconds))
+        self.replay_buf_s_spin.setEnabled(bool(cfg.replay_buffer_enabled))
         self.telemetry_switch.set_checked_instant(bool(cfg.telemetry_enabled))
         idx_prov = self.provider_combo.findData(cfg.provider)
         if idx_prov >= 0:
@@ -3169,10 +3184,13 @@ class SettingsWindow(QWidget):
         cfg.standby_audio_remind_enabled = self.standby_remind_switch.isChecked()
         cfg.standby_audio_remind_s = self.standby_remind_s_spin.value()
         cfg.standby_audio_cooldown_min = self.standby_cooldown_spin.value()
+        cfg.replay_buffer_enabled = self.replay_buf_switch.isChecked()
+        cfg.replay_buffer_seconds = self.replay_buf_s_spin.value()
         self.auto_stop_min_spin.setEnabled(cfg.auto_stop_idle_enabled)
         self.auto_stop_unload_switch.setEnabled(cfg.auto_stop_idle_enabled)
         self.standby_remind_s_spin.setEnabled(cfg.standby_audio_remind_enabled)
         self.standby_cooldown_spin.setEnabled(cfg.standby_audio_remind_enabled)
+        self.replay_buf_s_spin.setEnabled(cfg.replay_buffer_enabled)
         cfg.telemetry_enabled = self.telemetry_switch.isChecked()
         cfg.ui_mode = str(self.ui_mode_combo.currentData() or "native_gui")
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")

@@ -349,6 +349,10 @@ export function App(): React.ReactElement {
           setSnapshot((prev) =>
             prev ? { ...prev, bound_filename: res.filename as string, has_unsaved: false } : prev
           );
+        } else if (action === "save_replay_clip" && typeof res.wav_file === "string") {
+          const dur = typeof res.duration_s === "number" ? `${res.duration_s.toFixed(1)}s` : "";
+          const lns = typeof res.transcript_lines === "number" ? res.transcript_lines : 0;
+          notify(`Saved ${dur} replay clip to ${res.wav_file} (${lns} transcript lines).`);
         } else if (action === "apply_look_preset" || action === "apply_model_preset") {
           if (res.config && typeof res.config === "object") {
             setSnapshot((prev) =>
@@ -709,11 +713,18 @@ export function App(): React.ReactElement {
                 transcriptCount={snapshot.transcript_count}
                 transcriptRev={transcriptRev}
                 loggingEnabled={snapshot.logging_enabled}
+                replayBufferEnabled={Boolean(snapshot.config.replay_buffer_enabled)}
+                replayBufferSeconds={Number(snapshot.config.replay_buffer_seconds) || 60}
                 boundFilename={snapshot.bound_filename}
                 hasUnsaved={snapshot.has_unsaved}
                 speakers={snapshot.speakers}
                 onToggleLogging={() => void handleAction("toggle_logging")}
                 onSaveTranscript={(fn) => void handleAction("save_transcript", { filename: fn })}
+                onSaveReplayClip={() =>
+                  void handleAction("save_replay_clip", {
+                    seconds: Number(snapshot.config.replay_buffer_seconds) || 60,
+                  })
+                }
                 onClearTranscript={() => void handleAction("clear_transcript")}
                 onNotify={notify}
               />

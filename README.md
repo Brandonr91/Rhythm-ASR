@@ -210,6 +210,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `Ctrl+Alt+L` | Lock / Unlock click-through overlay (flashes box frame on unlock) |
 | `Ctrl+Alt+H` | Hide / Show overlay |
 | `Ctrl+Alt+C` | Copy recent transcript lines to clipboard |
+| `Ctrl+Alt+K` | Save ShadowPlay rolling RAM replay clip (`.wav` + matching `.txt` in `transcripts/clips/`) |
 
 ---
 
@@ -241,6 +242,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `refiner.py` | Background Pass 2 `TranscriptRefiner` queue with generation-guarded `prewarm_async()` routing Cohere, Parakeet TDT v2/v3, and Canary-1B-v2 |
 | `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter`, deadband guard, auto/manual merge, and LRU stale-guest recycling |
 | `text_format.py` | Smart formatting, `custom_vocab`, cross-speaker `dedupe_boundary_overlap()`, phrase-stutter collapse, `CaptionBuffer` turn caching, and `TranscriptLogger` |
+| `replay_clip.py` | Opt-in ShadowPlay 0-VRAM circular RAM audio buffer (`Ctrl+Alt+K`, `~1.83 MB` at 60 s), atomic `.wav` + `.txt` clip saver, and X/Markdown quote formatter |
 | `transcript_analyzer.py` | Zero-dep toggle-able local LLM & `$0` stats analyzer (Ollama / LM Studio / OpenAI-compat), vocab hint extractor, recent transcript scanner, map-reduce engine |
 | `gui_config.py` | Persistent `config.json` dataclass, 7 `MODEL_PRESETS`, `LEGACY_PRESET_ALIASES`, 6 `LOOK_PRESETS`, Analyzer & telemetry settings |
 | `ui_theme.py` / `ios_widgets.py` | Dark / OLED / Light QSS themes, custom PySide6 switches, collapsible disclosure cards, segmented controls, and vector quick-action tiles |

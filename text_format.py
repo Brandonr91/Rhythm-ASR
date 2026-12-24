@@ -1032,6 +1032,20 @@ class TranscriptLogger:
             return []
         return list(self._get_grouped()[-k:])
 
+    def entries_since(self, cutoff_monotonic: float, *, include_pending: bool = True) -> list[str]:
+        """Return chronological '[HH:MM:SS] Speaker: text' lines created on or after cutoff_monotonic."""
+        out: list[str] = []
+        for r in self._records:
+            if r.created_t >= cutoff_monotonic:
+                out.append(r.format_line())
+        if include_pending and self._cur_words and (
+            self._last_word_t <= 0.0 or self._last_word_t >= cutoff_monotonic
+        ):
+            stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
+            prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
+            out.append(f"[{stamp}] {prefix}{' '.join(self._cur_words)}")
+        return out
+
     def target_dir(self, cfg: OverlayConfig) -> Path:
         if cfg.transcript_dir.strip():
             return Path(cfg.transcript_dir.strip())

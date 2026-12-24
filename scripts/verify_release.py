@@ -96,6 +96,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
             "settings_window.py",
             "gui_config.py",
             "web_bridge.py",
+            "replay_clip.py",
             "setup.ps1",
             "launch.bat",
             "config.example.json",
@@ -522,13 +523,16 @@ def stage_4_unit_regressions() -> None:
     assert '"speaker_label":' in overlay_src and '"speaker_color":' in overlay_src, "_serialize_caption_lines must expose speaker_label and speaker_color for /obs overrides"
     assert "def build_obs_url(" in overlay_src and "def copy_obs_url(" in overlay_src
     assert '"Desktop Settings..."' in overlay_src, "Optional Local GUI mandate: native Desktop Settings... tray item must remain present"
+    assert '"Save replay clip (Ctrl+Alt+K)"' in overlay_src and "HK_REPLAY" in overlay_src
     _test_pwa_static_bundle()
     _test_web_installer_v2()
+    _test_replay_clip_v2_1()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
-        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12)"
+        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
+        "ShadowPlay Replay & Quote Card #4)"
     )
 
 
@@ -596,6 +600,14 @@ def _test_web_bridge_v2_wave0() -> None:
             if action == "toggle_live":
                 self.running = not self.running
                 return {"ok": True, "running": self.running}
+            if action == "save_replay_clip":
+                return {
+                    "ok": True,
+                    "wav_file": "clips/clip-test.wav",
+                    "txt_file": "clips/clip-test.txt",
+                    "duration_s": 12.5,
+                    "transcript_lines": len(self.entries),
+                }
             raise ValueError(f"unknown action: {action!r}")
 
         def unload_gpu_models(self) -> None:
@@ -867,12 +879,13 @@ def _test_web_bridge_v2_wave0() -> None:
                 assert oll["ok"] is True and oll["models"] == ["qwen3.5:9b"]
                 assert oll["recommendation"]["recommended_model"] == "qwen3.5:9b"
 
-            # 7. Authenticated POST /api/action, v2.1 501 placeholders & analyze SSRF/raw-key guards
+            # 7. Authenticated POST /api/action, save_replay_clip (#4), v2.1 501 placeholder & analyze SSRF/raw-key guards
             st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "toggle_live"}).encode("utf-8"))
             assert st == 200 and adapter.running is True
-            for planned in ("catch_me_up", "save_replay_clip"):
-                st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": planned}).encode("utf-8"))
-                assert st == 501
+            st, _h, body = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "save_replay_clip", "params": {"seconds": 30}}).encode("utf-8"))
+            assert st == 200 and json.loads(body.decode("utf-8"))["wav_file"] == "clips/clip-test.wav"
+            st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "catch_me_up"}).encode("utf-8"))
+            assert st == 501
             st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"base_url": "file:///etc/passwd"}}).encode("utf-8"))
             assert st == 400
             st, _h, _b = _raw_http(port, "POST", "/api/action", headers=auth_hdr, body=json.dumps({"action": "analyze", "params": {"api_key_env": "sk-raw"}}).encode("utf-8"))
@@ -1529,6 +1542,97 @@ def _test_web_installer_v2() -> None:
             assert (inst_dir / "config.json").is_file()
             assert (inst_dir / "voiceprints.json").is_file()
             assert (inst_dir / "transcripts" / "session1.txt").is_file()
+
+
+def _test_replay_clip_v2_1() -> None:
+    import datetime
+    import struct
+    import wave
+    import gui_config
+    import replay_clip
+    import text_format
+
+    # 1. Opt-in disabled buffer allocates 0 bytes and push() is a safe no-op
+    rb_off = replay_clip.AudioRingBuffer(enabled=False, seconds=60)
+    assert rb_off.allocated_bytes == 0 and rb_off.buffered_samples == 0
+    rb_off.push([0.25] * 160)
+    assert rb_off.buffered_samples == 0 and rb_off.snapshot_pcm16() == (b"", 0.0)
+
+    # 2. Wrap-around chronological ordering & int16 round-trip fidelity (works with or without numpy)
+    rb = replay_clip.AudioRingBuffer(enabled=True, seconds=15, sample_rate=16000)
+    assert rb.allocated_bytes == 15 * 16000 * 2
+    rb_small = replay_clip.AudioRingBuffer(enabled=True, seconds=15, sample_rate=8000)
+    # Use a small synthetic buffer by setting capacity via configure on 15s @ 8kHz = 120,000 samples
+    # Push 150,000 samples (wraps around by 30,000 samples)
+    half_neg = [-0.5] * 80_000
+    half_pos = [0.5] * 70_000
+    if replay_clip.np is not None:
+        rb_small.push(replay_clip.np.array(half_neg, dtype=replay_clip.np.float32))
+        rb_small.push(replay_clip.np.array(half_pos, dtype=replay_clip.np.float32))
+    else:
+        rb_small.push(half_neg)
+        rb_small.push(half_pos)
+    pcm_all, dur_all = rb_small.snapshot_pcm16()
+    assert abs(dur_all - 15.0) < 0.01 and len(pcm_all) == 120_000 * 2
+    first_val = struct.unpack_from("<h", pcm_all, 0)[0]
+    last_val = struct.unpack_from("<h", pcm_all, len(pcm_all) - 2)[0]
+    assert first_val < -15000 and last_val > 15000, f"Ring wrap-around corrupted order: first={first_val}, last={last_val}"
+
+    # Tail slice of last 2 seconds must be purely +0.5
+    pcm_tail, dur_tail = rb_small.snapshot_pcm16(seconds=2)
+    assert abs(dur_tail - 2.0) < 0.01 and struct.unpack_from("<h", pcm_tail, 0)[0] > 15000
+
+    # Clear resets cleanly
+    rb_small.clear()
+    assert rb_small.buffered_samples == 0 and rb_small.snapshot_pcm16() == (b"", 0.0)
+
+    # 3. Capture-thread push() latency guard (< 0.1 ms per 10 ms block when numpy is available)
+    if replay_clip.np is not None:
+        blk = replay_clip.np.full(160, 0.1, dtype=replay_clip.np.float32)
+        rb.push(blk)  # warmup
+        t0 = time.perf_counter()
+        for _ in range(200):
+            rb.push(blk)
+        avg_ms = ((time.perf_counter() - t0) * 1000.0) / 200.0
+        assert avg_ms < 0.1, f"AudioRingBuffer.push(160) avg {avg_ms:.4f} ms exceeds 0.1 ms ceiling"
+
+    # 4. TranscriptLogger.entries_since() monotonic window slicing & atomic WAV + TXT save
+    cfg = gui_config.OverlayConfig(transcript_logging_enabled=True, transcript_autosave=False)
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        tl = text_format.TranscriptLogger(td_path)
+        tl.add_words(["Old", "turn."], now=100.0, cfg=cfg, speaker_label="Alice", logging_enabled=True)
+        tl.force_flush(cfg, logging_enabled=True)
+        tl.add_words(["Recent", "quote."], now=200.0, cfg=cfg, speaker_label="Bob", logging_enabled=True)
+        tl.force_flush(cfg, logging_enabled=True)
+        tl.add_words(["Live", "pending"], now=205.0, cfg=cfg, speaker_label="Bob", logging_enabled=True)
+        recent = tl.entries_since(180.0, include_pending=True)
+        assert len(recent) == 2 and "Recent quote." in recent[0] and "Live pending" in recent[1]
+        stale_cutoff = tl.entries_since(210.0, include_pending=True)
+        assert stale_cutoff == [], f"Expected stale pending words to be excluded: {stale_cutoff}"
+        tl.close()
+
+        # Verify load_config() clamps replay_buffer_seconds (bool / under / over)
+        for raw_val, expected in ((True, 60), (5, 15), (999, 120), ("bad", 60)):
+            cfg_p = td_path / "cfg_replay_test.json"
+            cfg_p.write_text(json.dumps({"replay_buffer_seconds": raw_val}), encoding="utf-8")
+            loaded = gui_config.load_config(cfg_p)
+            assert loaded.replay_buffer_seconds == expected, f"Expected {expected} for {raw_val!r}, got {loaded.replay_buffer_seconds}"
+
+        pcm_wav = struct.pack("<h", 12000) * 16_000  # 1.0 s at 16 kHz
+        fixed_dt = datetime.datetime(2026, 12, 24, 10, 15, 30)
+        res1 = replay_clip.save_replay_clip_files(td_path / "clips", pcm_wav, recent, now_dt=fixed_dt)
+        res2 = replay_clip.save_replay_clip_files(td_path / "clips", pcm_wav, recent, now_dt=fixed_dt)
+        assert res1["wav_file"] == "clips/clip-20261224-101530.wav"
+        assert res2["wav_file"] == "clips/clip-20261224-101530-1.wav"
+        with wave.open(str(res1["wav_path"]), "rb") as wf:
+            assert wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000 and wf.getnframes() == 16_000
+        txt_saved = Path(str(res1["txt_path"])).read_text(encoding="utf-8")
+        assert "Recent quote." in txt_saved and "Live pending" in txt_saved
+
+    # 5. Quote Markdown formatter (zero em dashes)
+    q_md = replay_clip.format_quote_markdown("[12:34:56] Rachel: Local GPU captions rock.")
+    assert q_md == '> "Local GPU captions rock."\n> - Rachel (12:34:56)' and "\u2014" not in q_md
 
 
 def stage_5_audit_stamps() -> None:

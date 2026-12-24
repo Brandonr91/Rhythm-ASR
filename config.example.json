@@ -38,6 +38,8 @@
   "transcript_autosave": false,
   "transcript_dir": "",
   "copy_lines_count": 10,
+  "replay_buffer_enabled": false,
+  "replay_buffer_seconds": 60,
   "summary_provider": "ollama",
   "summary_model": "qwen3.5:9b",
   "summary_base_url": "",

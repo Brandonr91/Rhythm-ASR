@@ -81,6 +81,7 @@ from gui_config import (
 )
 from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
+from replay_clip import AudioRingBuffer, save_replay_clip_files
 from settings_window import (
     PairApprovalDialog,
     SaveTranscriptDialog,
@@ -116,6 +117,7 @@ HK_TOGGLE = 1
 HK_LOCK = 2
 HK_VISIBLE = 3
 HK_COPY = 4
+HK_REPLAY = 5
 
 logger = logging.getLogger("parakeet_overlay")
 
@@ -548,6 +550,11 @@ class CaptureWorker(QObject):
         self._utt_lock = threading.Lock()
         self._utt_chunks: list[np.ndarray] = []
         self._utt_len: int = 0
+        self.replay_buf = AudioRingBuffer(
+            enabled=bool(cfg.replay_buffer_enabled),
+            seconds=int(cfg.replay_buffer_seconds),
+            sample_rate=SAMPLE_RATE,
+        )
         self._active_label: str = ""
         self._active_sp_tag: str = ""
         self._active_block_ms: int = 10
@@ -621,6 +628,7 @@ class CaptureWorker(QObject):
         self._thread = None
         self._active_label = ""
         self.clear_utterance_audio()
+        self.replay_buf.clear()
         if emit_state:
             self.state_changed.emit("off", "Paused (Ctrl+Alt+S to resume)")
 
@@ -819,6 +827,9 @@ class CaptureWorker(QObject):
                                     pcm_16k = pcm.astype(np.float32, copy=False)
                                 if pcm_16k.size == 0:
                                     continue
+
+                                if self.cfg.replay_buffer_enabled:
+                                    self.replay_buf.push(pcm_16k)
 
                                 telem_on = telem is not None and telem.enabled
                                 chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
@@ -1553,6 +1564,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
                 (HK_LOCK, ord("L")),
                 (HK_VISIBLE, ord("H")),
                 (HK_COPY, ord("C")),
+                (HK_REPLAY, ord("K")),
             )
             for hid, vk in bindings:
                 if user32.RegisterHotKey(None, hid, mods, vk):
@@ -1850,6 +1862,10 @@ class QtBridgeAdapter(QObject):
                 c.last_saved_transcript_path = saved
                 c._sync_menus()
                 return {"ok": True, "filename": saved.name}
+            if action == "save_replay_clip":
+                raw_sec = params.get("seconds")
+                sec_arg = int(raw_sec) if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) else None
+                return c.save_replay_clip(seconds=sec_arg)
             if action == "apply_look_preset":
                 name = str(params.get("name") or "").strip()
                 if not apply_look_preset(c.cfg, name):
@@ -1954,6 +1970,7 @@ class OverlayApp(QObject):
             HK_LOCK: self.toggle_lock,
             HK_VISIBLE: self.toggle_visible,
             HK_COPY: self.copy_recent_transcript,
+            HK_REPLAY: self.save_replay_clip,
         })
         self.qapp.installNativeEventFilter(self.hotkeys)
         self.qapp.aboutToQuit.connect(self._cleanup)
@@ -1979,6 +1996,7 @@ class OverlayApp(QObject):
         self._tools_menu = tools
         self.act_logging = tools.addAction("Stop logging", self.toggle_logging)
         self.act_save_as = tools.addAction("Save transcript as...", lambda: self.prompt_save_transcript("save_as"))
+        tools.addAction("Save replay clip (Ctrl+Alt+K)", self.save_replay_clip)
         tools.addAction("Copy recent transcript (Ctrl+Alt+C)", self.copy_recent_transcript)
         self.act_analyze = tools.addAction(
             "Analyze transcript...",
@@ -2434,6 +2452,33 @@ class OverlayApp(QObject):
         count = len(text.splitlines())
         self._notify_tray(f"Copied last {count} transcript line(s) to clipboard.", ms=2000)
 
+    def save_replay_clip(self, seconds: int | None = None) -> dict:
+        """Save the last N seconds of rolling RAM audio + matching transcript window without pausing."""
+        if not self.cfg.replay_buffer_enabled:
+            msg = "ShadowPlay Replay Buffer is off. Enable it in Settings first."
+            self._notify_tray(msg, QSystemTrayIcon.MessageIcon.Information, 3000)
+            return {"ok": False, "status": 400, "error": msg}
+        req_s = int(seconds) if seconds is not None else int(self.cfg.replay_buffer_seconds)
+        pcm_bytes, duration_s = self.worker.replay_buf.snapshot_pcm16(seconds=req_s)
+        if not pcm_bytes or duration_s < 0.25:
+            msg = "No live audio captured in the replay buffer yet."
+            self._notify_tray(msg, QSystemTrayIcon.MessageIcon.Information, 2500)
+            return {"ok": False, "status": 400, "error": msg}
+        cutoff_t = time.monotonic() - max(1.0, duration_s + 1.5)
+        lines = self.transcript.entries_since(cutoff_t, include_pending=True)
+        clips_dir = self.transcript.target_dir(self.cfg) / "clips"
+        try:
+            res = save_replay_clip_files(clips_dir, pcm_bytes, lines, sample_rate=SAMPLE_RATE)
+        except Exception as exc:
+            logger.exception("Failed to save replay clip")
+            self._notify_tray(f"Replay clip save failed: {exc}", QSystemTrayIcon.MessageIcon.Warning, 3000)
+            return {"ok": False, "status": 500, "error": str(exc)}
+        self._notify_tray(
+            f"Saved {res['duration_s']:.1f}s replay clip to {res['wav_file']} ({res['transcript_lines']} transcript line(s)).",
+            ms=3500,
+        )
+        return res
+
     def clear_transcript(self) -> None:
         self.transcript.clear()
         self._turn_spans.clear()
@@ -2775,6 +2820,10 @@ class OverlayApp(QObject):
             self.telemetry.set_resource_sampling(self.last_state == "live")
             self._emit_telemetry_session_start()
         self._sync_standby_watchdog(clear_cooldown=False)
+        self.worker.replay_buf.configure(
+            enabled=bool(self.cfg.replay_buffer_enabled),
+            seconds=int(self.cfg.replay_buffer_seconds),
+        )
         self.overlay.apply_config()
         self._render_buffer()
         self._sync_menus()
@@ -3019,6 +3068,7 @@ class OverlayApp(QObject):
         self.web_bridge.stop()
         self.standby_watchdog.stop()
         self.worker.stop()
+        self.worker.replay_buf.clear()
         self.worker.unload_engine()
         self.diarizer.unload()
         self.refiner.unload()

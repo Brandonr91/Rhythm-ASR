@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { BridgeClient } from "../lib/bridge";
+import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
+import { downloadQuoteCardPng, formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteCard";
 import type { SpeakerInfo, TranscriptItem } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
 
@@ -8,11 +9,14 @@ interface VirtualLogProps {
   transcriptCount: number;
   transcriptRev: number;
   loggingEnabled: boolean;
+  replayBufferEnabled: boolean;
+  replayBufferSeconds: number;
   boundFilename: string;
   hasUnsaved: boolean;
   speakers: SpeakerInfo[];
   onToggleLogging: () => void;
   onSaveTranscript: (filename: string) => void;
+  onSaveReplayClip: () => void;
   onClearTranscript: () => void;
   onNotify: (msg: string) => void;
 }
@@ -114,11 +118,14 @@ export function VirtualLog({
   transcriptCount,
   transcriptRev,
   loggingEnabled,
+  replayBufferEnabled,
+  replayBufferSeconds,
   boundFilename,
   hasUnsaved,
   speakers,
   onToggleLogging,
   onSaveTranscript,
+  onSaveReplayClip,
   onClearTranscript,
   onNotify,
 }: VirtualLogProps): React.ReactElement {
@@ -570,6 +577,19 @@ export function VirtualLog({
           </button>
         </div>
 
+        <button
+          className="btn"
+          type="button"
+          disabled={!replayBufferEnabled}
+          title={
+            replayBufferEnabled
+              ? `Save last ${replayBufferSeconds}s audio + transcript clip (Ctrl+Alt+K)`
+              : "Enable ShadowPlay RAM replay buffer in Settings first (Ctrl+Alt+K)"
+          }
+          onClick={onSaveReplayClip}
+        >
+          Save {replayBufferSeconds}s clip
+        </button>
         <button className="btn" type="button" onClick={copyRecent}>
           <IconCopy />
           Copy recent
@@ -676,6 +696,8 @@ export function VirtualLog({
             <div ref={sliceWrapRef}>
               {slice.map((item, offset) => {
                 const isActive = item.index === activeEntryIdx;
+                const parsedRow = parseTranscriptLine(item.line);
+                const rowColor = parsedRow.speaker ? speakerColorMap.get(parsedRow.speaker) : undefined;
                 return (
                   <div
                     key={item.index}
@@ -686,6 +708,34 @@ export function VirtualLog({
                     data-active={isActive ? "true" : "false"}
                   >
                     {renderHighlightedLine(item.line, item.spans, isActive, speakerColorMap)}
+                    <div className="row-quote-actions">
+                      <button
+                        className="row-quote-btn"
+                        type="button"
+                        title="Copy X / Markdown quote snippet"
+                        onClick={() => {
+                          const md = formatQuoteMarkdown(item.line);
+                          if (!md) return;
+                          void copyTextToClipboard(md).then((ok) =>
+                            onNotify(ok ? "Copied quote snippet." : "Could not access clipboard.")
+                          );
+                        }}
+                      >
+                        Quote
+                      </button>
+                      <button
+                        className="row-quote-btn"
+                        type="button"
+                        title="Download OLED Quote Card PNG"
+                        onClick={() => {
+                          void downloadQuoteCardPng(item.line, rowColor).then((ok) =>
+                            onNotify(ok ? "Saved OLED Quote Card PNG." : "Could not export Quote Card.")
+                          );
+                        }}
+                      >
+                        Card PNG
+                      </button>
+                    </div>
                   </div>
                 );
               })}

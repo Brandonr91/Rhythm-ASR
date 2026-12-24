@@ -682,12 +682,61 @@ textarea {
 }
 
 .virtual-row {
+  position: relative;
   padding: 6px 12px;
   line-height: 1.45;
   border-bottom: 1px solid rgba(128, 134, 150, 0.08);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.row-quote-actions {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--surface-container);
+  border: 1px solid var(--border);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.virtual-row:hover .row-quote-actions,
+.virtual-row:focus-within .row-quote-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.row-quote-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.row-quote-btn:hover,
+.row-quote-btn:focus-visible {
+  color: var(--text);
+  background: var(--surface-high);
+}
+
+@media (hover: none) {
+  .row-quote-actions {
+    opacity: 0.92;
+    pointer-events: auto;
+  }
 }
 
 .virtual-row[data-active="true"] {

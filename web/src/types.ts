@@ -67,6 +67,8 @@ export interface OverlayConfig {
   transcript_autosave: boolean;
   transcript_dir: string;
   copy_lines_count: number;
+  replay_buffer_enabled: boolean;
+  replay_buffer_seconds: number;
   summary_provider: "ollama" | "lmstudio" | "openai_compat";
   summary_model: string;
   summary_base_url: string;
