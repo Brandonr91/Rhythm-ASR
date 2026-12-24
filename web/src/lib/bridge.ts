@@ -2,6 +2,8 @@ import type {
   HealthResponse,
   OllamaModelsResponse,
   OverlayConfig,
+  PairPollResponse,
+  PairRequestResponse,
   StateSnapshot,
   TranscriptPage,
   WsEnvelope,
@@ -131,12 +133,12 @@ export class BridgeClient {
 
   private async request<T>(
     path: string,
-    options: { method?: string; body?: unknown; timeoutMs?: number } = {}
+    options: { method?: string; body?: unknown; timeoutMs?: number; skipAuth?: boolean } = {}
   ): Promise<T> {
     const method = options.method || "GET";
     const headers: Record<string, string> = {};
     // Attach bearer token when present (optional on /api/health to inspect paired state)
-    if (this.token) {
+    if (this.token && !options.skipAuth) {
       headers["Authorization"] = `Bearer ${this.token}`;
     }
     let bodyStr: string | undefined;
@@ -180,6 +182,36 @@ export class BridgeClient {
 
   fetchHealth(): Promise<HealthResponse> {
     return this.request<HealthResponse>("/api/health", { timeoutMs: 2500 });
+  }
+
+  requestPairing(): Promise<PairRequestResponse> {
+    return this.request<PairRequestResponse>("/api/pair/request", {
+      method: "POST",
+      body: {},
+      timeoutMs: 5000,
+      skipAuth: true,
+    });
+  }
+
+  pollPairing(requestId: string, pollSecret: string): Promise<PairPollResponse> {
+    return this.request<PairPollResponse>("/api/pair/poll", {
+      method: "POST",
+      body: { request_id: requestId, poll_secret: pollSecret },
+      timeoutMs: 5000,
+      skipAuth: true,
+    });
+  }
+
+  cancelPairing(
+    requestId: string,
+    pollSecret: string
+  ): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.request<{ ok: boolean; cancelled: boolean }>("/api/pair/cancel", {
+      method: "POST",
+      body: { request_id: requestId, poll_secret: pollSecret },
+      timeoutMs: 4000,
+      skipAuth: true,
+    });
   }
 
   fetchState(): Promise<StateSnapshot> {

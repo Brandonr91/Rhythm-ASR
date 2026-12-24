@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.2 | updated=2026-12-23 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.3 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -63,8 +63,12 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 * **Strict Origin / CORS / CSWSH & LNA:** Always allows local `http://127.0.0.1:<port>`, `http://localhost:<port>`, the official hosted PWA origin `https://asr.eudaemon.cloud` (`DEFAULT_HOSTED_ORIGINS`), plus any user-configured validated `web_bridge_allowed_origins` (never `*`). Rejects unauthorized `Origin` headers with `403` on both HTTP and `WS /ws` handshake (preventing Cross-Site WebSocket Hijacking). Sets `Access-Control-Allow-Private-Network: true` and `Vary: Origin` on allowed responses and `OPTIONS` preflights.
 * **Required Handshake (`GET /api/health`, unauthenticated metadata only, zero transcript/speaker/token leakage):**
   ```json
-  { "app": "rhythm-asr", "engine_version": "2.0.0-alpha.1", "api_version": 1, "ui_mode": "native_gui", "paired": false, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
+  { "app": "rhythm-asr", "engine_version": "2.0.0-alpha.1", "api_version": 1, "ui_mode": "native_gui", "paired": false, "interactive_pair": true, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
   ```
+* **Consumer 1-Click Interactive Pairing (`POST /api/pair/request`, `POST /api/pair/poll`, `POST /api/pair/cancel`):**
+  * Unauthenticated browser routes that strictly require a non-empty allowlisted `Origin` header (`https://asr.eudaemon.cloud`, local loopback bridge origins, or user-configured `web_bridge_allowed_origins`); missing or unauthorized origins return `403` before any desktop UI opens.
+  * Enforces single active pairing prompt (`409` while active) and 5-second post-denial cooldown (`429`), 60-second automatic expiry, and cryptographic 128-bit `request_id` + `poll_secret` bound to the requesting `Origin` (verified via constant-time `hmac.compare_digest`).
+  * Triggers an explicit native desktop **Allow / Deny** dialog (`PairApprovalDialog`) showing the requesting site host; on approval, `POST /api/pair/poll` delivers the bridge bearer token strictly once and immediately invalidates the pairing session so replays return `404`.
 * **Authenticated Endpoints (`Authorization: Bearer <token>`, or `?token=<token>` for `WS /ws`):**
   * `GET /api/state` (controller state, sanitized config, speakers, voiceprints, audio devices, vocab packs, presets, transcript counts)
   * `GET /api/transcript?query=&speaker=&offset=0&limit=500` (full-session search via `search_transcript_entries()`)

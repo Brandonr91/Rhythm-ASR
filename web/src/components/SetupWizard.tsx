@@ -143,7 +143,7 @@ export function SetupWizard({
               {(
                 [
                   ["native_gui", "Native GUI"],
-                  ["local_web", "Local Web (127.0.0.1)"],
+                  ["local_web", "Local Web (This PC)"],
                   ["hosted_pwa", "Hosted PWA"],
                 ] as [UiMode, string][]
               ).map(([val, label]) => (

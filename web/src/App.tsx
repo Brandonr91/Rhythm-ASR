@@ -82,6 +82,7 @@ export function App(): React.ReactElement {
   const [anError, setAnError] = useState("");
 
   const toastTimerRef = useRef<number | null>(null);
+  const probeSeqRef = useRef(0);
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
 
   useEffect(() => {
@@ -105,39 +106,48 @@ export function App(): React.ReactElement {
   }, [currentTheme]);
 
   const probeAndConnect = useCallback(
-    async (targetUrl: string, targetToken: string) => {
+    async (targetUrl: string, targetToken: string, opts?: { silent?: boolean }) => {
+      const seq = ++probeSeqRef.current;
       const normUrl = saveBridgeUrl(targetUrl);
       const probeClient = new BridgeClient(normUrl, targetToken);
-      setConnMode("probing");
-      setConnError("");
+      if (!opts?.silent) {
+        setConnMode("probing");
+        setConnError("");
+      }
       try {
         const h = await probeClient.fetchHealth();
+        if (seq !== probeSeqRef.current) return;
         setHealth(h);
         if (!targetToken || !h.paired) {
           setConnMode("unpaired");
           if (targetToken && !h.paired) {
-            setConnError("Saved pairing token was rejected. Re-open from tray or paste a fresh token.");
+            setConnError("Your previous connection expired. Click Connect Rhythm-ASR to reconnect.");
+          } else {
+            setConnError("");
           }
           return;
         }
+        setConnError("");
         const st = await probeClient.fetchState();
+        if (seq !== probeSeqRef.current) return;
         setSnapshot(st);
         setConnMode("connected");
         if (!isWizardDone()) {
           setShowWizard(true);
         }
       } catch (err) {
+        if (seq !== probeSeqRef.current) return;
         if (err instanceof BridgeApiError && err.status === 401) {
           setConnMode("unpaired");
-          setConnError("Unauthorized token. Paste the current token from Rhythm-ASR tray.");
+          setConnError("Connection could not be verified. Click Connect Rhythm-ASR to pair again.");
         } else if (err instanceof BridgeApiError && err.status === 403) {
           setConnMode("offline");
-          setConnError(
-            "Origin blocked by local bridge CORS policy. Add this site origin to web_bridge_allowed_origins."
-          );
+          setConnError("This browser address is not allowed by your local Rhythm-ASR settings.");
         } else {
           setConnMode("offline");
-          setConnError("");
+          if (!opts?.silent) {
+            setConnError("");
+          }
         }
       }
     },
@@ -396,13 +406,25 @@ export function App(): React.ReactElement {
     }
   };
 
+  const handleRetryProbe = useCallback(
+    (nextUrl?: string, silent?: boolean) => {
+      const target = nextUrl ? normalizeBridgeUrl(nextUrl) : bridgeUrl;
+      if (target !== bridgeUrl) {
+        setBridgeUrl(target);
+      } else {
+        void probeAndConnect(target, token, { silent });
+      }
+    },
+    [bridgeUrl, probeAndConnect, token]
+  );
+
   const handleDisconnect = () => {
     saveStoredToken(bridgeUrl, "");
     setToken("");
     setSnapshot(null);
     setCaptions([]);
     setConnMode("unpaired");
-    notify("Unpaired from local bridge.");
+    notify("Disconnected from Rhythm-ASR.");
   };
 
   return (
@@ -419,7 +441,7 @@ export function App(): React.ReactElement {
                 aria-hidden="true"
               />
               <span className="status-text">
-                {wsReconnecting ? "Reconnecting to local bridge..." : snapshot.status}
+                {wsReconnecting ? "Reconnecting to Rhythm-ASR..." : snapshot.status}
               </span>
             </div>
           ) : null}
@@ -459,11 +481,7 @@ export function App(): React.ReactElement {
           bridgeUrl={bridgeUrl}
           health={health}
           errorMsg={connError}
-          onRetryProbe={(u) => {
-            const target = u ? normalizeBridgeUrl(u) : bridgeUrl;
-            setBridgeUrl(target);
-            void probeAndConnect(target, token);
-          }}
+          onRetryProbe={handleRetryProbe}
           onPairSubmit={handlePairSubmit}
         />
       ) : (

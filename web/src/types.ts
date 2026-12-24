@@ -8,9 +8,23 @@ export interface HealthResponse {
   api_version: number;
   ui_mode: UiMode;
   paired: boolean;
+  interactive_pair?: boolean;
   port: number;
   ws_path: string;
   obs_path: string;
+}
+
+export interface PairRequestResponse {
+  ok: boolean;
+  request_id: string;
+  poll_secret: string;
+  expires_in: number;
+}
+
+export interface PairPollResponse {
+  status: "pending" | "approved" | "denied" | "expired" | "cancelled";
+  expires_in?: number;
+  token?: string;
 }
 
 export interface OverlayConfig {

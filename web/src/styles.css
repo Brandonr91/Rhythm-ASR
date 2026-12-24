@@ -313,6 +313,11 @@ textarea {
   border-color: var(--primary-hover);
 }
 
+.btn-lg {
+  font-size: var(--text-base);
+  padding: 11px 20px;
+}
+
 .btn-danger {
   background-color: var(--error-bg);
   border-color: transparent;
@@ -874,11 +879,57 @@ textarea {
 }
 
 .landing-panel {
-  margin-top: 32px;
-  padding: 22px;
+  margin-top: 28px;
+  padding: 24px;
   background-color: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
+}
+
+.pair-ready p,
+.pair-waiting p {
+  margin: 0;
+}
+
+.pair-waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pair-waiting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pair-countdown {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.landing-remote-block {
+  margin-top: 18px;
+}
+
+.landing-text-toggle {
+  background: transparent;
+  border: none;
+  padding: 4px 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 140ms var(--ease-out);
+}
+
+.landing-text-toggle:hover {
+  color: var(--text);
 }
 
 .form-grid {

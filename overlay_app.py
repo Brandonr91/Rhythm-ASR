@@ -80,7 +80,12 @@ from gui_config import (
 )
 from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
-from settings_window import SaveTranscriptDialog, SettingsWindow, TranscriptAnalyzerDialog
+from settings_window import (
+    PairApprovalDialog,
+    SaveTranscriptDialog,
+    SettingsWindow,
+    TranscriptAnalyzerDialog,
+)
 from speaker_id import SpeakerDiarizer, speaker_color
 from telemetry import TelemetryLogger
 from text_format import CaptionBuffer, DisplayLine, TranscriptLogger
@@ -236,7 +241,8 @@ def _bring_window_front(widget: QWidget) -> None:
             HWND_TOPMOST = -1
             HWND_NOTOPMOST = -2
             user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            if not bool(widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
         except Exception:
             pass
 
@@ -1754,6 +1760,16 @@ class QtBridgeAdapter(QObject):
     def unload_gpu_models(self) -> None:
         self._call_on_qt(self.ctrl.unload_gpu_models)
 
+    def request_pairing(self, request_id: str, origin: str, ttl_s: int, on_decision) -> bool:
+        return bool(
+            self._call_on_qt(
+                lambda: self.ctrl.show_pair_approval(request_id, origin, ttl_s, on_decision)
+            )
+        )
+
+    def cancel_pairing(self, request_id: str) -> None:
+        self._call_on_qt(lambda: self.ctrl.dismiss_pair_approval(request_id))
+
     def run_action(self, action: str, params: dict) -> dict:
         def _do() -> dict:
             c = self.ctrl
@@ -1899,6 +1915,7 @@ class OverlayApp(QObject):
         self.settings_win: SettingsWindow | None = None
         self._save_dialog: SaveTranscriptDialog | None = None
         self._analyzer_dialog: TranscriptAnalyzerDialog | None = None
+        self._pair_dialog: PairApprovalDialog | None = None
         self.last_saved_transcript_path: Path | None = None
         self.last_state: str = "loading"
         self.last_status: str = "Starting..."
@@ -2139,6 +2156,43 @@ class OverlayApp(QObject):
         self.qapp.clipboard().setText(self.web_bridge.token)
         self._notify_tray("Copied Web UI pairing token to clipboard.", ms=2500)
 
+    def show_pair_approval(self, request_id: str, origin: str, ttl_s: int, on_decision) -> bool:
+        """Show a non-blocking themed Allow/Deny dialog on the Qt main thread for 1-click Web pairing."""
+        if self._pair_dialog is not None:
+            try:
+                self._pair_dialog.dismiss_silently()
+            except RuntimeError:
+                pass
+            self._pair_dialog = None
+        dlg = PairApprovalDialog(
+            request_id=request_id,
+            origin=origin,
+            ttl_s=ttl_s,
+            on_decision=on_decision,
+        )
+        dlg.setStyleSheet(build_stylesheet(self.cfg.ui_theme))
+        self._apply_win_titlebar_theme(dlg, dark=(self.cfg.ui_theme != "Light"))
+        self._pair_dialog = dlg
+
+        def _clear_ref(_obj=None, target=dlg) -> None:
+            if self._pair_dialog is target:
+                self._pair_dialog = None
+
+        dlg.destroyed.connect(_clear_ref)
+        _bring_window_front(dlg)
+        return True
+
+    def dismiss_pair_approval(self, request_id: str) -> None:
+        dlg = self._pair_dialog
+        if dlg is None:
+            return
+        try:
+            if dlg.request_id == str(request_id):
+                dlg.dismiss_silently()
+                self._pair_dialog = None
+        except RuntimeError:
+            self._pair_dialog = None
+
     def open_preferred_ui(self) -> None:
         """Honor cfg.ui_mode while keeping Native GUI always available as fallback and in tray."""
         if self.cfg.web_bridge_enabled and self.cfg.ui_mode in ("local_web", "hosted_pwa"):
@@ -2159,6 +2213,12 @@ class OverlayApp(QObject):
         if self._analyzer_dialog is not None:
             self._analyzer_dialog.apply_theme(self.cfg.ui_theme)
             self._apply_win_titlebar_theme(self._analyzer_dialog, dark=(self.cfg.ui_theme != "Light"))
+        if self._pair_dialog is not None:
+            try:
+                self._pair_dialog.setStyleSheet(qss)
+                self._apply_win_titlebar_theme(self._pair_dialog, dark=(self.cfg.ui_theme != "Light"))
+            except RuntimeError:
+                self._pair_dialog = None
         if self.tray.contextMenu() is not None:
             self.tray.contextMenu().setStyleSheet(qss)
         if persist:
@@ -2878,6 +2938,12 @@ class OverlayApp(QObject):
         if self._analyzer_dialog is not None:
             self._analyzer_dialog.close()
             self._analyzer_dialog = None
+        if self._pair_dialog is not None:
+            try:
+                self._pair_dialog.dismiss_silently()
+            except RuntimeError:
+                pass
+            self._pair_dialog = None
         self.bridge_adapter.begin_shutdown()
         self.web_bridge.stop()
         self.standby_watchdog.stop()

@@ -1004,6 +1004,175 @@ def _test_web_bridge_v2_wave0() -> None:
             closed_ok = True
         assert closed_ok, f"Bridge port {port} stayed open after stop()!"
 
+        # 13. Consumer 1-click desktop interactive pairing (/api/pair/request, /poll, /cancel)
+        class _PairingAdapter(_DummyAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.prompts: list[tuple[str, str, int, object]] = []
+                self.cancelled_ids: list[str] = []
+
+            def request_pairing(self, request_id: str, origin: str, ttl_s: int, on_decision) -> bool:
+                self.prompts.append((request_id, origin, ttl_s, on_decision))
+                return True
+
+            def cancel_pairing(self, request_id: str) -> None:
+                self.cancelled_ids.append(request_id)
+
+        # First verify headless adapter without request_pairing reports interactive_pair=False & 501
+        h_headless = web_bridge.LocalWebBridge(
+            adapter,
+            host="127.0.0.1",
+            port=0,
+            token_path=token_file,
+            web_dist_dir=dist_dir,
+        )
+        assert h_headless.start(timeout=3.0)
+        try:
+            st, _h, body = _raw_http(h_headless.bound_port, "GET", "/api/health")
+            assert st == 200 and json.loads(body.decode("utf-8"))["interactive_pair"] is False
+            st, _h, _b = _raw_http(
+                h_headless.bound_port,
+                "POST",
+                "/api/pair/request",
+                headers={"Origin": "https://asr.eudaemon.cloud"},
+                body=b"{}",
+            )
+            assert st == 501
+        finally:
+            h_headless.stop(timeout=3.0)
+
+        p_adapter = _PairingAdapter()
+        p_bridge = web_bridge.LocalWebBridge(
+            p_adapter,
+            host="127.0.0.1",
+            port=0,
+            allowed_origins=["https://app.example.com"],
+            token_path=token_file,
+            web_dist_dir=dist_dir,
+            pair_ttl_s=0.35,
+            pair_deny_cooldown_s=0.25,
+        )
+        assert p_bridge.start(timeout=3.0)
+        p_port = p_bridge.bound_port
+        p_tok = p_bridge.token
+        hosted_hdr = {"Origin": "https://asr.eudaemon.cloud"}
+        alt_hdr = {"Origin": "https://app.example.com"}
+        try:
+            # Health advertises interactive_pair=True
+            st, _h, body = _raw_http(p_port, "GET", "/api/health", headers=hosted_hdr)
+            assert st == 200 and json.loads(body.decode("utf-8"))["interactive_pair"] is True
+
+            # Missing origin, evil origin & bad method rejected fail-closed before any desktop UI opens
+            st, _h, _b = _raw_http(p_port, "POST", "/api/pair/request", body=b"{}")
+            assert st == 403 and len(p_adapter.prompts) == 0
+            st, _h, _b = _raw_http(p_port, "POST", "/api/pair/request", headers={"Origin": "https://evil.example"}, body=b"{}")
+            assert st == 403 and len(p_adapter.prompts) == 0
+            st, _h, _b = _raw_http(p_port, "GET", "/api/pair/request", headers=hosted_hdr)
+            assert st == 405 and len(p_adapter.prompts) == 0
+
+            # Happy path: request -> conflict 409 -> bad secret/origin 403 -> pending -> approve -> single-use pickup -> replay 404
+            st, _h, body = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 202 and p_tok.encode("utf-8") not in body
+            req_data = json.loads(body.decode("utf-8"))
+            rid, psec = req_data["request_id"], req_data["poll_secret"]
+            assert len(p_adapter.prompts) == 1 and p_adapter.prompts[0][0] == rid
+
+            # Concurrent popup spam blocked with 409
+            st, _h, _b = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 409 and len(p_adapter.prompts) == 1
+
+            # Wrong secret or mismatched origin blocked with 403 without killing legitimate request
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": rid, "poll_secret": "wrong"}).encode("utf-8"),
+            )
+            assert st == 403
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=alt_hdr,
+                body=json.dumps({"request_id": rid, "poll_secret": psec}).encode("utf-8"),
+            )
+            assert st == 403
+
+            # Pending poll leaks zero token
+            st, _h, body = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": rid, "poll_secret": psec}).encode("utf-8"),
+            )
+            assert st == 200 and json.loads(body.decode("utf-8"))["status"] == "pending" and p_tok.encode("utf-8") not in body
+
+            # Desktop clicks Allow -> single-use token delivery -> replay returns 404
+            decision_cb = p_adapter.prompts[0][3]
+            assert callable(decision_cb) and decision_cb(rid, True) is True
+            st, _h, body = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": rid, "poll_secret": psec}).encode("utf-8"),
+            )
+            assert st == 200
+            approved = json.loads(body.decode("utf-8"))
+            assert approved["status"] == "approved" and approved["token"] == p_tok
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": rid, "poll_secret": psec}).encode("utf-8"),
+            )
+            assert st == 404
+
+            # Cancel path: wrong secret 403 -> valid cancel 200 + desktop dismiss
+            st, _h, body = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 202
+            c_data = json.loads(body.decode("utf-8"))
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/cancel", headers=hosted_hdr,
+                body=json.dumps({"request_id": c_data["request_id"], "poll_secret": "wrong"}).encode("utf-8"),
+            )
+            assert st == 403
+            st, _h, body = _raw_http(
+                p_port, "POST", "/api/pair/cancel", headers=hosted_hdr,
+                body=json.dumps({"request_id": c_data["request_id"], "poll_secret": c_data["poll_secret"]}).encode("utf-8"),
+            )
+            assert st == 200 and json.loads(body.decode("utf-8"))["cancelled"] is True
+            assert c_data["request_id"] in p_adapter.cancelled_ids
+
+            # Deny + 429 cooldown path (concurrent 429 MUST NOT wipe denied session before original tab polls)
+            st, _h, body = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 202
+            d_data = json.loads(body.decode("utf-8"))
+            assert p_bridge.resolve_pairing(d_data["request_id"], False) is True
+            st, _h, _b = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 429
+            st, _h, body = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": d_data["request_id"], "poll_secret": d_data["poll_secret"]}).encode("utf-8"),
+            )
+            assert st == 200 and json.loads(body.decode("utf-8"))["status"] == "denied"
+            # Lone UTF-16 surrogates must return 400 (never 500 UnicodeEncodeError)
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=b'{"request_id": "\\ud800", "poll_secret": "abc"}',
+            )
+            assert st == 400
+            st, _h, _b = _raw_http(
+                p_port, "POST", "/api/pair/cancel", headers=hosted_hdr,
+                body=b'{"request_id": "\\ud800", "poll_secret": "abc"}',
+            )
+            assert st == 400
+            assert p_bridge.resolve_pairing("\ud800", True) is False
+            time.sleep(0.30)
+
+            # Expiry path (TTL=0.35s)
+            st, _h, body = _raw_http(p_port, "POST", "/api/pair/request", headers=hosted_hdr, body=b"{}")
+            assert st == 202
+            e_data = json.loads(body.decode("utf-8"))
+            time.sleep(0.42)
+            assert p_bridge.resolve_pairing(e_data["request_id"], True) is False
+            st, _h, body = _raw_http(
+                p_port, "POST", "/api/pair/poll", headers=hosted_hdr,
+                body=json.dumps({"request_id": e_data["request_id"], "poll_secret": e_data["poll_secret"]}).encode("utf-8"),
+            )
+            assert st == 200 and json.loads(body.decode("utf-8"))["status"] == "expired"
+            assert e_data["request_id"] in p_adapter.cancelled_ids
+        finally:
+            p_bridge.stop(timeout=3.0)
+
 
 def _test_pwa_static_bundle() -> None:
     import gzip
@@ -1018,6 +1187,11 @@ def _test_pwa_static_bundle() -> None:
 
     manifest = json.loads((dist_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
     assert manifest.get("name") == "Rhythm-ASR"
+    # Verify consumer pairing copy contains zero developer token-file jargon
+    for js_file in (dist_dir / "assets").glob("*.js"):
+        js_txt = js_file.read_text(encoding="utf-8")
+        assert "bridge_token.secret" not in js_txt, f"Developer jargon leaked in {js_file.name}"
+        assert "256-bit bearer token" not in js_txt, f"Developer jargon leaked in {js_file.name}"
     assert manifest.get("display") == "standalone"
     assert isinstance(manifest.get("icons"), list) and len(manifest["icons"]) >= 1
 

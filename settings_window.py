@@ -6,7 +6,8 @@ import gc
 import re
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -231,6 +232,129 @@ class SaveTranscriptDialog(QDialog):
         raw_name = self.name_edit.text().strip()
         self.saved.emit(self._folder, raw_name)
         self.accept()
+
+
+class PairApprovalDialog(QDialog):
+    """Non-blocking, theme-matched Allow/Deny prompt for 1-click Web/PWA pairing."""
+
+    def __init__(
+        self,
+        request_id: str,
+        origin: str,
+        ttl_s: int,
+        on_decision: Callable[[str, bool], object],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.request_id = str(request_id)
+        self._origin = str(origin)
+        self._remaining = max(1, int(ttl_s))
+        self._on_decision = on_decision
+        self._resolved = False
+        self._external_close = False
+
+        self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setWindowTitle("Rhythm-ASR - Allow Connection")
+        self.setMinimumWidth(420)
+        self.resize(445, 200)
+
+        parsed = urlsplit(self._origin)
+        host_label = parsed.netloc or self._origin
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Allow Rhythm-ASR Web to connect?")
+        hdr.setObjectName("iosStatusTitle")
+        lay.addWidget(hdr)
+
+        body = QLabel(
+            f"{host_label} wants to pair with Rhythm-ASR on this PC to view live captions, "
+            "transcripts, and controls."
+        )
+        body.setObjectName("iosRowTitle")
+        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setWordWrap(True)
+        body.setToolTip(self._origin)
+        lay.addWidget(body)
+
+        self._countdown_lbl = QLabel(f"Request expires in {self._remaining}s")
+        self._countdown_lbl.setObjectName("iosRowSub")
+        lay.addWidget(self._countdown_lbl)
+
+        btns = QHBoxLayout()
+        btns.setContentsMargins(0, 8, 0, 0)
+        btns.setSpacing(8)
+        btns.addStretch(1)
+
+        btn_deny = QPushButton("Deny")
+        btn_deny.setObjectName("compactPillBtn")
+        btn_deny.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_deny.setAutoDefault(False)
+        btn_deny.setDefault(False)
+        btn_deny.clicked.connect(self._on_deny)
+
+        btn_allow = QPushButton("Allow")
+        btn_allow.setObjectName("compactPrimaryBtn")
+        btn_allow.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_allow.setAutoDefault(False)
+        btn_allow.setDefault(False)
+        btn_allow.clicked.connect(self._on_allow)
+
+        btns.addWidget(btn_deny)
+        btns.addWidget(btn_allow)
+        lay.addLayout(btns)
+        btn_deny.setFocus()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start()
+
+    def _emit_decision(self, approved: bool) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        self._timer.stop()
+        try:
+            self._on_decision(self.request_id, approved)
+        except Exception:
+            pass
+
+    def _on_allow(self) -> None:
+        self._emit_decision(True)
+        self.accept()
+
+    def _on_deny(self) -> None:
+        self._emit_decision(False)
+        self.reject()
+
+    def _on_tick(self) -> None:
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self.dismiss_silently()
+            return
+        self._countdown_lbl.setText(f"Request expires in {self._remaining}s")
+
+    def dismiss_silently(self) -> None:
+        self._resolved = True
+        self._external_close = True
+        self._timer.stop()
+        self.close()
+
+    def reject(self) -> None:
+        if not self._resolved and not self._external_close:
+            self._emit_decision(False)
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        if not self._resolved and not self._external_close:
+            self._emit_decision(False)
+        super().closeEvent(event)
 
 
 class _AnalyzerSignals(QObject):

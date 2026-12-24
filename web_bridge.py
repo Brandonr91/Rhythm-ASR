@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from gui_config import (
@@ -66,6 +66,8 @@ MAX_HTTP_BODY_BYTES = 1_048_576
 MAX_WS_FRAME_BYTES = 262_144
 MAX_WS_CLIENTS = 32
 WS_CLIENT_QUEUE_MAX = 128
+PAIR_REQUEST_TTL_S = 60.0
+PAIR_DENY_COOLDOWN_S = 5.0
 
 # Security boundary: bridge network/security settings cannot be rewritten over HTTP
 PATCH_FORBIDDEN_CONFIG_KEYS = frozenset(
@@ -91,6 +93,7 @@ _STATUS_PHRASES = {
     409: "Conflict",
     413: "Payload Too Large",
     426: "Upgrade Required",
+    429: "Too Many Requests",
     500: "Internal Server Error",
     501: "Not Implemented",
     503: "Service Unavailable",
@@ -507,6 +510,19 @@ class _WSClient:
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=WS_CLIENT_QUEUE_MAX)
 
 
+class _PairSession:
+    __slots__ = ("request_id", "poll_secret", "origin", "created_at", "expires_at", "status")
+
+    def __init__(self, request_id: str, poll_secret: str, origin: str, ttl_s: float) -> None:
+        now = time.monotonic()
+        self.request_id = request_id
+        self.poll_secret = poll_secret
+        self.origin = origin
+        self.created_at = now
+        self.expires_at = now + max(0.05, float(ttl_s))
+        self.status = "pending"
+
+
 class LocalWebBridge:
     """Async HTTP/1.1 + WebSocket local control bridge running on a dedicated daemon thread."""
 
@@ -519,6 +535,8 @@ class LocalWebBridge:
         allowed_origins: list[str] | None = None,
         token_path: Path = DEFAULT_TOKEN_PATH,
         web_dist_dir: Path = DEFAULT_WEB_DIST_DIR,
+        pair_ttl_s: float = PAIR_REQUEST_TTL_S,
+        pair_deny_cooldown_s: float = PAIR_DENY_COOLDOWN_S,
     ) -> None:
         self.adapter = adapter
         self.host = (host or "127.0.0.1").strip() or "127.0.0.1"
@@ -527,6 +545,8 @@ class LocalWebBridge:
         self.token_path = Path(token_path)
         self.web_dist_dir = Path(web_dist_dir)
         self.token = load_or_create_bridge_token(self.token_path)
+        self._pair_ttl_s = max(0.05, float(pair_ttl_s))
+        self._pair_deny_cooldown_s = max(0.0, float(pair_deny_cooldown_s))
 
         self.bound_port: int = 0
         self.running: bool = False
@@ -547,6 +567,9 @@ class LocalWebBridge:
         self._analysis_cancel: threading.Event | None = None
         self._analysis_thread: threading.Thread | None = None
         self._analysis_job_id: int = 0
+        self._pair_lock = threading.Lock()
+        self._pair_session: _PairSession | None = None
+        self._pair_deny_cooldown_until: float = 0.0
 
     def _allowed_origins(self) -> set[str]:
         p = self.bound_port or self.port
@@ -635,7 +658,46 @@ class LocalWebBridge:
             return False
         return self.running
 
+    def _supports_interactive_pairing(self) -> bool:
+        return callable(getattr(self.adapter, "request_pairing", None))
+
+    def resolve_pairing(self, request_id: str, approved: bool) -> bool:
+        """Thread-safe decision callback invoked by desktop Allow/Deny pairing UI."""
+        rid = str(request_id or "")
+        if not rid or not rid.isascii():
+            return False
+        rid_bytes = rid.encode("utf-8")
+        now = time.monotonic()
+        with self._pair_lock:
+            sess = self._pair_session
+            if sess is None or not hmac.compare_digest(sess.request_id.encode("utf-8"), rid_bytes):
+                return False
+            if now >= sess.expires_at:
+                sess.status = "expired"
+                return False
+            if sess.status != "pending":
+                return False
+            if approved:
+                sess.status = "approved"
+            else:
+                sess.status = "denied"
+                self._pair_deny_cooldown_until = now + self._pair_deny_cooldown_s
+            return True
+
     def stop(self, timeout: float = 3.0) -> None:
+        stale_pair_id = ""
+        with self._pair_lock:
+            if self._pair_session is not None:
+                stale_pair_id = self._pair_session.request_id
+                self._pair_session.status = "cancelled"
+                self._pair_session = None
+        if stale_pair_id:
+            cancel_fn = getattr(self.adapter, "cancel_pairing", None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn(stale_pair_id)
+                except Exception:
+                    pass
         with self._analysis_lock:
             if self._analysis_cancel is not None:
                 self._analysis_cancel.set()
@@ -997,11 +1059,29 @@ class LocalWebBridge:
                 "api_version": API_VERSION,
                 "ui_mode": cfg.ui_mode,
                 "paired": self._is_authorized(headers),
+                "interactive_pair": self._supports_interactive_pairing(),
                 "port": self.bound_port or self.port,
                 "ws_path": "/ws",
                 "obs_path": "/obs",
             }
             await self._send_json(writer, 200, payload, origin=origin)
+            return
+
+        # 1b. Origin-gated 1-click desktop interactive pairing (CONTRACTS.md Section 5)
+        if path in ("/api/pair/request", "/api/pair/poll", "/api/pair/cancel"):
+            if method != "POST":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
+                return
+            if not origin:
+                await self._send_json(writer, 403, {"error": "origin_required"}, origin=origin)
+                return
+            if path == "/api/pair/request":
+                await self._handle_pair_request(writer, origin)
+                return
+            if path == "/api/pair/poll":
+                await self._handle_pair_poll(body_bytes, writer, origin)
+                return
+            await self._handle_pair_cancel(body_bytes, writer, origin)
             return
 
         # 2. Authenticated /api/* routes (header bearer token strictly required)
@@ -1310,6 +1390,235 @@ class LocalWebBridge:
             ctype = f"{ctype}; charset=utf-8"
         data = await asyncio.to_thread(safe_path.read_bytes)
         await self._send_http(writer, 200, data, content_type=ctype, origin=origin)
+
+    async def _handle_pair_request(
+        self,
+        writer: asyncio.StreamWriter,
+        origin: str,
+    ) -> None:
+        req_fn = getattr(self.adapter, "request_pairing", None)
+        if not callable(req_fn):
+            await self._send_json(writer, 501, {"error": "interactive_pairing_unavailable"}, origin=origin)
+            return
+
+        now = time.monotonic()
+        expired_id = ""
+        conflict_rem: int | None = None
+        cooldown_retry: int | None = None
+        sess: _PairSession | None = None
+        with self._pair_lock:
+            existing = self._pair_session
+            if existing is not None:
+                if now >= existing.expires_at:
+                    expired_id = existing.request_id
+                    existing.status = "expired"
+                    self._pair_session = None
+                elif existing.status in ("pending", "approved"):
+                    conflict_rem = max(1, int(math.ceil(existing.expires_at - now)))
+
+            if conflict_rem is None:
+                if now < self._pair_deny_cooldown_until:
+                    cooldown_retry = max(1, int(math.ceil(self._pair_deny_cooldown_until - now)))
+                else:
+                    sess = _PairSession(
+                        secrets.token_urlsafe(16),
+                        secrets.token_urlsafe(16),
+                        origin,
+                        self._pair_ttl_s,
+                    )
+                    self._pair_session = sess
+
+        if conflict_rem is not None:
+            await self._send_json(
+                writer,
+                409,
+                {"error": "pairing_in_progress", "expires_in": conflict_rem},
+                origin=origin,
+            )
+            return
+
+        if cooldown_retry is not None:
+            await self._send_json(
+                writer,
+                429,
+                {"error": "pairing_cooldown", "retry_after": cooldown_retry},
+                origin=origin,
+            )
+            return
+
+        assert sess is not None
+
+        if expired_id:
+            cancel_fn = getattr(self.adapter, "cancel_pairing", None)
+            if callable(cancel_fn):
+                try:
+                    await asyncio.to_thread(cancel_fn, expired_id)
+                except Exception:
+                    pass
+
+        ttl_int = max(1, int(math.ceil(self._pair_ttl_s)))
+        try:
+            opened = bool(
+                await asyncio.to_thread(
+                    req_fn,
+                    sess.request_id,
+                    origin,
+                    ttl_int,
+                    self.resolve_pairing,
+                )
+            )
+        except Exception:
+            opened = False
+
+        if not opened:
+            with self._pair_lock:
+                if self._pair_session is sess:
+                    self._pair_session = None
+            await self._send_json(writer, 503, {"error": "pairing_prompt_unavailable"}, origin=origin)
+            return
+
+        await self._send_json(
+            writer,
+            202,
+            {
+                "ok": True,
+                "request_id": sess.request_id,
+                "poll_secret": sess.poll_secret,
+                "expires_in": ttl_int,
+            },
+            origin=origin,
+        )
+
+    async def _handle_pair_poll(
+        self,
+        body_bytes: bytes,
+        writer: asyncio.StreamWriter,
+        origin: str,
+    ) -> None:
+        try:
+            req = _loads_strict_json(body_bytes) if body_bytes else {}
+        except Exception:
+            await self._send_json(writer, 400, {"error": "invalid_json"}, origin=origin)
+            return
+        if not isinstance(req, dict):
+            await self._send_json(writer, 400, {"error": "invalid_payload"}, origin=origin)
+            return
+        req_id = req.get("request_id")
+        poll_secret = req.get("poll_secret")
+        if (
+            not isinstance(req_id, str)
+            or not req_id
+            or not req_id.isascii()
+            or not isinstance(poll_secret, str)
+            or not poll_secret
+            or not poll_secret.isascii()
+        ):
+            await self._send_json(writer, 400, {"error": "missing_pair_credentials"}, origin=origin)
+            return
+
+        req_id_b = req_id.encode("utf-8")
+        secret_b = poll_secret.encode("utf-8")
+        now = time.monotonic()
+        expired_id = ""
+        resp_status = 200
+        resp_body: dict[str, Any] = {}
+
+        with self._pair_lock:
+            sess = self._pair_session
+            if sess is None or not hmac.compare_digest(sess.request_id.encode("utf-8"), req_id_b):
+                resp_status = 404
+                resp_body = {"error": "pair_request_not_found"}
+            elif origin.lower() != sess.origin.lower() or not hmac.compare_digest(
+                sess.poll_secret.encode("utf-8"), secret_b
+            ):
+                resp_status = 403
+                resp_body = {"error": "invalid_pair_secret"}
+            elif now >= sess.expires_at:
+                expired_id = sess.request_id
+                sess.status = "expired"
+                self._pair_session = None
+                resp_body = {"status": "expired"}
+            elif sess.status == "pending":
+                rem = max(1, int(math.ceil(sess.expires_at - now)))
+                resp_body = {"status": "pending", "expires_in": rem}
+            elif sess.status == "approved":
+                # Single-use delivery: destroy session immediately so replay returns 404
+                self._pair_session = None
+                resp_body = {"status": "approved", "token": self.token}
+            elif sess.status == "denied":
+                self._pair_session = None
+                resp_body = {"status": "denied"}
+            else:
+                st_val = sess.status
+                self._pair_session = None
+                resp_body = {"status": st_val}
+
+        if expired_id:
+            cancel_fn = getattr(self.adapter, "cancel_pairing", None)
+            if callable(cancel_fn):
+                try:
+                    await asyncio.to_thread(cancel_fn, expired_id)
+                except Exception:
+                    pass
+
+        await self._send_json(writer, resp_status, resp_body, origin=origin)
+
+    async def _handle_pair_cancel(
+        self,
+        body_bytes: bytes,
+        writer: asyncio.StreamWriter,
+        origin: str,
+    ) -> None:
+        try:
+            req = _loads_strict_json(body_bytes) if body_bytes else {}
+        except Exception:
+            await self._send_json(writer, 400, {"error": "invalid_json"}, origin=origin)
+            return
+        if not isinstance(req, dict):
+            await self._send_json(writer, 400, {"error": "invalid_payload"}, origin=origin)
+            return
+        req_id = req.get("request_id")
+        poll_secret = req.get("poll_secret")
+        if (
+            not isinstance(req_id, str)
+            or not req_id
+            or not req_id.isascii()
+            or not isinstance(poll_secret, str)
+            or not poll_secret
+            or not poll_secret.isascii()
+        ):
+            await self._send_json(writer, 400, {"error": "missing_pair_credentials"}, origin=origin)
+            return
+
+        req_id_b = req_id.encode("utf-8")
+        secret_b = poll_secret.encode("utf-8")
+        cancelled = False
+        forbidden = False
+        with self._pair_lock:
+            sess = self._pair_session
+            if sess is not None and hmac.compare_digest(sess.request_id.encode("utf-8"), req_id_b):
+                if origin.lower() != sess.origin.lower() or not hmac.compare_digest(
+                    sess.poll_secret.encode("utf-8"), secret_b
+                ):
+                    forbidden = True
+                else:
+                    sess.status = "cancelled"
+                    self._pair_session = None
+                    cancelled = True
+
+        if forbidden:
+            await self._send_json(writer, 403, {"error": "invalid_pair_secret"}, origin=origin)
+            return
+
+        if cancelled:
+            cancel_fn = getattr(self.adapter, "cancel_pairing", None)
+            if callable(cancel_fn):
+                try:
+                    await asyncio.to_thread(cancel_fn, req_id)
+                except Exception:
+                    pass
+
+        await self._send_json(writer, 200, {"ok": True, "cancelled": cancelled}, origin=origin)
 
     async def _start_analysis_job(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cfg = self.adapter.get_config()
