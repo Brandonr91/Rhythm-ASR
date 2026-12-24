@@ -380,7 +380,7 @@ export function LandingPairView({
           <>
             <a
               className="btn btn-primary btn-lg"
-              href="https://github.com/Brandonr91/Rhythm-ASR/releases"
+              href="https://github.com/Brandonr91/Rhythm-ASR/releases/latest/download/Rhythm-ASR-WebSetup.exe"
               target="_blank"
               rel="noopener noreferrer"
             >

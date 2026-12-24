@@ -69,8 +69,9 @@ def stage_2_syntax_ps51_hygiene() -> None:
         "docs/spine/*.md", "docs/spine/*.json", "docs/schemas/*.json",
         "docs/*.jsonl", ".github/*.md", ".github/ISSUE_TEMPLATE/*.yml", ".github/workflows/*.yml",
         "vocab_packs/*.vocab",
+        "installer/WebSetup/*.cs", "installer/WebSetup/*.csproj", "installer/WebSetup/*.manifest",
         "web/package.json", "web/tsconfig.json", "web/vite.config.ts", "web/wrangler.jsonc",
-        "web/*.html", "web/public/manifest.webmanifest", "web/public/sw.js", "web/public/icon.svg",
+        "web/*.html", "web/public/manifest.webmanifest", "web/public/sw.js", "web/public/icon.svg", "web/public/install.ps1",
         "web/src/*.ts", "web/src/*.tsx", "web/src/*.css",
         "web/src/lib/*.ts", "web/src/lib/*.tsx", "web/src/components/*.tsx",
     ]
@@ -87,10 +88,21 @@ def stage_2_syntax_ps51_hygiene() -> None:
             assert "\u2014" not in text, f"Em dash (U+2014) in {rel}"
             checked_extra += 1
 
-    # Hardware-agnostic & personal-path scrub on live UI / config / setup / PWA files
+    # Hardware-agnostic & personal-path scrub on live UI / config / setup / installer / PWA files
     scrub_paths = [
         REPO_ROOT / rel
-        for rel in ("overlay_app.py", "settings_window.py", "gui_config.py", "web_bridge.py", "setup.ps1", "launch.bat", "config.example.json")
+        for rel in (
+            "overlay_app.py",
+            "settings_window.py",
+            "gui_config.py",
+            "web_bridge.py",
+            "setup.ps1",
+            "launch.bat",
+            "config.example.json",
+            "installer/WebSetup/Program.cs",
+            "scripts/build_installer.py",
+            "web/public/install.ps1",
+        )
     ]
     for web_glob in ("web/src/**/*.ts", "web/src/**/*.tsx", "web/src/**/*.css", "web/dist/**/*"):
         for wp in sorted(REPO_ROOT.glob(web_glob)):
@@ -102,18 +114,29 @@ def stage_2_syntax_ps51_hygiene() -> None:
         assert "5080" not in txt, f"Hardcoded '5080' found in {rel}"
         assert not re.search(r"[A-Za-z]:\\Users\\(?!<)[A-Za-z0-9._-]+", txt, re.IGNORECASE), f"Hardcoded personal user path in {rel}"
 
-    # Windows PowerShell 5.1 AST syntax check on setup.ps1 (when powershell.exe exists)
+    # Enforce 40-char commit SHA pinning on every GitHub Action in .github/workflows/*.yml (INV-CORE [RELEASE])
+    uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+    pinned_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+    for wf in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        for lineno, ln in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+            m = uses_re.match(ln)
+            if m:
+                ref_val = m.group(1).strip().strip("'\"")
+                assert pinned_re.match(ref_val), f"Unpinned GitHub Action in {wf.name}:{lineno} -> {ref_val}"
+
+    # Windows PowerShell 5.1 AST syntax check on setup.ps1 & web/public/install.ps1 (when powershell.exe exists)
     ps_exe = shutil.which("powershell.exe") if os.name == "nt" else None
     ps_status = "skipped (non-Windows)"
     if ps_exe:
-        ps_path = str(REPO_ROOT / "setup.ps1").replace("'", "''")
-        ps_cmd = (
-            "$t=$null; $e=$null; "
-            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps_path}', [ref]$t, [ref]$e); "
-            "if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
-        )
-        subprocess.run([ps_exe, "-NoProfile", "-Command", ps_cmd], check=True)
-        ps_status = "PS 5.1 AST 0 errors"
+        for ps_file in (REPO_ROOT / "setup.ps1", REPO_ROOT / "web" / "public" / "install.ps1"):
+            ps_path = str(ps_file).replace("'", "''")
+            ps_cmd = (
+                "$t=$null; $e=$null; "
+                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps_path}', [ref]$t, [ref]$e); "
+                "if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
+            )
+            subprocess.run([ps_exe, "-NoProfile", "-Command", ps_cmd], check=True)
+        ps_status = "PS 5.1 AST 0 errors (setup.ps1 + install.ps1)"
 
     print(f"[ok] Checked {len(py_files)} .py files + {checked_extra} docs/configs ({ps_status})")
 
@@ -500,11 +523,12 @@ def stage_4_unit_regressions() -> None:
     assert "def build_obs_url(" in overlay_src and "def copy_obs_url(" in overlay_src
     assert '"Desktop Settings..."' in overlay_src, "Optional Local GUI mandate: native Desktop Settings... tray item must remain present"
     _test_pwa_static_bundle()
+    _test_web_installer_v2()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
-        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7)"
+        "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12)"
     )
 
 
@@ -1245,8 +1269,8 @@ def _test_pwa_static_bundle() -> None:
 
     dist_dir = REPO_ROOT / "web" / "dist"
     assert dist_dir.is_dir(), "web/dist/ missing; run `npm run build` inside web/"
-    for req_file in ("index.html", "obs.html", "manifest.webmanifest", "sw.js", "icon.svg"):
-        assert (dist_dir / req_file).is_file(), f"Missing PWA/OBS asset in web/dist/: {req_file}"
+    for req_file in ("index.html", "obs.html", "install.ps1", "manifest.webmanifest", "sw.js", "icon.svg"):
+        assert (dist_dir / req_file).is_file(), f"Missing PWA/OBS/Installer asset in web/dist/: {req_file}"
 
     obs_html_txt = (dist_dir / "obs.html").read_text(encoding="utf-8")
     assert 'id="rhythm-obs-root"' in obs_html_txt and 'data-api-version="1"' in obs_html_txt
@@ -1265,7 +1289,12 @@ def _test_pwa_static_bundle() -> None:
     assert isinstance(manifest.get("icons"), list) and len(manifest["icons"]) >= 1
 
     sw_txt = (dist_dir / "sw.js").read_text(encoding="utf-8")
-    assert '"/api/"' in sw_txt and '"/ws"' in sw_txt and '"/obs"' in sw_txt, "sw.js must never cache /api/, /ws, or /obs"
+    assert (
+        '"/api/"' in sw_txt
+        and '"/ws"' in sw_txt
+        and '"/obs"' in sw_txt
+        and '"/install.ps1"' in sw_txt
+    ), "sw.js must never cache /api/, /ws, /obs, or /install.ps1"
 
     total_raw = 0
     total_gz = 0
@@ -1314,8 +1343,192 @@ def _test_pwa_static_bundle() -> None:
                     obs_body = r.read().decode("utf-8")
                     assert r.status == 200, f"Expected 200 on {obs_route}, got {r.status}"
                     assert "Rhythm-ASR OBS Browser Source" in obs_body and "rhythm-obs-root" in obs_body
+            with urllib.request.urlopen(f"{base}/install.ps1", timeout=3.0) as r:
+                ps_body = r.read().decode("utf-8")
+                assert r.status == 200 and "Rhythm-ASR-WebSetup.exe" in ps_body and "SHA256SUMS.txt" in ps_body
         finally:
             bridge.stop(timeout=3.0)
+
+
+def _test_web_installer_v2() -> None:
+    import hashlib
+    import zipfile
+
+    spec = importlib.util.spec_from_file_location("build_installer", REPO_ROOT / "scripts" / "build_installer.py")
+    assert spec is not None and spec.loader is not None
+    bi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bi)
+
+    rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for req_token in (
+        "signpath/github-action-submit-signing-request@",
+        "actions/attest-build-provenance@",
+        "SHA256SUMS.txt",
+        "--draft",
+        "--draft=false",
+    ):
+        assert req_token in rel_yml, f"release.yml missing required supply-chain gate: {req_token}"
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        # 1. Cross-platform deterministic app bundle zip + privacy guard
+        z1 = bi.build_app_bundle_zip(td_path / "b1", "v2.0.0")
+        z2 = bi.build_app_bundle_zip(td_path / "b2", "v2.0.0")
+        sha_z1 = bi.sha256_file(z1)
+        assert sha_z1 == bi.sha256_file(z2), "build_app_bundle_zip must be bit-for-bit deterministic"
+        with zipfile.ZipFile(z1, "r") as zf:
+            names = set(zf.namelist())
+            idx_html = zf.read("web/dist/index.html").decode("utf-8")
+            obs_html = zf.read("web/dist/obs.html").decode("utf-8")
+        for req_entry in (
+            "overlay_app.py",
+            "setup.ps1",
+            "launch.bat",
+            "installer/WebSetup/rhythm-asr.ico",
+            "web/dist/index.html",
+            "web/dist/obs.html",
+            "web/dist/install.ps1",
+        ):
+            assert req_entry in names, f"App bundle zip missing {req_entry}"
+        for html_doc in (idx_html, obs_html):
+            for asset_ref in re.findall(r'/(assets/[A-Za-z0-9._-]+)', html_doc):
+                assert f"web/dist/{asset_ref}" in names, f"HTML asset {asset_ref} missing from app bundle zip"
+        for bad_entry in ("config.json", "voiceprints.json", "bridge_token.secret", ".env"):
+            assert bad_entry not in names, f"Private file leaked into app bundle zip: {bad_entry}"
+
+        # 2. Windows end-to-end compile + headless SHA-256 / Zip-Slip / fresh install / upgrade / uninstall tests
+        if os.name == "nt":
+            exe1 = bi.compile_web_setup_exe(td_path / "b1")
+            exe2 = bi.compile_web_setup_exe(td_path / "b2")
+            assert 0 < exe1.stat().st_size <= bi.MAX_WEB_SETUP_BYTES
+            if bi.find_roslyn_csc_dll() is not None:
+                assert bi.sha256_file(exe1) == bi.sha256_file(exe2), "Roslyn WebSetup compile must be deterministic"
+
+            plan_res = subprocess.run([str(exe1), "--print-plan"], capture_output=True, text=True, check=True)
+            plan = json.loads(plan_res.stdout.strip())
+            assert plan["version"] == "2.0.0" and plan["recommended_tier"] in ("best", "fast", "balanced", "eco", "cpu")
+
+            # Fail-closed SHA-256 mismatch check
+            bad_dir = td_path / "bad_sha_install"
+            bad_res = subprocess.run(
+                [
+                    str(exe1), "--headless", "--install-dir", str(bad_dir),
+                    "--local-zip", str(z1), "--local-sha256", "0" * 64,
+                    "--python-exe", sys.executable, "--skip-pip", "--no-registry", "--no-shortcuts", "--no-launch",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_res.returncode != 0 and not (bad_dir / "overlay_app.py").exists(), "Bad SHA-256 must abort fail-closed"
+
+            # Fail-closed Zip-Slip path-traversal defense check
+            slip_zip = td_path / "slip.zip"
+            with zipfile.ZipFile(slip_zip, "w") as zf:
+                zf.writestr("../escaped_evil.txt", "pwn")
+            slip_sha = hashlib.sha256(slip_zip.read_bytes()).hexdigest()
+            slip_dir = td_path / "nested" / "slip_install"
+            slip_res = subprocess.run(
+                [
+                    str(exe1), "--headless", "--install-dir", str(slip_dir),
+                    "--local-zip", str(slip_zip), "--local-sha256", slip_sha,
+                    "--python-exe", sys.executable, "--skip-pip", "--no-registry", "--no-shortcuts", "--no-launch",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert slip_res.returncode != 0, "Zip-Slip payload must fail closed"
+            assert not (td_path / "nested" / "escaped_evil.txt").exists(), "Zip-Slip escaped target install directory!"
+
+            # Verify 1:1 13-field MODEL_PRESETS parity across all 5 installer tiers (best, fast, balanced, eco, cpu)
+            import gui_config
+            tier_to_preset = {
+                "best": ("Best \u00b7 Cohere 2B (Multi)", "cuda"),
+                "fast": ("Fast \u00b7 Cohere Nano (Multi)", "cuda"),
+                "balanced": ("Balanced \u00b7 TDT v3 INT8 (Multi)", "cuda"),
+                "eco": ("Eco \u00b7 Low VRAM (EN)", "cuda"),
+                "cpu": ("Eco \u00b7 Low VRAM (EN)", "cpu"),
+            }
+            for tier_key, (preset_name, exp_provider) in tier_to_preset.items():
+                t_dir = td_path / f"tier_parity_{tier_key}"
+                subprocess.run(
+                    [
+                        str(exe1), "--headless", "--preserve-tier-on-no-gpu",
+                        "--install-dir", str(t_dir),
+                        "--tier", tier_key, "--ui-mode", "hosted_pwa",
+                        "--local-zip", str(z1), "--local-sha256", sha_z1,
+                        "--python-exe", sys.executable, "--skip-pip", "--no-registry", "--no-shortcuts", "--no-launch",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                t_cfg = json.loads((t_dir / "config.json").read_text(encoding="utf-8"))
+                expected_preset_fields = dict(gui_config.MODEL_PRESETS[preset_name])
+                expected_preset_fields["provider"] = exp_provider
+                for fk, fv in expected_preset_fields.items():
+                    assert t_cfg.get(fk) == fv, f"Tier {tier_key} config mismatch on {fk}: got {t_cfg.get(fk)!r}, expected {fv!r}"
+
+            # Fresh headless install: seeds config.json with chosen ui_mode + tier
+            inst_dir = td_path / "live_install_target"
+            subprocess.run(
+                [
+                    str(exe1), "--headless", "--install-dir", str(inst_dir),
+                    "--tier", "fast", "--ui-mode", "local_web",
+                    "--local-zip", str(z1), "--local-sha256", sha_z1,
+                    "--python-exe", sys.executable, "--skip-pip", "--no-registry", "--no-shortcuts", "--no-launch",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert (inst_dir / "overlay_app.py").is_file() and (inst_dir / "web" / "dist" / "obs.html").is_file()
+            seeded_cfg = json.loads((inst_dir / "config.json").read_text(encoding="utf-8"))
+            assert seeded_cfg["ui_mode"] == "local_web"
+            exp_preset = "Fast \u00b7 Cohere Nano (Multi)" if int(plan.get("vram_mb", 0)) >= 3500 else "Eco \u00b7 Low VRAM (EN)"
+            exp_prov = "cuda" if int(plan.get("vram_mb", 0)) >= 3500 else "cpu"
+            assert seeded_cfg["model_preset"] == exp_preset and seeded_cfg["provider"] == exp_prov
+
+            # Custom user files MUST survive an in-place upgrade untouched
+            seeded_cfg["custom_vocab"] = "preservecheck => PreserveCheck"
+            (inst_dir / "config.json").write_text(json.dumps(seeded_cfg), encoding="utf-8")
+            (inst_dir / "voiceprints.json").write_text('{"Rachel": {"dim": 192}}', encoding="utf-8")
+            (inst_dir / "bridge_token.secret").write_text("secret_token_keep_12345678901234567890\n", encoding="utf-8")
+            (inst_dir / "transcripts").mkdir(parents=True, exist_ok=True)
+            (inst_dir / "transcripts" / "session1.txt").write_text("[12:00:00] Rachel: Kept!\n", encoding="utf-8")
+
+            subprocess.run(
+                [
+                    str(exe1), "--headless", "--install-dir", str(inst_dir),
+                    "--tier", "best", "--ui-mode", "hosted_pwa",
+                    "--local-zip", str(z1), "--local-sha256", sha_z1,
+                    "--python-exe", sys.executable, "--skip-pip", "--no-registry", "--no-shortcuts", "--no-launch",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            after_upg_cfg = json.loads((inst_dir / "config.json").read_text(encoding="utf-8"))
+            assert after_upg_cfg["ui_mode"] == "local_web" and after_upg_cfg["custom_vocab"] == "preservecheck => PreserveCheck"
+            assert json.loads((inst_dir / "voiceprints.json").read_text(encoding="utf-8"))["Rachel"]["dim"] == 192
+            assert (inst_dir / "bridge_token.secret").read_text(encoding="utf-8").strip().startswith("secret_token_keep_")
+            assert "Kept!" in (inst_dir / "transcripts" / "session1.txt").read_text(encoding="utf-8")
+
+            # Uninstall (--keep-user-data default) removes app files while preserving user voiceprints/transcripts/config
+            subprocess.run(
+                [
+                    str(exe1), "--uninstall", "--headless", "--keep-user-data",
+                    "--no-registry", "--install-dir", str(inst_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert not (inst_dir / "overlay_app.py").exists() and not (inst_dir / "web").exists()
+            assert (inst_dir / "config.json").is_file()
+            assert (inst_dir / "voiceprints.json").is_file()
+            assert (inst_dir / "transcripts" / "session1.txt").is_file()
 
 
 def stage_5_audit_stamps() -> None:
@@ -1334,14 +1547,15 @@ def stage_6_privacy_and_deps() -> None:
     for f in forbidden_tracked:
         assert f not in tracked, f"Private runtime file is tracked in Git: {f}"
     for t in tracked:
-        assert not t.startswith(("models/", "transcripts/", "telemetry/", "backups/", ".venv/", "web/node_modules/", "web/.wrangler/")), f"Ignored dir tracked: {t}"
+        assert not t.startswith(("models/", "transcripts/", "telemetry/", "backups/", "dist/", ".venv/", "web/node_modules/", "web/.wrangler/")), f"Ignored dir tracked: {t}"
 
-    # Verify .gitignore rules work via git check-ignore
-    for ignored in ("config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "models/test.onnx", ".env", "web/node_modules/x.js", "web/.wrangler/state"):
+    # Verify .gitignore rules work via git check-ignore (anchoring /dist/ at root while keeping web/dist/ tracked)
+    for ignored in ("config.json", "voiceprints.json", "bridge_token.secret", "rhythm-asr.log", "models/test.onnx", ".env", "dist/Rhythm-ASR-WebSetup.exe", "web/node_modules/x.js", "web/.wrangler/state"):
         res = subprocess.run(["git", "check-ignore", "-q", ignored], cwd=REPO_ROOT, check=False)
         assert res.returncode == 0, f"Expected .gitignore to ignore {ignored}"
-    res_ex = subprocess.run(["git", "check-ignore", "-q", "config.example.json"], cwd=REPO_ROOT, check=False)
-    assert res_ex.returncode == 1, "config.example.json must NOT be ignored by .gitignore"
+    for not_ignored in ("config.example.json", "web/dist/index.html", "web/dist/obs.html"):
+        res_ex = subprocess.run(["git", "check-ignore", "-q", not_ignored], cwd=REPO_ROOT, check=False)
+        assert res_ex.returncode == 1, f"{not_ignored} must NOT be ignored by .gitignore"
 
     # Verify requirements.txt <-> requirements-cpu.txt exact non-CUDA package parity
     def _parse_reqs(path: Path) -> set[str]:

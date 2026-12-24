@@ -141,22 +141,30 @@ Evaluated zero-leakage on 73 unseen LibriSpeech `test-clean` + `test-other` spea
 
 ---
 
-## Setup & Installation (Windows 10/11, Python 3.11 to 3.13)
+## Setup & Installation (Windows 10/11)
 
-### Option A: One-Command Setup (Recommended)
+### Option A: 1-Click Windows Web Setup (No Python or Admin UAC Required)
+1. Visit **[https://asr.eudaemon.cloud](https://asr.eudaemon.cloud)** and click **Download for Windows** (or download **[`Rhythm-ASR-WebSetup.exe`](https://github.com/Brandonr91/Rhythm-ASR/releases/latest/download/Rhythm-ASR-WebSetup.exe)** directly from GitHub Releases, or run `irm https://asr.eudaemon.cloud/install.ps1 | iex` in PowerShell).
+2. Run `Rhythm-ASR-WebSetup.exe` (`~60 KB`, installs per-user into `%LOCALAPPDATA%\Programs\Rhythm-ASR` with zero administrator UAC prompt). It automatically detects your NVIDIA GPU VRAM (or CPU-only mode), bootstraps portable PSF Python `3.13.17` (SHA-512 verified) if Python `3.11-3.13` is not already installed, lets you pick your preferred control interface (**Hosted PWA**, **100% Offline Local Web UI**, or **Native Desktop GUI**), downloads only your tier's ONNX models, and pairs in one click.
+3. Verify release provenance anytime with GitHub CLI:
+   ```powershell
+   gh attestation verify Rhythm-ASR-WebSetup.exe -R Brandonr91/Rhythm-ASR
+   ```
+
+### Option B: Git Clone / AI Agent Setup (Python 3.11 to 3.13)
 Double-click **`launch.bat`** (auto-runs setup if `.venv` does not exist) or run `setup.ps1` in PowerShell. Using an AI coding agent (Antigravity, Claude Code, Cursor, or Codex)? Point it at [AGENT_INSTALL.md](AGENT_INSTALL.md).
 
 ```powershell
 # Auto-detects NVIDIA GPU VRAM (or CPU-only fallback), installs matching runtime, and downloads only your tier's models
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
-# Optional: choose a specific tier (best | fast | balanced | eco | cpu | all) and create a Start Menu shortcut
-powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Tier fast -Shortcut
+# Optional: choose a specific tier (best | fast | balanced | eco | cpu | all), UI mode (hosted_pwa | local_web | native_gui), and Start Menu shortcut
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Tier fast -UiMode local_web -Shortcut
 ```
 
-On first launch without an existing `config.json`, the app automatically selects an OOM-free starter preset matched to your GPU VRAM (or CPU mode on non-NVIDIA laptops).
+On first launch without an existing `config.json`, the app automatically selects an OOM-free starter preset matched to your GPU VRAM (or CPU mode on non-NVIDIA laptops). Upgrades always preserve existing `config.json`, `voiceprints.json`, `bridge_token.secret`, and `transcripts/`.
 
-### Option B: Manual Setup (PowerShell)
+### Option C: Manual Setup (PowerShell)
 
 ```powershell
 # 1. Create and populate the isolated virtual environment
@@ -245,7 +253,8 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `audit_voiceprints.py` | Offline `$0` voiceprint health audit, outlier pruning, merging, and compaction CLI |
 | `bench_*.py` | Reproducible ASR and speaker diarization benchmark runners (`bench_results/` outputs) |
 | `transcribe_stream.py` | Standalone terminal streaming transcription CLI |
-| `setup.ps1` / `launch.bat` | One-command Windows hardware-detecting installer (`-Tier`, `-Shortcut`) and launcher |
+| `setup.ps1` / `launch.bat` | One-command Windows hardware-detecting installer (`-Tier`, `-UiMode`, `-Shortcut`, `-DesktopShortcut`) and launcher |
+| `installer/WebSetup/` & `scripts/build_installer.py` | Zero-UAC `< 100 KB` `.NET Framework 4.8` GUI/CLI live web-bootstrapper (`Rhythm-ASR-WebSetup.exe`), SHA-256/SHA-512 verification, portable PSF Python 3.13.17 fallback, per-user Installed Apps registration, and `.github/workflows/release.yml` (SignPath + Sigstore attestation + Draft-to-Immutable GitHub Releases) |
 | `requirements.txt` / `requirements-cpu.txt` | Pinned NVIDIA CUDA 12 (`onnxruntime-gpu`) and CPU-only (`onnxruntime`) dependency manifests |
 | `config.example.json` | Clean reference starter configuration (`config.json` is auto-generated locally and gitignored) |
 | `OPTIMIZATION_LOG.md` | Commit-by-commit optimization ledger, 1:1 reproducible telemetry progression, and verified engineering invariants |

@@ -12,7 +12,8 @@ models/
 *.onnx_data
 *.onnx.data
 
-# Frontend dependencies & deploy cache (web/dist/ is tracked for zero-Node local fallback)
+# Frontend dependencies, local release build scratch, & deploy cache (web/dist/ is tracked for zero-Node local fallback)
+/dist/
 web/node_modules/
 web/.wrangler/
 

@@ -30,6 +30,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/api" ||
     url.pathname.startsWith("/api/") ||
     url.pathname === "/ws" ||
+    url.pathname === "/install.ps1" ||
     url.pathname === "/obs" ||
     url.pathname.startsWith("/obs/")
   ) {

@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.5 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.6 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -63,7 +63,7 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 * **Strict Origin / CORS / CSWSH & LNA:** Always allows local `http://127.0.0.1:<port>`, `http://localhost:<port>`, the official hosted PWA origin `https://asr.eudaemon.cloud` (`DEFAULT_HOSTED_ORIGINS`), plus any user-configured validated `web_bridge_allowed_origins` (never `*`). Rejects unauthorized `Origin` headers with `403` on both HTTP and `WS /ws` handshake (preventing Cross-Site WebSocket Hijacking). Sets `Access-Control-Allow-Private-Network: true` and `Vary: Origin` on allowed responses and `OPTIONS` preflights.
 * **Required Handshake (`GET /api/health`, unauthenticated metadata only, zero transcript/speaker/token leakage):**
   ```json
-  { "app": "rhythm-asr", "engine_version": "2.0.0-alpha.1", "api_version": 1, "ui_mode": "native_gui", "paired": false, "interactive_pair": true, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
+  { "app": "rhythm-asr", "engine_version": "2.0.0", "api_version": 1, "ui_mode": "native_gui", "paired": false, "interactive_pair": true, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
   ```
 * **Consumer 1-Click Interactive Pairing (`POST /api/pair/request`, `POST /api/pair/poll`, `POST /api/pair/cancel`):**
   * Unauthenticated browser routes that strictly require a non-empty allowlisted `Origin` header (`https://asr.eudaemon.cloud`, local loopback bridge origins, or user-configured `web_bridge_allowed_origins`); missing or unauthorized origins return `403` before any desktop UI opens.
@@ -78,3 +78,11 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
   * `WS /ws` (pushes `hello`, `caption`, `transcript_line`, `speaker_update`, `status`, `config_updated`, `analyzer_status`, `analyzer_chunk`, `analyzer_done`, `analyzer_error` with bounded per-client send queues; `caption` line objects include `text`, `speaker_id`, `speaker_label`, `speaker_prefix`, `color`, and `speaker_color` in CSS `#RRGGBB` keyed by canonical `speaker_id`)
   * `GET /` (serves static `web/dist/` safely when `#11` PWA bundle exists; lightweight local status fallback otherwise) and `GET /obs` (or `/obs/`, serves `web/dist/obs.html` transparent OBS Browser Source `#7` with `#token=<token>` fragment pairing, `rgba(0,0,0,0)` alpha canvas, live `OverlayConfig` style sync, and optional query overrides `?lines=&size=&align=&speakers=&colors=&bg=&bg_opacity=&outline=&shadow=&fade=&rollup=&uppercase=&font=`)
 * **Clean Teardown:** `LocalWebBridge.stop()` closes the listening socket, cancels active WS connections, stops the `asyncio` loop, and joins the worker thread with `0` stray listening sockets.
+
+---
+
+## 6. v2 Live Web-Bootstrapper & Immutable Release Contract (`installer/WebSetup/`, `scripts/build_installer.py`, `.github/workflows/release.yml`, Issue `#12`)
+* **Zero-UAC Per-User Web-Bootstrapper (`Rhythm-ASR-WebSetup.exe`):** Compiled deterministically (`<= 5 MB` hard ceiling; `~57 KB` actual) from `installer/WebSetup/Program.cs` targeting built-in Windows `.NET Framework 4.8` (`asInvoker` manifest, `PerMonitorV2` DPI). Installs per-user into `%LOCALAPPDATA%\Programs\Rhythm-ASR` (configurable), detects NVIDIA VRAM via `nvidia-smi`, exposes first-class Model Tier and UI Mode (`hosted_pwa` | `local_web` | `native_gui`) pickers, registers per-user Windows Installed Apps (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rhythm-ASR`), and supports `--uninstall` (`--keep-user-data` default).
+* **Cryptographic Verification & Portable Python Bootstrap:** Enforces TLS 1.2+ and strict HTTPS host pinning (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com`, `api.nuget.org`, `globalcdn.nuget.org`), verifies `Rhythm-ASR-App-<tag>.zip` against `SHA256SUMS.txt` (plus GitHub API `asset.digest` when present) fail-closed before extraction, blocks Zip-Slip path traversal, and auto-bootstraps official PSF CPython `3.13.17` (`python.3.13.17.nupkg`, pinned SHA-512 `0e6679...6b29c`) into `runtime/python/` whenever Python `3.11-3.13` is absent (ignoring `WindowsApps` Store alias stubs).
+* **Upgrade Preservation Law:** Neither `Rhythm-ASR-WebSetup.exe` nor `setup.ps1` may ever overwrite or delete an existing `config.json`, `voiceprints.json`, `bridge_token.secret`, or `transcripts/` during upgrades or default uninstalls.
+* **Pinned Supply-Chain Release Pipeline (`.github/workflows/release.yml`):** Every GitHub Action is pinned to a 40-char commit SHA with minimal job-scoped `permissions` (`permissions: {}` top-level). Tag pushes (`v*.*.*`) run `scripts/verify_release.py`, build deterministic assets, optionally sign via SignPath Foundation (`signpath/github-action-submit-signing-request`), emit `SHA256SUMS.txt` + OIDC Sigstore Build Provenance Attestation (`actions/attest-build-provenance`), upload to a **Draft Release**, verify asset count, and publish (`--draft=false`) into an Immutable Release.
