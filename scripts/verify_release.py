@@ -1404,8 +1404,8 @@ def _test_web_installer_v2() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         # 1. Cross-platform deterministic app bundle zip + privacy guard
-        z1 = bi.build_app_bundle_zip(td_path / "b1", "v2.0.0")
-        z2 = bi.build_app_bundle_zip(td_path / "b2", "v2.0.0")
+        z1 = bi.build_app_bundle_zip(td_path / "b1", "v2.1.0")
+        z2 = bi.build_app_bundle_zip(td_path / "b2", "v2.1.0")
         sha_z1 = bi.sha256_file(z1)
         assert sha_z1 == bi.sha256_file(z2), "build_app_bundle_zip must be bit-for-bit deterministic"
         with zipfile.ZipFile(z1, "r") as zf:
@@ -1438,7 +1438,7 @@ def _test_web_installer_v2() -> None:
 
             plan_res = subprocess.run([str(exe1), "--print-plan"], capture_output=True, text=True, check=True)
             plan = json.loads(plan_res.stdout.strip())
-            assert plan["version"] == "2.0.0" and plan["recommended_tier"] in ("best", "fast", "balanced", "eco", "cpu")
+            assert plan["version"] == "2.1.0" and plan["recommended_tier"] in ("best", "fast", "balanced", "eco", "cpu")
 
             # Fail-closed SHA-256 mismatch check
             bad_dir = td_path / "bad_sha_install"

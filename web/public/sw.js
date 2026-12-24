@@ -1,4 +1,4 @@
-const CACHE_NAME = "rhythm-asr-shell-v1";
+const CACHE_NAME = "rhythm-asr-shell-v2.1.0";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

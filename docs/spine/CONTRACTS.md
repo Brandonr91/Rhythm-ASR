@@ -68,7 +68,7 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 * **Strict Origin / CORS / CSWSH & LNA:** Always allows local `http://127.0.0.1:<port>`, `http://localhost:<port>`, the official hosted PWA origin `https://asr.eudaemon.cloud` (`DEFAULT_HOSTED_ORIGINS`), plus any user-configured validated `web_bridge_allowed_origins` (never `*`). Rejects unauthorized `Origin` headers with `403` on both HTTP and `WS /ws` handshake (preventing Cross-Site WebSocket Hijacking). Sets `Access-Control-Allow-Private-Network: true` and `Vary: Origin` on allowed responses and `OPTIONS` preflights.
 * **Required Handshake (`GET /api/health`, unauthenticated metadata only, zero transcript/speaker/token leakage):**
   ```json
-  { "app": "rhythm-asr", "engine_version": "2.0.0", "api_version": 1, "ui_mode": "native_gui", "paired": false, "interactive_pair": true, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
+  { "app": "rhythm-asr", "engine_version": "2.1.0", "api_version": 1, "ui_mode": "native_gui", "paired": false, "interactive_pair": true, "port": 8765, "ws_path": "/ws", "obs_path": "/obs" }
   ```
 * **Consumer 1-Click Interactive Pairing (`POST /api/pair/request`, `POST /api/pair/poll`, `POST /api/pair/cancel`):**
   * Unauthenticated browser routes that strictly require a non-empty allowlisted `Origin` header (`https://asr.eudaemon.cloud`, local loopback bridge origins, or user-configured `web_bridge_allowed_origins`); missing or unauthorized origins return `403` before any desktop UI opens.

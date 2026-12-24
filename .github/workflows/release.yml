@@ -9,7 +9,7 @@ on:
       tag:
         description: "Existing git tag to build (dry-run when triggered manually without tag push)"
         required: false
-        default: "v2.0.0"
+        default: "v2.1.0"
 
 permissions: {}
 
@@ -53,7 +53,7 @@ jobs:
           if [[ "${REF_TYPE}" == "tag" ]]; then
             TAG="${REF_NAME}"
           else
-            TAG="${INPUT_TAG:-v2.0.0}"
+            TAG="${INPUT_TAG:-v2.1.0}"
           fi
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "Invalid release tag format: ${TAG}" >&2
