@@ -83,6 +83,7 @@ export function App(): React.ReactElement {
 
   const toastTimerRef = useRef<number | null>(null);
   const probeSeqRef = useRef(0);
+  const captionStageRef = useRef<HTMLDivElement | null>(null);
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
 
   useEffect(() => {
@@ -355,6 +356,8 @@ export function App(): React.ReactElement {
           notify(`Applied preset ${String(params.name || "")}`);
         } else if (action === "save_voiceprint") {
           notify(res.ok ? "Voiceprint saved." : "Could not save voiceprint yet (needs speech).");
+        } else if (action === "merge_speakers") {
+          notify(res.ok ? "Speakers merged." : "Could not merge selected speakers.");
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : "Action failed");
@@ -428,6 +431,57 @@ export function App(): React.ReactElement {
   };
 
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
+
+  const captionView = useMemo(() => {
+    const cfg = snapshot?.config;
+    const fontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
+    const lineHeight = Math.max(0.8, Math.min(3.0, Number(cfg?.line_spacing) || 1.35));
+    const maxLines = Math.max(1, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
+    const boxWidth = Math.max(240, Math.min(5120, Math.round(Number(cfg?.width) || 960)));
+    const textOpacity = Math.max(0.1, Math.min(1, (Number(cfg?.text_opacity) || 100) / 100));
+    const align: "left" | "center" | "right" =
+      cfg?.align === "center" || cfg?.align === "right" ? cfg.align : "left";
+    const safeFont = (cfg?.font_family || "").replace(/["\\;{}\x00-\x1f\x7f]/g, "").trim();
+    const fontFamily = safeFont ? `"${safeFont}", var(--font-sans)` : "var(--font-sans)";
+    const reservedPx = Math.max(
+      26,
+      Math.round(maxLines * fontSize * lineHeight + Math.max(0, maxLines - 1) * 4)
+    );
+    const animateRollup = (cfg?.flow_mode || "rollup") === "rollup" && cfg?.animate_rollup !== false;
+    const flowMode: "rollup" | "pop" = cfg?.flow_mode === "pop" ? "pop" : "rollup";
+    const marginLeft = align === "left" ? "0" : "auto";
+    const marginRight = align === "right" ? "0" : "auto";
+    const marginInline = `0 ${marginRight} 0 ${marginLeft}`;
+    const linesMargin = `${flowMode === "rollup" ? "auto" : "0"} ${marginRight} 0 ${marginLeft}`;
+    const visibleLines = captions.slice(-maxLines);
+    return {
+      fontSize,
+      lineHeight,
+      maxLines,
+      boxWidth,
+      textOpacity,
+      align,
+      fontFamily,
+      reservedPx,
+      animateRollup,
+      marginInline,
+      linesMargin,
+      bold: cfg ? Boolean(cfg.bold) : true,
+      italic: Boolean(cfg?.italic),
+      uppercase: Boolean(cfg?.uppercase),
+      showSpeaker: cfg ? Boolean(cfg.speaker_show_on_overlay) : true,
+      useSpeakerColors: cfg ? Boolean(cfg.speaker_colors_enabled) : true,
+      flowMode,
+      visibleLines,
+    };
+  }, [captions, snapshot?.config]);
+
+  useEffect(() => {
+    const el = captionStageRef.current;
+    if (el && captionView.flowMode === "rollup") {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [captionView.flowMode, captionView.visibleLines]);
 
   return (
     <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
@@ -565,26 +619,70 @@ export function App(): React.ReactElement {
               </div>
             </div>
 
-            {captions.length > 0 ? (
-              <div className="caption-lines" aria-live="polite">
-                {captions.map((ln, idx) => (
-                  <p key={idx} className="caption-line">
-                    {ln.speaker_prefix ? (
-                      <span style={{ color: ln.color || "var(--on-primary-container)" }}>
-                        {ln.speaker_prefix}
-                      </span>
-                    ) : null}
-                    <span>{ln.text}</span>
-                  </p>
-                ))}
-              </div>
-            ) : (
-              <p className="caption-empty">
-                {snapshot.running
-                  ? "Listening for speech..."
-                  : "Captions paused. Click Start or press Ctrl+Alt+S."}
-              </p>
-            )}
+            <div
+              ref={captionStageRef}
+              className="caption-stage"
+              data-flow={captionView.flowMode}
+              style={{ "--caption-stage-h": `${captionView.reservedPx}px` } as React.CSSProperties}
+            >
+              {captionView.visibleLines.length > 0 ? (
+                <div
+                  className="caption-lines"
+                  aria-live="polite"
+                  style={{
+                    maxWidth: `${captionView.boxWidth}px`,
+                    margin: captionView.linesMargin,
+                    textAlign: captionView.align,
+                    fontFamily: captionView.fontFamily,
+                    fontSize: `${captionView.fontSize}px`,
+                    lineHeight: captionView.lineHeight,
+                    fontWeight: captionView.bold ? 700 : 400,
+                    fontStyle: captionView.italic ? "italic" : "normal",
+                    textTransform: captionView.uppercase ? "uppercase" : "none",
+                    opacity: captionView.textOpacity,
+                  }}
+                >
+                  {captionView.visibleLines.map((ln, idx) => {
+                    const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                    const spColor = captionView.useSpeakerColors
+                      ? validHex && currentTheme !== "Light"
+                        ? ln.color
+                        : "var(--on-primary-container)"
+                      : undefined;
+                    return (
+                      <p
+                        key={idx}
+                        className={
+                          captionView.animateRollup
+                            ? "caption-line caption-line-rollup"
+                            : "caption-line"
+                        }
+                      >
+                        {captionView.showSpeaker && ln.speaker_prefix ? (
+                          <span style={spColor ? { color: spColor } : undefined}>
+                            {ln.speaker_prefix}
+                          </span>
+                        ) : null}
+                        <span>{ln.text}</span>
+                      </p>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p
+                  className="caption-empty"
+                  style={{
+                    maxWidth: `${captionView.boxWidth}px`,
+                    margin: captionView.marginInline,
+                    textAlign: captionView.align,
+                  }}
+                >
+                  {snapshot.running
+                    ? "Listening for speech..."
+                    : "Captions paused. Click Start or press Ctrl+Alt+S."}
+                </p>
+              )}
+            </div>
           </section>
 
           {activeTab === "transcript" ? (

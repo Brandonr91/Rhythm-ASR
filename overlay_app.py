@@ -1673,10 +1673,7 @@ class QtBridgeAdapter(QObject):
 
         def _do() -> dict:
             c = self.ctrl
-            sp_list = [
-                {"id": sid, "label": lbl, "color": _qt_argb_to_css_hex(speaker_color(sid))}
-                for sid, lbl in c.diarizer.list_speakers()
-            ]
+            sp_list = c._serialize_speakers()
             return {
                 "state": c.last_state,
                 "status": c.last_status,
@@ -1753,6 +1750,8 @@ class QtBridgeAdapter(QObject):
                 c.worker.apply_live_engine_params()
 
             c.apply_overlay_settings(notify_bridge=False)
+            if need_speaker_cfg or need_switch:
+                c._publish_speakers()
             return asdict(cfg)
 
         return self._call_on_qt(_do)
@@ -2037,16 +2036,41 @@ class OverlayApp(QObject):
             },
         )
 
+    def _serialize_speakers(self) -> list[dict]:
+        out: list[dict] = []
+        has_rank = callable(getattr(self.diarizer, "rank_merge_targets", None))
+        for sid, lbl in self.diarizer.list_speakers():
+            candidates: list[dict] = []
+            if has_rank:
+                for tgt_id, tgt_lbl, sim, is_unseen_saved in self.diarizer.rank_merge_targets(sid):
+                    sim_val = float(sim)
+                    if not math.isfinite(sim_val):
+                        sim_val = 0.0
+                    candidates.append(
+                        {
+                            "id": tgt_id,
+                            "label": tgt_lbl,
+                            "similarity": round(max(0.0, min(1.0, sim_val)), 3),
+                            "is_saved": bool(is_unseen_saved),
+                        }
+                    )
+            out.append(
+                {
+                    "id": sid,
+                    "label": lbl,
+                    "color": _qt_argb_to_css_hex(speaker_color(sid)),
+                    "merge_candidates": candidates,
+                }
+            )
+        return out
+
     def _publish_speakers(self) -> None:
         if self.web_bridge._ws_clients_count <= 0:
             return
         self.web_bridge.publish(
             "speaker_update",
             {
-                "speakers": [
-                    {"id": sid, "label": lbl, "color": _qt_argb_to_css_hex(speaker_color(sid))}
-                    for sid, lbl in self.diarizer.list_speakers()
-                ],
+                "speakers": self._serialize_speakers(),
                 "saved_voiceprints": self.diarizer.list_saved_voiceprints(),
             },
         )

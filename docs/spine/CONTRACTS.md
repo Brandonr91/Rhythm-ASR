@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.3 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.4 | updated=2026-12-24 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -70,7 +70,7 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
   * Enforces single active pairing prompt (`409` while active) and 5-second post-denial cooldown (`429`), 60-second automatic expiry, and cryptographic 128-bit `request_id` + `poll_secret` bound to the requesting `Origin` (verified via constant-time `hmac.compare_digest`).
   * Triggers an explicit native desktop **Allow / Deny** dialog (`PairApprovalDialog`) showing the requesting site host; on approval, `POST /api/pair/poll` delivers the bridge bearer token strictly once and immediately invalidates the pairing session so replays return `404`.
 * **Authenticated Endpoints (`Authorization: Bearer <token>`, or `?token=<token>` for `WS /ws`):**
-  * `GET /api/state` (controller state, sanitized config, speakers, voiceprints, audio devices, vocab packs, presets, transcript counts)
+  * `GET /api/state` (controller state, sanitized config, speakers with ranked `merge_candidates` `[{id, label, similarity, is_saved}]` from `rank_merge_targets()`, voiceprints, audio devices, vocab packs, presets, transcript counts)
   * `GET /api/transcript?query=&speaker=&offset=0&limit=500` (full-session search via `search_transcript_entries()`)
   * `PATCH /api/config` (validates & applies allowed `OverlayConfig` fields; blocks remote mutation of `web_bridge_host`/`web_bridge_port`/`web_bridge_allowed_origins`/`web_bridge_enabled`)
   * `POST /api/action` (`toggle_live`, `start_live`, `pause_live`, `unload_gpu`, `toggle_lock`, `toggle_visible`, `locate_box`, `test_caption`, `snap_bottom_center`, `rename_speaker`, `merge_speakers`, `save_voiceprint`, `delete_voiceprint`, `reset_speakers`, `toggle_logging`, `clear_transcript`, `save_transcript`, `apply_look_preset`, `apply_model_preset`, `analyze`, `cancel_analyze`, plus `501` placeholders `catch_me_up`, `save_replay_clip`)

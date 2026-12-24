@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BridgeClient } from "../lib/bridge";
 import type { SpeakerInfo, TranscriptItem } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
@@ -17,8 +17,46 @@ interface VirtualLogProps {
   onNotify: (msg: string) => void;
 }
 
-const ROW_HEIGHT = 34;
-const OVERSCAN = 12;
+const DEFAULT_ROW_HEIGHT = 34;
+const LINE_HEIGHT_PX = 19;
+const ROW_CHROME_PX = 13;
+const CHAR_WIDTH_PX = 8;
+const OVERSCAN = 10;
+
+function fnv1a32(str: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function rowMeasureKey(item: TranscriptItem): string {
+  return `${item.index}:${item.line.length}:${item.spans.length}:${fnv1a32(item.line)}`;
+}
+
+function estimateRowHeight(lineLen: number, viewportWidth: number): number {
+  const usableW = Math.max(180, viewportWidth - 28);
+  const charsPerLine = Math.max(20, Math.floor(usableW / CHAR_WIDTH_PX));
+  const wrappedLines = Math.max(1, Math.ceil(Math.max(1, lineLen) / charsPerLine));
+  return wrappedLines * LINE_HEIGHT_PX + ROW_CHROME_PX;
+}
+
+function findRowAtOffset(offsets: Float64Array, targetY: number, count: number): number {
+  if (count <= 0) return 0;
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= targetY) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
 
 function renderHighlightedLine(
   line: string,
@@ -95,28 +133,33 @@ export function VirtualLog({
   const [saveName, setSaveName] = useState(boundFilename || "");
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(430);
+  const [viewportWidth, setViewportWidth] = useState(860);
+  const [measureTick, setMeasureTick] = useState(0);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const sliceWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const preSearchFollowRef = useRef(true);
   const fetchSeqRef = useRef(0);
   const activeMatchPosRef = useRef(0);
   const pendingScrollEntryRef = useRef<number | null>(null);
+  const pendingAlignEntryRef = useRef<number | null>(null);
   const lastAutoScrollKeyRef = useRef("");
   const followBottomRef = useRef(true);
   const queryRef = useRef("");
-  const itemsLenRef = useRef(0);
   const suppressFollowCheckRef = useRef(false);
   const suppressRafRef = useRef<number | null>(null);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const lastMeasuredWidthRef = useRef(860);
 
   // Sync refs synchronously so pre-paint ResizeObserver callbacks never read stale state
   activeMatchPosRef.current = activeMatchPos;
   followBottomRef.current = followBottom;
   queryRef.current = query;
-  itemsLenRef.current = items.length;
 
-  const scrollToBottomPinned = useCallback((el: HTMLDivElement, totalRows: number, viewH: number) => {
-    const maxScroll = Math.max(0, totalRows * ROW_HEIGHT - viewH);
+  const scrollToBottomPinned = useCallback((el: HTMLDivElement) => {
+    pendingAlignEntryRef.current = null;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     suppressFollowCheckRef.current = true;
     el.scrollTop = maxScroll;
     setScrollTop(maxScroll);
@@ -196,7 +239,6 @@ export function VirtualLog({
               if (reqId !== fetchSeqRef.current) return;
               contextItems = allRes.items;
             } else {
-              // Step through speaker-filtered pages until anchorEntry is inside the loaded window
               let pageOffset = 0;
               let foundPage: TranscriptItem[] = [];
               for (let page = 0; page < 25; page += 1) {
@@ -270,10 +312,16 @@ export function VirtualLog({
     if (!el) return;
     const syncViewportSize = () => {
       const nextH = el.clientHeight;
+      const nextW = el.clientWidth;
+      if (nextW > 0 && Math.abs(nextW - lastMeasuredWidthRef.current) >= 4) {
+        lastMeasuredWidthRef.current = nextW;
+        measuredHeightsRef.current.clear();
+        setViewportWidth(nextW);
+      }
       if (nextH > 0) {
         setViewportHeight(nextH);
         if (followBottomRef.current && !queryRef.current.trim()) {
-          scrollToBottomPinned(el, itemsLenRef.current, nextH);
+          scrollToBottomPinned(el);
         }
       }
     };
@@ -283,17 +331,37 @@ export function VirtualLog({
     return () => ro.disconnect();
   }, [scrollToBottomPinned]);
 
+  useEffect(() => {
+    if (items.length === 0) {
+      measuredHeightsRef.current.clear();
+    }
+  }, [items.length]);
+
+  const { offsets, totalHeight } = useMemo(() => {
+    void measureTick;
+    const n = items.length;
+    const arr = new Float64Array(n + 1);
+    const cache = measuredHeightsRef.current;
+    for (let i = 0; i < n; i += 1) {
+      const it = items[i];
+      const h = cache.get(rowMeasureKey(it)) ?? estimateRowHeight(it.line.length, viewportWidth);
+      arr[i + 1] = arr[i] + h;
+    }
+    return { offsets: arr, totalHeight: arr[n] || 0 };
+  }, [items, measureTick, viewportWidth]);
+
   const scrollToEntryIndex = useCallback(
     (entryIndex: number): boolean => {
       const rowPos = items.findIndex((it) => it.index === entryIndex);
       if (rowPos < 0 || !viewportRef.current) return false;
       const el = viewportRef.current;
-      const targetTop = Math.max(0, rowPos * ROW_HEIGHT - Math.floor(el.clientHeight / 3));
+      const targetTop = Math.max(0, offsets[rowPos] - Math.floor(el.clientHeight / 3));
+      pendingAlignEntryRef.current = entryIndex;
       el.scrollTop = targetTop;
       setScrollTop(targetTop);
       return true;
     },
-    [items]
+    [items, offsets]
   );
 
   useEffect(() => {
@@ -305,10 +373,9 @@ export function VirtualLog({
       return;
     }
     if (followBottom && !query.trim() && viewportRef.current) {
-      const el = viewportRef.current;
-      scrollToBottomPinned(el, items.length, el.clientHeight || viewportHeight);
+      scrollToBottomPinned(viewportRef.current);
     }
-  }, [followBottom, items.length, query, scrollToBottomPinned, scrollToEntryIndex, viewportHeight]);
+  }, [followBottom, items.length, query, scrollToBottomPinned, scrollToEntryIndex, totalHeight, viewportHeight]);
 
   const jumpMatch = useCallback(
     (delta: number) => {
@@ -355,6 +422,7 @@ export function VirtualLog({
       followBottomRef.current = false;
       setFollowBottom(false);
     } else if (hadQuery && !hasQuery) {
+      pendingAlignEntryRef.current = null;
       followBottomRef.current = preSearchFollowRef.current;
       setFollowBottom(preSearchFollowRef.current);
     }
@@ -367,7 +435,7 @@ export function VirtualLog({
     const el = e.currentTarget;
     setScrollTop(el.scrollTop);
     if (!suppressFollowCheckRef.current && !query.trim()) {
-      const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - ROW_HEIGHT * 2;
+      const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - DEFAULT_ROW_HEIGHT * 2;
       followBottomRef.current = nearBottom;
       setFollowBottom(nearBottom);
     }
@@ -392,11 +460,86 @@ export function VirtualLog({
       ? matchItems[Math.min(activeMatchPos, matchItems.length - 1)]?.index ?? -1
       : -1;
 
-  const totalHeight = items.length * ROW_HEIGHT;
-  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2;
-  const endIdx = Math.min(items.length, startIdx + visibleCount);
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - viewportHeight)));
+  const firstVis = findRowAtOffset(offsets, clampedScrollTop, items.length);
+  const startIdx = Math.max(0, firstVis - OVERSCAN);
+  const bottomEdge = clampedScrollTop + viewportHeight;
+  let lastVis = firstVis;
+  while (lastVis < items.length && offsets[lastVis] < bottomEdge) {
+    lastVis += 1;
+  }
+  const endIdx = Math.min(items.length, lastVis + OVERSCAN);
   const slice = items.slice(startIdx, endIdx);
+  const topSpacerPx = offsets[startIdx] || 0;
+  const bottomSpacerPx = Math.max(0, totalHeight - (offsets[endIdx] || 0));
+
+  useLayoutEffect(() => {
+    const wrap = sliceWrapRef.current;
+    const vp = viewportRef.current;
+    if (!wrap || slice.length === 0) return;
+    const cache = measuredHeightsRef.current;
+    let changed = false;
+    let deltaAbove = 0;
+    const alignTarget = pendingAlignEntryRef.current;
+    let alignedNode: HTMLElement | null = null;
+
+    const children = wrap.children;
+    for (let i = 0; i < children.length; i += 1) {
+      const node = children[i] as HTMLElement;
+      const key = node.dataset.rowKey;
+      const rowIdx = Number(node.dataset.rowPos);
+      if (alignTarget !== null && node.dataset.entryIndex === String(alignTarget)) {
+        alignedNode = node;
+      }
+      if (!key) continue;
+      const h = node.getBoundingClientRect().height;
+      if (h > 0) {
+        const prev = cache.get(key);
+        const item = slice[i];
+        const baseline =
+          prev !== undefined
+            ? prev
+            : item
+              ? estimateRowHeight(item.line.length, viewportWidth)
+              : h;
+        if (prev === undefined || Math.abs(prev - h) > 0.5) {
+          cache.set(key, h);
+          changed = true;
+          if (!Number.isNaN(rowIdx) && rowIdx < firstVis) {
+            deltaAbove += h - baseline;
+          }
+        }
+      }
+    }
+
+    if (vp && alignedNode) {
+      const vpRect = vp.getBoundingClientRect();
+      const nodeRect = alignedNode.getBoundingClientRect();
+      const desiredTop = Math.max(
+        0,
+        vp.scrollTop + (nodeRect.top - vpRect.top) - Math.floor(vp.clientHeight / 3)
+      );
+      if (Math.abs(desiredTop - vp.scrollTop) > 2) {
+        vp.scrollTop = desiredTop;
+        setScrollTop(desiredTop);
+      }
+      pendingAlignEntryRef.current = null;
+    } else if (vp && !followBottomRef.current && alignTarget === null && Math.abs(deltaAbove) > 0.5) {
+      const nextTop = Math.max(0, vp.scrollTop + deltaAbove);
+      vp.scrollTop = nextTop;
+      setScrollTop(nextTop);
+    }
+
+    if (changed) {
+      // Bound cache size cleanly via FIFO eviction so visible rows are never wiped
+      while (cache.size > 4000) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      setMeasureTick((t) => t + 1);
+    }
+  }, [firstVis, slice, viewportWidth]);
 
   return (
     <section className="panel panel-log" aria-label="Transcript and live log">
@@ -528,22 +671,28 @@ export function VirtualLog({
               : "Transcript lines will appear here as speech is captured."}
           </div>
         ) : (
-          <div style={{ position: "relative", height: totalHeight }}>
-            {slice.map((item, offset) => {
-              const rowIdx = startIdx + offset;
-              const isActive = item.index === activeEntryIdx;
-              return (
-                <div
-                  key={item.index}
-                  className="virtual-row"
-                  data-active={isActive ? "true" : "false"}
-                  style={{ top: rowIdx * ROW_HEIGHT, height: ROW_HEIGHT }}
-                  title={item.line}
-                >
-                  {renderHighlightedLine(item.line, item.spans, isActive, speakerColorMap)}
-                </div>
-              );
-            })}
+          <div>
+            {topSpacerPx > 0 ? <div style={{ height: topSpacerPx }} aria-hidden="true" /> : null}
+            <div ref={sliceWrapRef}>
+              {slice.map((item, offset) => {
+                const isActive = item.index === activeEntryIdx;
+                return (
+                  <div
+                    key={item.index}
+                    data-row-key={rowMeasureKey(item)}
+                    data-row-pos={startIdx + offset}
+                    data-entry-index={item.index}
+                    className="virtual-row"
+                    data-active={isActive ? "true" : "false"}
+                  >
+                    {renderHighlightedLine(item.line, item.spans, isActive, speakerColorMap)}
+                  </div>
+                );
+              })}
+            </div>
+            {bottomSpacerPx > 0 ? (
+              <div style={{ height: bottomSpacerPx }} aria-hidden="true" />
+            ) : null}
           </div>
         )}
       </div>
@@ -566,11 +715,7 @@ export function VirtualLog({
               followBottomRef.current = true;
               setFollowBottom(true);
               if (viewportRef.current) {
-                scrollToBottomPinned(
-                  viewportRef.current,
-                  items.length,
-                  viewportRef.current.clientHeight || viewportHeight
-                );
+                scrollToBottomPinned(viewportRef.current);
               }
             }}
           >

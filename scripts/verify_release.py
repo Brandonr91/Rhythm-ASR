@@ -534,7 +534,17 @@ def _test_web_bridge_v2_wave0() -> None:
                 "running": self.running,
                 "has_loaded_gpu_models": self.unloaded_count == 0,
                 "config": asdict(self.cfg),
-                "speakers": [{"id": "Speaker 1", "label": "Alice", "color": "#FFFFFF"}],
+                "speakers": [
+                    {
+                        "id": "Speaker 1",
+                        "label": "Alice",
+                        "color": "#FFFFFF",
+                        "merge_candidates": [
+                            {"id": "Speaker 2", "label": "Bob", "similarity": 0.64, "is_saved": False},
+                            {"id": "Saved:Miri", "label": "Miri", "similarity": 0.47, "is_saved": True},
+                        ],
+                    }
+                ],
                 "saved_voiceprints": [],
                 "devices": ["Mock Loopback"],
                 "transcript_count": len(self.entries),
@@ -743,6 +753,31 @@ def _test_web_bridge_v2_wave0() -> None:
             assert st == 200 and tok.encode("utf-8") not in body
             state = json.loads(body.decode("utf-8"))
             assert state["transcript_count"] == 2 and len(state["vocab_packs"]) >= 6
+            mc = state["speakers"][0]["merge_candidates"]
+            assert len(mc) == 2 and mc[0]["similarity"] == 0.64 and mc[1]["is_saved"] is True
+
+            # Verify real SpeakerDiarizer.rank_merge_targets() sorting & unseen saved floor
+            import numpy as np
+            import speaker_id as sp_mod
+            d_test = sp_mod.SpeakerDiarizer(threshold=0.52, max_speakers=8, use_vad=False)
+            e_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            e_b = np.array([0.8, 0.6, 0.0, 0.0], dtype=np.float32)       # cos = 0.80 (active)
+            e_saved_hi = np.array([0.5, 0.8660254, 0.0, 0.0], dtype=np.float32)  # cos = 0.50 >= 0.38 floor
+            e_saved_lo = np.array([0.1, 0.9949874, 0.0, 0.0], dtype=np.float32)  # cos = 0.10 < 0.38 floor
+            e_nan = np.array([float("nan"), 0.0, 0.0, 0.0], dtype=np.float32)    # NaN must resolve to 0.0, never 1.0
+            d_test._profiles = [
+                sp_mod.SpeakerProfile("Speaker 1", exemplars=[e_a], qualities=[1.0], centroid=e_a, seen_in_session=True),
+                sp_mod.SpeakerProfile("Speaker 2", exemplars=[e_b], qualities=[1.0], centroid=e_b, seen_in_session=True),
+                sp_mod.SpeakerProfile("Speaker 3", exemplars=[e_nan], qualities=[1.0], centroid=e_nan, seen_in_session=True),
+                sp_mod.SpeakerProfile("Saved:Miri", exemplars=[e_saved_hi], qualities=[1.0], centroid=e_saved_hi, saved=True, seen_in_session=False),
+                sp_mod.SpeakerProfile("Saved:Far", exemplars=[e_saved_lo], qualities=[1.0], centroid=e_saved_lo, saved=True, seen_in_session=False),
+            ]
+            d_test._custom_names["Saved:Miri"] = "Miri"
+            d_test._custom_names["Saved:Far"] = "Far"
+            ranked = d_test.rank_merge_targets("Speaker 1")
+            assert [r[0] for r in ranked] == ["Speaker 2", "Saved:Miri", "Speaker 3"], f"Unexpected ranked targets: {ranked}"
+            assert ranked[0][2] > ranked[1][2] and ranked[1][3] is True
+            assert ranked[2][2] == 0.0, f"NaN centroid must yield 0.0, got {ranked[2]}"
             st, _h, body = _raw_http(port, "GET", "/api/transcript?query=polymarket&speaker=Alice", headers=auth_hdr)
             assert st == 200
             tx_res = json.loads(body.decode("utf-8"))

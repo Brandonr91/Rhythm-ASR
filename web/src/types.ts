@@ -119,10 +119,18 @@ export interface CaptionLine {
   color: string;
 }
 
+export interface MergeCandidate {
+  id: string;
+  label: string;
+  similarity: number;
+  is_saved: boolean;
+}
+
 export interface SpeakerInfo {
   id: string;
   label: string;
   color: string;
+  merge_candidates?: MergeCandidate[];
 }
 
 export interface VocabPackMeta {

@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import type { OverlayConfig, SpeakerInfo } from "../types";
+import React, { useMemo, useRef, useState } from "react";
+import type { MergeCandidate, OverlayConfig, SpeakerInfo } from "../types";
 
 interface SpeakersTabProps {
   speakers: SpeakerInfo[];
@@ -7,6 +7,52 @@ interface SpeakersTabProps {
   config: OverlayConfig;
   onPatchConfig: (patch: Partial<OverlayConfig>) => void;
   onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
+}
+
+type ConfidenceTier = "high" | "possible" | "low";
+
+interface SuggestedMerge {
+  pairKey: string;
+  sourceId: string;
+  sourceLabel: string;
+  sourceColor: string;
+  targetId: string;
+  targetLabel: string;
+  targetColor: string;
+  targetIsSaved: boolean;
+  similarity: number;
+  tier: ConfidenceTier;
+  canSwap: boolean;
+}
+
+function isAutoSpeakerLabel(label: string): boolean {
+  return /^Speaker\s+\d+$/i.test(label.trim());
+}
+
+function getConfidenceThresholds(speakerThreshold: number): {
+  highFloor: number;
+  possibleFloor: number;
+} {
+  const th = Number.isFinite(speakerThreshold) ? speakerThreshold : 0.52;
+  return {
+    highFloor: Math.max(0.42, th - 0.04),
+    possibleFloor: Math.max(0.35, th - 0.14),
+  };
+}
+
+function classifyConfidence(
+  similarity: number,
+  highFloor: number,
+  possibleFloor: number
+): ConfidenceTier {
+  if (similarity >= highFloor) return "high";
+  if (similarity >= possibleFloor) return "possible";
+  return "low";
+}
+
+function formatSimilarityPct(similarity: number): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(similarity) ? similarity : 0));
+  return Math.round(clamped * 100);
 }
 
 export function SpeakersTab({
@@ -18,9 +64,203 @@ export function SpeakersTab({
 }: SpeakersTabProps): React.ReactElement {
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   const [mergeTargets, setMergeTargets] = useState<Record<string, string>>({});
+  const [preferredSourceByPair, setPreferredSourceByPair] = useState<Record<string, string>>({});
+  const [mergingKey, setMergingKey] = useState<string | null>(null);
+  const mergingRef = useRef(false);
+
+  const { highFloor, possibleFloor } = useMemo(
+    () => getConfidenceThresholds(config.speaker_threshold),
+    [config.speaker_threshold]
+  );
+
+  const suggestedMerges = useMemo<SuggestedMerge[]>(() => {
+    const byId = new Map<string, { speaker: SpeakerInfo; order: number }>();
+    speakers.forEach((sp, idx) => byId.set(sp.id, { speaker: sp, order: idx }));
+
+    const bestByPair = new Map<string, SuggestedMerge>();
+    for (const sp of speakers) {
+      const candidates = sp.merge_candidates;
+      if (!Array.isArray(candidates) || candidates.length === 0) continue;
+
+      for (const cand of candidates) {
+        if (!Number.isFinite(cand.similarity) || cand.similarity < possibleFloor) continue;
+        const tier = classifyConfidence(cand.similarity, highFloor, possibleFloor);
+
+        let pairKey: string;
+        let sourceId: string;
+        let sourceLabel: string;
+        let sourceColor: string;
+        let targetId: string;
+        let targetLabel: string;
+        let targetColor: string;
+        let canSwap: boolean;
+
+        if (cand.is_saved) {
+          pairKey = `saved::${sp.id}::${cand.id}`;
+          sourceId = sp.id;
+          sourceLabel = sp.label;
+          sourceColor = sp.color || "var(--primary)";
+          targetId = cand.id;
+          targetLabel = cand.label;
+          targetColor = "var(--primary)";
+          canSwap = false;
+        } else {
+          const otherMeta = byId.get(cand.id);
+          const selfMeta = byId.get(sp.id);
+          if (!otherMeta || !selfMeta) continue;
+          const orderedIds = [sp.id, cand.id].sort();
+          pairKey = `pair::${orderedIds[0]}::${orderedIds[1]}`;
+
+          const selfAuto = isAutoSpeakerLabel(sp.label);
+          const otherAuto = isAutoSpeakerLabel(otherMeta.speaker.label);
+          let src = sp;
+          let tgt = otherMeta.speaker;
+          if (!selfAuto && otherAuto) {
+            src = otherMeta.speaker;
+            tgt = sp;
+          } else if (selfAuto === otherAuto && selfMeta.order < otherMeta.order) {
+            src = otherMeta.speaker;
+            tgt = sp;
+          }
+
+          sourceId = src.id;
+          sourceLabel = src.label;
+          sourceColor = src.color || "var(--primary)";
+          targetId = tgt.id;
+          targetLabel = tgt.label;
+          targetColor = tgt.color || "var(--primary)";
+          canSwap = true;
+        }
+
+        const existing = bestByPair.get(pairKey);
+        if (!existing || cand.similarity > existing.similarity) {
+          bestByPair.set(pairKey, {
+            pairKey,
+            sourceId,
+            sourceLabel,
+            sourceColor,
+            targetId,
+            targetLabel,
+            targetColor,
+            targetIsSaved: Boolean(cand.is_saved),
+            similarity: cand.similarity,
+            tier,
+            canSwap,
+          });
+        }
+      }
+    }
+
+    return Array.from(bestByPair.values())
+      .sort((a, b) => {
+        if (b.similarity !== a.similarity) return b.similarity - a.similarity;
+        return a.sourceLabel.localeCompare(b.sourceLabel);
+      })
+      .slice(0, 8);
+  }, [highFloor, possibleFloor, speakers]);
+
+  const executeMerge = async (key: string, sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId || mergingRef.current) return;
+    mergingRef.current = true;
+    setMergingKey(key);
+    try {
+      await onAction("merge_speakers", { source_id: sourceId, target_id: targetId });
+    } finally {
+      mergingRef.current = false;
+      setMergingKey(null);
+    }
+  };
 
   return (
     <section className="panel" aria-label="Speakers and voiceprints">
+      {suggestedMerges.length > 0 ? (
+        <div className="section-block">
+          <div className="suggested-head">
+            <div>
+              <h2 className="panel-heading" style={{ margin: 0 }}>
+                Suggested merges ({suggestedMerges.length})
+              </h2>
+              <p className="setting-sub" style={{ margin: "3px 0 0" }}>
+                Calibrated to your {Math.round(config.speaker_threshold * 100)}% match threshold.
+                Review voice matches before combining.
+              </p>
+            </div>
+          </div>
+
+          <div className="suggested-list">
+            {suggestedMerges.map((item) => {
+              const preferredSrc = preferredSourceByPair[item.pairKey];
+              const isSwapped = item.canSwap && preferredSrc === item.targetId;
+              const srcId = isSwapped ? item.targetId : item.sourceId;
+              const srcLabel = isSwapped ? item.targetLabel : item.sourceLabel;
+              const srcColor = isSwapped ? item.targetColor : item.sourceColor;
+              const tgtId = isSwapped ? item.sourceId : item.targetId;
+              const tgtLabel = isSwapped ? item.sourceLabel : item.targetLabel;
+              const tgtColor = isSwapped ? item.sourceColor : item.targetColor;
+              const pct = formatSimilarityPct(item.similarity);
+              const tierLabel = item.tier === "high" ? "High" : "Possible";
+
+              return (
+                <div key={item.pairKey} className="suggested-item">
+                  <div className="suggested-pair">
+                    <span className="conf-pill tabular" data-tier={item.tier}>
+                      {pct}% {tierLabel}
+                    </span>
+                    <span className="suggested-names">
+                      <span
+                        className="speaker-swatch"
+                        style={{ backgroundColor: srcColor }}
+                        aria-hidden="true"
+                      />
+                      <span className="suggested-name">{srcLabel}</span>
+                      <span className="suggested-arrow" aria-hidden="true">
+                        -&gt;
+                      </span>
+                      <span
+                        className="speaker-swatch"
+                        style={{ backgroundColor: tgtColor }}
+                        aria-hidden="true"
+                      />
+                      <span className="suggested-name">
+                        {tgtLabel}
+                        {!isSwapped && item.targetIsSaved ? " (saved)" : ""}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="suggested-actions">
+                    {item.canSwap ? (
+                      <button
+                        className="btn btn-ghost"
+                        type="button"
+                        aria-label={`Swap merge direction for ${srcLabel} and ${tgtLabel}`}
+                        disabled={mergingKey !== null}
+                        onClick={() =>
+                          setPreferredSourceByPair((prev) => ({
+                            ...prev,
+                            [item.pairKey]: tgtId,
+                          }))
+                        }
+                      >
+                        Swap
+                      </button>
+                    ) : null}
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      disabled={mergingKey !== null}
+                      onClick={() => void executeMerge(item.pairKey, srcId, tgtId)}
+                    >
+                      Merge
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       <div className="section-block">
         <div
           style={{
@@ -51,9 +291,33 @@ export function SpeakersTab({
         ) : (
           <div className="speaker-list">
             {speakers.map((sp) => {
-              const otherSpeakers = speakers.filter((o) => o.id !== sp.id);
+              const hasRanked = Array.isArray(sp.merge_candidates);
+              const candidates: MergeCandidate[] = hasRanked
+                ? sp.merge_candidates!
+                : speakers
+                    .filter((o) => o.id !== sp.id)
+                    .map((o) => ({
+                      id: o.id,
+                      label: o.label,
+                      similarity: -1,
+                      is_saved: false,
+                    }));
+
               const draft = renameDrafts[sp.id] ?? "";
-              const target = mergeTargets[sp.id] ?? otherSpeakers[0]?.id ?? "";
+              const savedChoice = mergeTargets[sp.id];
+              const selectedCand =
+                candidates.find((c) => c.id === savedChoice) ?? candidates[0] ?? null;
+              const target = selectedCand?.id ?? "";
+              const hasSim = Boolean(
+                selectedCand &&
+                  Number.isFinite(selectedCand.similarity) &&
+                  selectedCand.similarity >= 0
+              );
+              const selectedPct = hasSim ? formatSimilarityPct(selectedCand!.similarity) : 0;
+              const selectedTier: ConfidenceTier = hasSim
+                ? classifyConfidence(selectedCand!.similarity, highFloor, possibleFloor)
+                : "low";
+
               return (
                 <div key={sp.id} className="speaker-item">
                   <div className="speaker-identity">
@@ -75,7 +339,7 @@ export function SpeakersTab({
                     <input
                       className="input"
                       type="text"
-                      style={{ width: 170 }}
+                      style={{ width: 165 }}
                       aria-label={`Rename ${sp.label}`}
                       value={draft}
                       onChange={(e) =>
@@ -101,38 +365,49 @@ export function SpeakersTab({
                       Rename
                     </button>
 
-                    {otherSpeakers.length > 0 ? (
-                      <>
+                    {candidates.length > 0 ? (
+                      <div className="merge-group">
                         <select
-                          className="select"
-                          style={{ width: 140 }}
+                          className="select merge-select tabular"
                           aria-label={`Merge ${sp.label} into`}
                           value={target}
                           onChange={(e) =>
                             setMergeTargets((prev) => ({ ...prev, [sp.id]: e.target.value }))
                           }
                         >
-                          {otherSpeakers.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.label}
-                            </option>
-                          ))}
+                          {candidates.map((c) => {
+                            const namePart = c.is_saved ? `${c.label} (saved)` : c.label;
+                            const optText =
+                              Number.isFinite(c.similarity) && c.similarity >= 0
+                                ? `${formatSimilarityPct(c.similarity)}% · ${namePart}`
+                                : namePart;
+                            return (
+                              <option key={c.id} value={c.id}>
+                                {optText}
+                              </option>
+                            );
+                          })}
                         </select>
+
+                        {hasSim ? (
+                          <span
+                            className="conf-pill tabular"
+                            data-tier={selectedTier}
+                            title={`Voice similarity: ${selectedPct}% (${selectedTier} match)`}
+                          >
+                            {selectedPct}%
+                          </span>
+                        ) : null}
+
                         <button
                           className="btn"
                           type="button"
-                          onClick={() => {
-                            if (target) {
-                              void onAction("merge_speakers", {
-                                source_id: sp.id,
-                                target_id: target,
-                              });
-                            }
-                          }}
+                          disabled={!target || mergingKey !== null}
+                          onClick={() => void executeMerge(`row::${sp.id}`, sp.id, target)}
                         >
                           Merge
                         </button>
-                      </>
+                      </div>
                     ) : null}
 
                     <button

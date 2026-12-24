@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -1218,9 +1219,13 @@ class SpeakerDiarizer:
                     continue
                 sim = 0.0
                 if src.centroid is not None and p.centroid is not None:
-                    s_a = p.similarity(src.centroid)
-                    s_b = src.similarity(p.centroid)
-                    sim = max(0.0, min(1.0, float(max(s_a, s_b))))
+                    s_a = float(p.similarity(src.centroid))
+                    s_b = float(src.similarity(p.centroid))
+                    if not math.isfinite(s_a):
+                        s_a = 0.0
+                    if not math.isfinite(s_b):
+                        s_b = 0.0
+                    sim = max(0.0, min(1.0, max(s_a, s_b)))
                 is_unseen_saved = bool(p.saved and not p.seen_in_session)
                 if is_unseen_saved and sim < unseen_floor:
                     continue

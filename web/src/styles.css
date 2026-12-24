@@ -439,16 +439,14 @@ textarea {
   background-color: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  min-height: 76px;
-  max-height: clamp(92px, 24dvh, 260px);
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 8px;
 }
 
 .caption-strip-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -463,23 +461,43 @@ textarea {
   flex-wrap: wrap;
 }
 
+.caption-stage {
+  display: flex;
+  flex-direction: column;
+  height: min(var(--caption-stage-h, 80px), clamp(48px, 15dvh, 210px));
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
 .caption-lines {
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 6px;
 }
 
 .caption-line {
   margin: 0;
-  font-size: var(--text-lg);
-  font-weight: 600;
-  line-height: 1.35;
   word-break: break-word;
 }
 
+.caption-line-rollup {
+  animation: captionRollIn 160ms var(--ease-out);
+}
+
+@keyframes captionRollIn {
+  from {
+    opacity: 0.72;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .caption-empty {
-  margin: 6px 0 0;
+  width: 100%;
   font-size: var(--text-base);
   color: var(--text-muted);
 }
@@ -655,6 +673,7 @@ textarea {
   flex: 1 1 0;
   min-height: 120px;
   overflow-y: auto;
+  overflow-x: hidden;
   background-color: var(--input-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -663,15 +682,12 @@ textarea {
 }
 
 .virtual-row {
-  position: absolute;
-  left: 0;
-  right: 0;
   padding: 6px 12px;
   line-height: 1.45;
   border-bottom: 1px solid rgba(128, 134, 150, 0.08);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .virtual-row[data-active="true"] {
@@ -752,6 +768,110 @@ textarea {
   flex-wrap: wrap;
   flex: 1;
   justify-content: flex-end;
+}
+
+.merge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.merge-select {
+  width: 240px;
+  max-width: 100%;
+}
+
+.conf-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.conf-pill[data-tier="high"] {
+  background-color: var(--success-bg);
+  color: var(--success-fg);
+}
+
+.conf-pill[data-tier="possible"] {
+  background-color: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
+.conf-pill[data-tier="low"] {
+  background-color: var(--surface-high);
+  color: var(--text-muted);
+}
+
+.suggested-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.suggested-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.suggested-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background-color: var(--surface-container);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+}
+
+.suggested-pair {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+  flex-wrap: wrap;
+}
+
+.suggested-names {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.suggested-name {
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.suggested-arrow {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.suggested-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Analyzer */
@@ -1106,14 +1226,19 @@ textarea {
     justify-content: flex-start;
   }
 
-  .virtual-viewport {
-    overflow-x: auto;
+  .merge-group {
+    width: 100%;
   }
 
-  .virtual-row {
-    min-width: max-content;
-    overflow: visible;
-    text-overflow: clip;
+  .merge-select {
+    width: auto;
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .suggested-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .workspace-tabs {
