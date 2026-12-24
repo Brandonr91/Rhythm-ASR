@@ -103,10 +103,41 @@ export function VirtualLog({
   const activeMatchPosRef = useRef(0);
   const pendingScrollEntryRef = useRef<number | null>(null);
   const lastAutoScrollKeyRef = useRef("");
+  const followBottomRef = useRef(true);
+  const queryRef = useRef("");
+  const itemsLenRef = useRef(0);
+  const suppressFollowCheckRef = useRef(false);
+  const suppressRafRef = useRef<number | null>(null);
+
+  // Sync refs synchronously so pre-paint ResizeObserver callbacks never read stale state
+  activeMatchPosRef.current = activeMatchPos;
+  followBottomRef.current = followBottom;
+  queryRef.current = query;
+  itemsLenRef.current = items.length;
+
+  const scrollToBottomPinned = useCallback((el: HTMLDivElement, totalRows: number, viewH: number) => {
+    const maxScroll = Math.max(0, totalRows * ROW_HEIGHT - viewH);
+    suppressFollowCheckRef.current = true;
+    el.scrollTop = maxScroll;
+    setScrollTop(maxScroll);
+    if (suppressRafRef.current !== null) {
+      window.cancelAnimationFrame(suppressRafRef.current);
+    }
+    suppressRafRef.current = window.requestAnimationFrame(() => {
+      suppressRafRef.current = null;
+      suppressFollowCheckRef.current = false;
+    });
+  }, []);
 
   useEffect(() => {
-    activeMatchPosRef.current = activeMatchPos;
-  }, [activeMatchPos]);
+    return () => {
+      if (suppressRafRef.current !== null) {
+        window.cancelAnimationFrame(suppressRafRef.current);
+        suppressRafRef.current = null;
+      }
+      suppressFollowCheckRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (boundFilename && !saveName) {
@@ -237,12 +268,20 @@ export function VirtualLog({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
-      setViewportHeight(el.clientHeight || 430);
-    });
+    const syncViewportSize = () => {
+      const nextH = el.clientHeight;
+      if (nextH > 0) {
+        setViewportHeight(nextH);
+        if (followBottomRef.current && !queryRef.current.trim()) {
+          scrollToBottomPinned(el, itemsLenRef.current, nextH);
+        }
+      }
+    };
+    syncViewportSize();
+    const ro = new ResizeObserver(syncViewportSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [scrollToBottomPinned]);
 
   const scrollToEntryIndex = useCallback(
     (entryIndex: number): boolean => {
@@ -267,10 +306,9 @@ export function VirtualLog({
     }
     if (followBottom && !query.trim() && viewportRef.current) {
       const el = viewportRef.current;
-      el.scrollTop = Math.max(0, items.length * ROW_HEIGHT - el.clientHeight);
-      setScrollTop(el.scrollTop);
+      scrollToBottomPinned(el, items.length, el.clientHeight || viewportHeight);
     }
-  }, [followBottom, items.length, query, scrollToEntryIndex]);
+  }, [followBottom, items.length, query, scrollToBottomPinned, scrollToEntryIndex, viewportHeight]);
 
   const jumpMatch = useCallback(
     (delta: number) => {
@@ -314,10 +352,13 @@ export function VirtualLog({
     const hasQuery = Boolean(nextVal.trim());
     if (!hadQuery && hasQuery) {
       preSearchFollowRef.current = followBottom;
+      followBottomRef.current = false;
       setFollowBottom(false);
     } else if (hadQuery && !hasQuery) {
+      followBottomRef.current = preSearchFollowRef.current;
       setFollowBottom(preSearchFollowRef.current);
     }
+    queryRef.current = nextVal;
     setQuery(nextVal);
     setActiveMatchPos(0);
   };
@@ -325,8 +366,9 @@ export function VirtualLog({
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     setScrollTop(el.scrollTop);
-    if (!query.trim()) {
+    if (!suppressFollowCheckRef.current && !query.trim()) {
       const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - ROW_HEIGHT * 2;
+      followBottomRef.current = nearBottom;
       setFollowBottom(nearBottom);
     }
   };
@@ -357,7 +399,7 @@ export function VirtualLog({
   const slice = items.slice(startIdx, endIdx);
 
   return (
-    <section className="panel" aria-label="Transcript and live log">
+    <section className="panel panel-log" aria-label="Transcript and live log">
       <div className="log-toolbar">
         <button
           className={loggingEnabled ? "btn btn-primary" : "btn"}
@@ -521,9 +563,14 @@ export function VirtualLog({
             className="btn"
             type="button"
             onClick={() => {
+              followBottomRef.current = true;
               setFollowBottom(true);
               if (viewportRef.current) {
-                viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+                scrollToBottomPinned(
+                  viewportRef.current,
+                  items.length,
+                  viewportRef.current.clientHeight || viewportHeight
+                );
               }
             }}
           >

@@ -427,52 +427,83 @@ export function App(): React.ReactElement {
     notify("Disconnected from Rhythm-ASR.");
   };
 
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand-group">
-          <BrandMark />
-          <p className="brand-title">Rhythm-ASR</p>
-          {connMode === "connected" && snapshot ? (
-            <div className="status-inline">
-              <span
-                className="status-dot"
-                data-state={wsReconnecting ? "loading" : snapshot.state}
-                aria-hidden="true"
-              />
-              <span className="status-text">
-                {wsReconnecting ? "Reconnecting to Rhythm-ASR..." : snapshot.status}
-              </span>
-            </div>
-          ) : null}
-        </div>
+  const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
 
-        <div className="topbar-controls">
-          <div className="segmented" role="group" aria-label="Color theme">
-            {(["Dark", "OLED", "Light"] as UiTheme[]).map((th) => (
-              <button
-                key={th}
-                type="button"
-                aria-pressed={currentTheme === th}
-                onClick={() => handleThemeSelect(th)}
-              >
-                {th}
-              </button>
-            ))}
+  return (
+    <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
+      <div className="top-chrome">
+        <header className="topbar">
+          <div className="brand-group">
+            <BrandMark />
+            <p className="brand-title">Rhythm-ASR</p>
+            {connMode === "connected" && snapshot ? (
+              <div className="status-inline">
+                <span
+                  className="status-dot"
+                  data-state={wsReconnecting ? "loading" : snapshot.state}
+                  aria-hidden="true"
+                />
+                <span className="status-text">
+                  {wsReconnecting ? "Reconnecting to Rhythm-ASR..." : snapshot.status}
+                </span>
+              </div>
+            ) : null}
           </div>
 
-          {connMode === "connected" && snapshot ? (
-            <button
-              className={snapshot.running ? "btn btn-primary" : "btn"}
-              type="button"
-              onClick={() => void handleAction("toggle_live")}
-            >
-              {snapshot.running ? <IconPause /> : <IconPlay />}
-              {snapshot.running ? "Pause" : "Start"}
-            </button>
-          ) : null}
-        </div>
-      </header>
+          <div className="topbar-controls">
+            <div className="segmented" role="group" aria-label="Color theme">
+              {(["Dark", "OLED", "Light"] as UiTheme[]).map((th) => (
+                <button
+                  key={th}
+                  type="button"
+                  aria-pressed={currentTheme === th}
+                  onClick={() => handleThemeSelect(th)}
+                >
+                  {th}
+                </button>
+              ))}
+            </div>
+
+            {connMode === "connected" && snapshot ? (
+              <button
+                className={snapshot.running ? "btn btn-primary" : "btn"}
+                type="button"
+                onClick={() => void handleAction("toggle_live")}
+              >
+                {snapshot.running ? <IconPause /> : <IconPlay />}
+                {snapshot.running ? "Pause" : "Start"}
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        {connMode === "connected" && snapshot ? (
+          <nav className="workspace-nav" aria-label="Workspace views">
+            <div className="workspace-tabs" role="tablist">
+              {(
+                [
+                  ["transcript", "Transcript"],
+                  ["speakers", `Speakers (${snapshot.speakers.length})`],
+                  ["analyzer", "Analyzer"],
+                  ["settings", "Settings"],
+                ] as [WorkspaceTab, string][]
+              ).map(([tabId, label]) => (
+                <button
+                  key={tabId}
+                  id={`tab-${tabId}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tabId}
+                  aria-controls={`panel-${tabId}`}
+                  onClick={() => setActiveTab(tabId)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </nav>
+        ) : null}
+      </div>
 
       {connMode !== "connected" || !snapshot ? (
         <LandingPairView
@@ -485,7 +516,7 @@ export function App(): React.ReactElement {
           onPairSubmit={handlePairSubmit}
         />
       ) : (
-        <main>
+        <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
           <section className="caption-strip" aria-label="Live captions monitor">
             <div className="caption-strip-head">
               <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
@@ -556,33 +587,13 @@ export function App(): React.ReactElement {
             )}
           </section>
 
-          <nav className="workspace-nav" aria-label="Workspace views">
-            <div className="workspace-tabs" role="tablist">
-              {(
-                [
-                  ["transcript", "Transcript"],
-                  ["speakers", `Speakers (${snapshot.speakers.length})`],
-                  ["analyzer", "Analyzer"],
-                  ["settings", "Settings"],
-                ] as [WorkspaceTab, string][]
-              ).map(([tabId, label]) => (
-                <button
-                  key={tabId}
-                  id={`tab-${tabId}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === tabId}
-                  aria-controls={`panel-${tabId}`}
-                  onClick={() => setActiveTab(tabId)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </nav>
-
           {activeTab === "transcript" ? (
-            <div id="panel-transcript" role="tabpanel" aria-labelledby="tab-transcript">
+            <div
+              id="panel-transcript"
+              className="tabpanel-fit"
+              role="tabpanel"
+              aria-labelledby="tab-transcript"
+            >
               <VirtualLog
                 client={client}
                 transcriptCount={snapshot.transcript_count}

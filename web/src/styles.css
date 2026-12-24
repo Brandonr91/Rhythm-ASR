@@ -121,7 +121,7 @@ body {
   font-size: 16px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 button,
@@ -164,17 +164,46 @@ textarea {
   padding: 0 20px 32px;
 }
 
-.topbar {
+.app-shell.app-shell-fit {
+  height: 100dvh;
+  min-height: 0;
+  padding-bottom: 12px;
+  overflow: hidden;
+}
+
+.top-chrome {
   position: sticky;
   top: 0;
   z-index: 20;
+  flex: 0 0 auto;
+  background-color: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 0;
-  background-color: var(--bg);
-  border-bottom: 1px solid var(--border);
+  padding: 12px 0;
+}
+
+.workspace-main {
+  flex: 1 0 auto;
+}
+
+.workspace-main.workspace-main-fit {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tabpanel-fit {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .brand-group {
@@ -404,15 +433,18 @@ textarea {
 
 /* Live Caption Strip */
 .caption-strip {
-  margin-top: 16px;
-  padding: 16px 20px;
+  flex: 0 0 auto;
+  margin-top: 12px;
+  padding: 12px 16px;
   background-color: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  min-height: 92px;
+  min-height: 76px;
+  max-height: clamp(92px, 24dvh, 260px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 6px;
 }
 
@@ -452,9 +484,9 @@ textarea {
   color: var(--text-muted);
 }
 
-/* Workspace Navigation Bar */
+/* Workspace Navigation Bar (always pinned at top above caption box) */
 .workspace-nav {
-  margin-top: 18px;
+  padding: 0 0 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -467,7 +499,7 @@ textarea {
   background-color: var(--surface-container);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 3px;
+  padding: 4px;
   gap: 3px;
   max-width: 100%;
   overflow-x: auto;
@@ -486,6 +518,10 @@ textarea {
   transition: color 120ms var(--ease-out);
 }
 
+.workspace-tabs button:focus-visible {
+  outline-offset: -2px;
+}
+
 .workspace-tabs button[aria-selected="true"] {
   background-color: var(--card);
   color: var(--text);
@@ -498,6 +534,15 @@ textarea {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 20px;
+}
+
+.panel-log {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin-top: 12px;
+  padding: 14px 16px;
 }
 
 .panel-heading {
@@ -571,14 +616,16 @@ textarea {
 
 /* Virtualized Live Log */
 .log-toolbar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .log-search-row {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: minmax(180px, 1fr) auto auto auto;
   gap: 8px;
@@ -605,7 +652,8 @@ textarea {
 
 .virtual-viewport {
   position: relative;
-  height: 430px;
+  flex: 1 1 0;
+  min-height: 120px;
   overflow-y: auto;
   background-color: var(--input-bg);
   border: 1px solid var(--border);
@@ -653,6 +701,8 @@ textarea {
 }
 
 .log-footer {
+  flex: 0 0 auto;
+  min-height: 36px;
   margin-top: 8px;
   display: flex;
   align-items: center;
@@ -1057,7 +1107,6 @@ textarea {
   }
 
   .virtual-viewport {
-    height: 360px;
     overflow-x: auto;
   }
 
@@ -1080,6 +1129,28 @@ textarea {
     text-align: center;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+}
+
+@media (max-width: 720px), (max-height: 600px), (max-width: 960px) and (max-height: 660px) {
+  .app-shell.app-shell-fit {
+    height: auto;
+    min-height: 100dvh;
+    padding-bottom: 24px;
+    overflow: visible;
+  }
+
+  .workspace-main.workspace-main-fit,
+  .tabpanel-fit,
+  .panel-log {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
+  .virtual-viewport {
+    flex: 0 0 auto;
+    height: 320px;
+    min-height: 240px;
   }
 }
 
