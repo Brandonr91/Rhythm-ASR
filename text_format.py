@@ -1288,6 +1288,7 @@ class TranscriptEntry:
     text: str
     polished: bool = False
     created_t: float = 0.0
+    started_t: float = 0.0
     translation: str = ""
     translation_lang: str = ""
 
@@ -1330,6 +1331,7 @@ class TranscriptLogger:
         self._last_flush_word_counts: list[int] = []
         self._cur_stamp: str = ""
         self._cur_speaker: str = ""
+        self._cur_first_word_t: float = 0.0
         self._last_word_t: float = 0.0
         self.session_file: Path | None = None
         self._bound_file: bool = False
@@ -1408,10 +1410,11 @@ class TranscriptLogger:
 
         for r in records:
             w_cnt = len(r.text.split())
+            r_start = r.started_t if r.started_t > 0.0 else r.created_t
             within_gap = (
-                r.created_t <= 0.0
+                r_start <= 0.0
                 or g_last_t <= 0.0
-                or (r.created_t - g_last_t) <= cls.GROUP_MAX_GAP_S
+                or (r_start - g_last_t) <= cls.GROUP_MAX_GAP_S
             )
             can_merge = (
                 bool(g_texts)
@@ -1498,10 +1501,11 @@ class TranscriptLogger:
         w_cnt = len(r.text.split())
         if self._g_tail_state is not None:
             g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
+            r_start = r.started_t if r.started_t > 0.0 else r.created_t
             within_gap = (
-                r.created_t <= 0.0
+                r_start <= 0.0
                 or g_last_t <= 0.0
-                or (r.created_t - g_last_t) <= self.GROUP_MAX_GAP_S
+                or (r_start - g_last_t) <= self.GROUP_MAX_GAP_S
             )
             if r.speaker == g_speaker and within_gap and (g_words + w_cnt <= self.GROUP_MAX_WORDS):
                 g_texts.append(r.body_with_translation())
@@ -1582,6 +1586,41 @@ class TranscriptLogger:
                 return []
             return list(self._get_grouped()[-k:])
 
+    def tail_delta(self, max_tail: int = 4) -> tuple[int, int, list[str]]:
+        """Return (total_grouped_count, tail_offset, tail_lines) atomically for 0-HTTP WS patching."""
+        k = max(1, int(max_tail))
+        with self._records_lock:
+            grouped = self._get_grouped()
+            total = len(grouped)
+            if total == 0:
+                return 0, 0, []
+            off = max(0, total - k)
+            return total, off, list(grouped[off:])
+
+    def format_pending_line(self, cfg: OverlayConfig) -> str:
+        """Format in-progress unfinalized words for live draft display without mutating _records."""
+        if not getattr(cfg, "transcript_logging_enabled", True):
+            return ""
+        with self._records_lock:
+            if not self._cur_words:
+                return ""
+            raw_words = list(self._cur_words)
+            stamp = self._cur_stamp
+            speaker = self._cur_speaker
+            rules = self._get_vocab(cfg)
+        p_words = _collapse_phrase_stutters(raw_words) if cfg.collapse_stutters else raw_words
+        if not p_words:
+            return ""
+        body = normalize_surface_text(
+            apply_custom_vocab(" ".join(p_words), rules),
+            smart_formatting=cfg.smart_formatting,
+        ).strip()
+        if not body:
+            return ""
+        ts = stamp or datetime.now().strftime("%H:%M:%S")
+        prefix = f"{speaker}: " if speaker else ""
+        return f"[{ts}] {prefix}{body}"
+
     def entries_since(self, cutoff_monotonic: float, *, include_pending: bool = True) -> list[str]:
         """Return chronological '[HH:MM:SS] Speaker: text' lines created on or after cutoff_monotonic."""
         out: list[str] = []
@@ -1623,6 +1662,7 @@ class TranscriptLogger:
             self._last_flush_word_counts.clear()
             self._cur_stamp = ""
             self._cur_speaker = ""
+            self._cur_first_word_t = 0.0
             self.session_file = None
             self._bound_file = False
             self._dirty = False
@@ -1671,6 +1711,7 @@ class TranscriptLogger:
             if not self._cur_words:
                 self._cur_stamp = datetime.now().strftime("%H:%M:%S")
                 self._cur_speaker = sp
+                self._cur_first_word_t = float(now)
             self._cur_words.append(w)
             self._cur_word_times.append(float(now))
             self._last_word_t = now
@@ -1739,6 +1780,7 @@ class TranscriptLogger:
         flushed = self._flush_current(cfg, logging_enabled=logging_enabled, now=prefix_end_t)
         self._cur_stamp = datetime.now().strftime("%H:%M:%S")
         self._cur_speaker = new_sp
+        self._cur_first_word_t = float(tail_times[0])
         self._cur_words = tail_words
         self._cur_word_times = tail_times
         self._last_word_t = tail_times[-1]
@@ -1789,7 +1831,14 @@ class TranscriptLogger:
         self._has_pending_snapshot = wrote_pending and bool(bind_session)
         return target
 
-    def replace_entry_text(self, entry_index: int, new_text: str, cfg: OverlayConfig) -> str | None:
+    def replace_entry_text(
+        self,
+        entry_index: int,
+        new_text: str,
+        cfg: OverlayConfig,
+        *,
+        diff_already_checked: bool = False,
+    ) -> str | None:
         with self._records_lock:
             if entry_index < 0 or entry_index >= len(self._records):
                 return None
@@ -1815,7 +1864,7 @@ class TranscriptLogger:
                 return None
             if is_en and old_words >= 4 and new_words < 2:
                 return None
-            if not passes_refiner_diff_guard(
+            if not diff_already_checked and not passes_refiner_diff_guard(
                 rec.text,
                 cleaned,
                 min_retention=float(getattr(cfg, "refiner_min_word_retention", 0.40)),
@@ -1940,6 +1989,7 @@ class TranscriptLogger:
             self._cur_word_times.clear()
             self._cur_stamp = ""
             self._cur_speaker = ""
+            self._cur_first_word_t = 0.0
             idx = self._ephemeral_seq
             self._ephemeral_seq -= 1
             return idx, ""
@@ -1953,16 +2003,19 @@ class TranscriptLogger:
             apply_custom_vocab(" ".join(flush_words), rules),
             smart_formatting=cfg.smart_formatting,
         )
+        started = float(self._cur_first_word_t) if self._cur_first_word_t > 0.0 else float(now)
         rec = TranscriptEntry(
             stamp=self._cur_stamp,
             speaker=self._cur_speaker,
             text=body,
             created_t=float(now),
+            started_t=started,
         )
         self._cur_words.clear()
         self._cur_word_times.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
+        self._cur_first_word_t = 0.0
         with self._records_lock:
             idx = len(self._records)
             self._records.append(rec)

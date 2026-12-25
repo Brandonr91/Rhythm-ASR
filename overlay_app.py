@@ -1813,6 +1813,7 @@ class QtBridgeAdapter(QObject):
                 "devices": devices,
                 "transcript_count": c.transcript.record_count,
                 "transcript_tail": c.transcript.tail_entries(100),
+                "pending_transcript_line": c.transcript.format_pending_line(c.cfg),
                 "bound_filename": c.transcript.bound_filename,
                 "has_unsaved": c.transcript.has_unsaved,
                 "logging_enabled": bool(c.cfg.transcript_logging_enabled),
@@ -2076,6 +2077,8 @@ class OverlayApp(QObject):
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
         self._logical_caption_lines: list[DisplayLine] = []
+        self._last_published_pending_line: str = ""
+        self._last_published_speakers_ver: int = -1
         self.telemetry = TelemetryLogger(APP_DIR / "telemetry", enabled=bool(self.cfg.telemetry_enabled))
         self._sync_telemetry_callbacks()
         self.overlay = CaptionOverlay(self.cfg)
@@ -2131,7 +2134,7 @@ class OverlayApp(QObject):
         self.tray.show()
         self.apply_ui_theme(self.cfg.ui_theme, persist=False)
 
-        self._tick_timer = QTimer(self, interval=250, timeout=self._on_tick)
+        self._tick_timer = QTimer(self, interval=80, timeout=self._on_tick)
         self._tick_timer.start()
 
         self.hotkeys = HotkeyFilter({
@@ -2223,13 +2226,27 @@ class OverlayApp(QObject):
         unchanged = (not force_publish) and (new_lines == self._logical_caption_lines)
         self._logical_caption_lines = new_lines
         self.overlay.set_lines(dlines)
-        if not unchanged:
-            self._publish_captions()
+        has_ws = self.web_bridge._ws_clients_count > 0
+        pending_ln = self.transcript.format_pending_line(self.cfg) if has_ws else ""
+        if not unchanged or (has_ws and pending_ln != self._last_published_pending_line):
+            self._publish_captions(pending_line=pending_ln)
 
-    def _publish_captions(self) -> None:
+    def _publish_captions(self, *, pending_line: str | None = None) -> None:
         if self.web_bridge._ws_clients_count <= 0:
             return
-        self.web_bridge.publish("caption", {"lines": self._serialize_caption_lines()})
+        pend = (
+            self.transcript.format_pending_line(self.cfg)
+            if pending_line is None
+            else pending_line
+        )
+        self._last_published_pending_line = pend
+        self.web_bridge.publish(
+            "caption",
+            {
+                "lines": self._serialize_caption_lines(),
+                "pending_line": pend,
+            },
+        )
 
     def _publish_config(self) -> None:
         if self.web_bridge._ws_clients_count <= 0:
@@ -2239,13 +2256,18 @@ class OverlayApp(QObject):
     def _publish_transcript_event(self, action: str = "update") -> None:
         if self.web_bridge._ws_clients_count <= 0:
             return
-        tail = self.transcript.tail_entries(1)
+        total_cnt, tail_off, tail_lns = self.transcript.tail_delta(8)
+        pend = self.transcript.format_pending_line(self.cfg)
+        self._last_published_pending_line = pend
         self.web_bridge.publish(
             "transcript_line",
             {
                 "action": action,
-                "count": self.transcript.record_count,
-                "tail_line": tail[0] if tail else "",
+                "count": total_cnt,
+                "tail_line": tail_lns[-1] if tail_lns else "",
+                "tail_offset": tail_off,
+                "tail_lines": tail_lns,
+                "pending_line": pend,
                 "bound_filename": self.transcript.bound_filename,
                 "has_unsaved": self.transcript.has_unsaved,
             },
@@ -2287,7 +2309,8 @@ class OverlayApp(QObject):
             )
         return out
 
-    def _publish_speakers(self) -> None:
+    def _publish_speakers(self, *, transcript_changed: bool = False) -> None:
+        self._last_published_speakers_ver = self.diarizer.speakers_version
         if self.web_bridge._ws_clients_count <= 0:
             return
         self.web_bridge.publish(
@@ -2296,6 +2319,7 @@ class OverlayApp(QObject):
                 "speakers": self._serialize_speakers(),
                 "saved_voiceprints": self.diarizer.list_saved_voiceprints(),
                 "saved_voiceprints_meta": self.diarizer.list_saved_voiceprints_detail(),
+                "transcript_changed": bool(transcript_changed),
             },
         )
 
@@ -2570,8 +2594,8 @@ class OverlayApp(QObject):
                 self.settings_win.sync_transcript_view()
             self.settings_win.refresh_speakers()
         if tx_changed:
-            self._publish_transcript_event("update")
-        self._publish_speakers()
+            self._publish_transcript_event("remap")
+        self._publish_speakers(transcript_changed=bool(tx_changed))
         return speaker_id
 
     def merge_speakers(self, source_id: str, target_id: str) -> bool:
@@ -2601,8 +2625,8 @@ class OverlayApp(QObject):
         vp_note = " (saved voiceprint updated)" if persisted else ""
         self._notify_tray(f"Merged '{src_label}' into '{tgt_label}'{vp_note}.", ms=2500)
         if tx_changed:
-            self._publish_transcript_event("update")
-        self._publish_speakers()
+            self._publish_transcript_event("remap")
+        self._publish_speakers(transcript_changed=bool(tx_changed))
         return True
 
     def save_speaker_voiceprint(self, speaker_id: str) -> bool:
@@ -3353,6 +3377,7 @@ class OverlayApp(QObject):
                         ref_sub,
                         raw_s=float(sub_audio.size) / float(SAMPLE_RATE),
                         pass1_text=p1_t,
+                        vocab_rules=self.transcript._get_vocab(self.cfg),
                     )
                     if submitted and need_dual and p1_t and len(p1_t.split()) >= 3:
                         self.refiner.submit_draft_translation(f_idx, p1_t)
@@ -3385,6 +3410,7 @@ class OverlayApp(QObject):
                     ref_audio,
                     raw_s=float(audio.size) / float(SAMPLE_RATE),
                     pass1_text=p1_text,
+                    vocab_rules=self.transcript._get_vocab(self.cfg),
                 )
                 if submitted and need_dual and p1_text and len(p1_text.split()) >= 3:
                     # Overlap LLM draft translation with Pass 2 ONNX when translator queue is idle
@@ -3470,51 +3496,59 @@ class OverlayApp(QObject):
     def _on_caption(self, committed: list[str], pending: str, speaker_id: str) -> None:
         now = time.monotonic()
         accepted = self.buffer.add(committed, pending, self.cfg, now=now, speaker_id=speaker_id)
+        if not accepted:
+            self._render_buffer()
+            return
+
+        sp_label = self.diarizer.display_name(speaker_id) if speaker_id else ""
+        logging_on = bool(self.cfg.transcript_logging_enabled)
+        finalized = self.transcript.add_words(
+            accepted,
+            now=now,
+            cfg=self.cfg,
+            speaker_label=sp_label,
+            logging_enabled=logging_on,
+        )
         self._render_buffer()
-        if accepted:
-            sp_label = self.diarizer.display_name(speaker_id) if speaker_id else ""
-            logging_on = bool(self.cfg.transcript_logging_enabled)
-            finalized = self.transcript.add_words(
-                accepted,
-                now=now,
-                cfg=self.cfg,
-                speaker_label=sp_label,
-                logging_enabled=logging_on,
-            )
-            if finalized:
-                turn_spans = self._record_flushed_turn_spans(finalized, speaker_id)
-                logged_lines = [line for idx, line in finalized if idx >= 0 and line]
-                if logged_lines:
-                    if self.settings_win and self.settings_win.isVisible():
-                        self.settings_win.schedule_transcript_sync()
-                    self._publish_transcript_event("append")
-                    for f_idx, f_line in finalized:
-                        if f_idx >= 0 and f_line:
+        if finalized:
+            turn_spans = self._record_flushed_turn_spans(finalized, speaker_id)
+            logged_lines = [line for idx, line in finalized if idx >= 0 and line]
+            if logged_lines:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event("append")
+                for f_idx, f_line in finalized:
+                    if f_idx >= 0 and f_line:
+                        self._check_keyword_watch_turn(
+                            f_idx,
+                            f_line,
+                            now=now,
+                            fallback_speaker=sp_label,
+                            body_only=True,
+                        )
+            elif self.cfg.keyword_watch_enabled:
+                for f_idx, s_seq, e_seq in turn_spans:
+                    if f_idx < 0:
+                        eph_txt = self.buffer.span_text(s_seq, e_seq, self.cfg)
+                        if eph_txt:
                             self._check_keyword_watch_turn(
                                 f_idx,
-                                f_line,
+                                eph_txt,
                                 now=now,
                                 fallback_speaker=sp_label,
-                                body_only=True,
+                                body_only=False,
                             )
-                elif self.cfg.keyword_watch_enabled:
-                    for f_idx, s_seq, e_seq in turn_spans:
-                        if f_idx < 0:
-                            eph_txt = self.buffer.span_text(s_seq, e_seq, self.cfg)
-                            if eph_txt:
-                                self._check_keyword_watch_turn(
-                                    f_idx,
-                                    eph_txt,
-                                    now=now,
-                                    fallback_speaker=sp_label,
-                                    body_only=False,
-                                )
-                self._submit_flushed_turns_refine(turn_spans)
+            self._submit_flushed_turns_refine(turn_spans)
 
     def _on_transcript_refined(self, entry_idx: int, polished_text: str, job_epoch: int) -> None:
         if job_epoch != self.refiner.current_epoch():
             return
-        updated = self.transcript.replace_entry_text(entry_idx, polished_text, self.cfg)
+        updated = self.transcript.replace_entry_text(
+            entry_idx,
+            polished_text,
+            self.cfg,
+            diff_already_checked=True,
+        )
         if updated:
             if self.settings_win and self.settings_win.isVisible():
                 self.settings_win.schedule_transcript_sync()
@@ -3589,13 +3623,18 @@ class OverlayApp(QObject):
                 self._render_buffer()
         sp_label = self.diarizer.display_name(speaker_id)
         updated = self.transcript.replace_entry_speaker(entry_idx, sp_label, self.cfg)
+        sp_ver_changed = self.diarizer.speakers_version != self._last_published_speakers_ver
         if self.settings_win and self.settings_win.isVisible():
             if updated:
                 self.settings_win.schedule_transcript_sync()
-            self.settings_win.refresh_speakers()
+            if updated or sp_ver_changed:
+                self.settings_win.refresh_speakers()
         if updated:
             self._publish_transcript_event("update")
-        self._publish_speakers()
+        if updated or sp_ver_changed:
+            # Tail delta was already published above when updated; keep transcript_changed=False
+            # so speaker_update does not trigger a redundant full HTTP /api/transcript refetch.
+            self._publish_speakers(transcript_changed=False)
 
     def _on_speaker_boundary(
         self,
@@ -3608,8 +3647,6 @@ class OverlayApp(QObject):
             return
         if not old_id or not new_id or old_id == new_id:
             return
-        if self.buffer.relabel_tail_since(old_id, new_id, boundary_t, self.cfg):
-            self._render_buffer()
         old_lbl = self.diarizer.display_name(old_id)
         new_lbl = self.diarizer.display_name(new_id)
         flushed = self.transcript.split_pending_at_speaker_change(
@@ -3619,6 +3656,12 @@ class OverlayApp(QObject):
             self.cfg,
             logging_enabled=bool(self.cfg.transcript_logging_enabled),
         )
+        if self.buffer.relabel_tail_since(old_id, new_id, boundary_t, self.cfg):
+            self._render_buffer()
+        elif self.web_bridge._ws_clients_count > 0:
+            pend = self.transcript.format_pending_line(self.cfg)
+            if pend != self._last_published_pending_line:
+                self._publish_captions(pending_line=pend)
         if flushed is not None:
             f_idx, f_line = flushed
             self._record_flushed_turn_spans([flushed], old_id)
@@ -3648,8 +3691,8 @@ class OverlayApp(QObject):
             if tx_changed:
                 self.settings_win.sync_transcript_view()
         if tx_changed:
-            self._publish_transcript_event("update")
-        self._publish_speakers()
+            self._publish_transcript_event("remap")
+        self._publish_speakers(transcript_changed=bool(tx_changed))
 
     def _on_speakers_changed(self) -> None:
         if self.settings_win and self.settings_win.isVisible():

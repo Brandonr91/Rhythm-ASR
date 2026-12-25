@@ -1101,7 +1101,7 @@ class TranscriptRefiner:
             ep = self._turn_epoch
             ce = self._epoch_cancel_evt
         try:
-            self._q.put_nowait((-1, None, 0.0, "", ep, ce))
+            self._q.put_nowait((-1, None, 0.0, "", ep, ce, None))
             return True
         except queue.Full:
             with self._lock:
@@ -1114,6 +1114,7 @@ class TranscriptRefiner:
         pcm_16k: np.ndarray,
         raw_s: float = 0.0,
         pass1_text: str = "",
+        vocab_rules: Any = None,
     ) -> bool:
         if pcm_16k.size < 16000:
             return False
@@ -1123,7 +1124,9 @@ class TranscriptRefiner:
             ep = self._turn_epoch
             ce = self._epoch_cancel_evt
         try:
-            self._q.put_nowait((entry_index, pcm_16k.copy(), float(raw_s), str(pass1_text), ep, ce))
+            self._q.put_nowait(
+                (entry_index, pcm_16k.copy(), float(raw_s), str(pass1_text), ep, ce, vocab_rules)
+            )
             return True
         except queue.Full:
             if self.on_telemetry is not None:
@@ -1248,7 +1251,11 @@ class TranscriptRefiner:
                 continue
             if item is None:
                 break
-            entry_idx, pcm_16k, raw_s, pass1_text, job_epoch, cancel_evt = item
+            if len(item) == 7:
+                entry_idx, pcm_16k, raw_s, pass1_text, job_epoch, cancel_evt, vocab_rules = item
+            else:
+                entry_idx, pcm_16k, raw_s, pass1_text, job_epoch, cancel_evt = item
+                vocab_rules = None
             if pcm_16k is None:
                 try:
                     with self._lock:
@@ -1358,6 +1365,7 @@ class TranscriptRefiner:
                         polished,
                         min_retention=self.min_word_retention,
                         source_language=self.source_language,
+                        rules=vocab_rules,
                     ):
                         logger.warning(
                             "Rejected Pass 2 over-rewrite for entry %d (below min_word_retention=%.2f); keeping Pass 1",

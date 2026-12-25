@@ -195,6 +195,7 @@ export interface StateSnapshot {
   devices: string[];
   transcript_count: number;
   transcript_tail: string[];
+  pending_transcript_line?: string;
   bound_filename: string;
   has_unsaved: boolean;
   logging_enabled: boolean;
@@ -218,6 +219,14 @@ export interface TranscriptPage {
   offset: number;
   limit: number;
   items: TranscriptItem[];
+}
+
+export interface TranscriptDelta {
+  seq: number;
+  action: string;
+  count: number;
+  tailOffset: number;
+  tailLines: string[];
 }
 
 export interface OllamaRecommendation {

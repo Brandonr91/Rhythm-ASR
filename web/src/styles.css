@@ -833,6 +833,27 @@ input[type="range"]:disabled {
   box-shadow: inset 3px 0 0 var(--success-fg);
 }
 
+.virtual-row-pending {
+  border-bottom: none;
+  box-shadow: inset 3px 0 0 var(--primary);
+  background: rgba(128, 134, 150, 0.05);
+}
+
+.log-live-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--surface-container);
+  color: var(--text);
+  border: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  vertical-align: baseline;
+}
+
 .log-kw-mark {
   background-color: var(--success-bg);
   color: var(--success-fg);

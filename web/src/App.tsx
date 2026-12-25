@@ -40,6 +40,7 @@ import type {
   OverlayConfig,
   SpeakerInfo,
   StateSnapshot,
+  TranscriptDelta,
   UiTheme,
   WsEnvelope,
 } from "./types";
@@ -48,6 +49,40 @@ type ConnectionMode = "probing" | "offline" | "unpaired" | "connected";
 type WorkspaceTab = "transcript" | "speakers" | "analyzer" | "settings";
 
 const RECAP_PRESET_MINUTES = [5, 10, 15, 20, 30] as const;
+const CAPTION_SENTENCE_END_RE = /[.!?]['")\]]*$/;
+
+/**
+ * Re-merge consecutive desktop-wrapped continuation lines into continuous paragraphs
+ * so the narrower in-browser preview card wraps naturally without mid-sentence orphan breaks.
+ */
+function reflowPreviewCaptionLines(
+  lines: CaptionLine[],
+  sentenceBreaks: boolean
+): CaptionLine[] {
+  if (lines.length <= 1) return lines;
+  const merged: CaptionLine[] = [];
+  for (const ln of lines) {
+    const prev = merged[merged.length - 1];
+    const sameKind =
+      prev !== undefined && Boolean(prev.is_translation) === Boolean(ln.is_translation);
+    const sameSpeaker =
+      prev !== undefined && (prev.speaker_id || "") === (ln.speaker_id || "");
+    const endsSentence =
+      sentenceBreaks &&
+      prev !== undefined &&
+      !prev.is_translation &&
+      CAPTION_SENTENCE_END_RE.test(prev.text.trim());
+    if (prev && sameKind && sameSpeaker && !ln.speaker_prefix && !endsSentence) {
+      const nextText = ln.text.trim();
+      if (nextText) {
+        prev.text = prev.text ? `${prev.text} ${nextText}` : nextText;
+      }
+    } else {
+      merged.push({ ...ln });
+    }
+  }
+  return merged;
+}
 
 const THEME_META_COLORS: Record<UiTheme, string> = {
   Dark: "#0B0E15",
@@ -88,7 +123,10 @@ export function App(): React.ReactElement {
   const [connError, setConnError] = useState("");
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
   const [captions, setCaptions] = useState<CaptionLine[]>([]);
+  const [pendingTranscriptLine, setPendingTranscriptLine] = useState("");
+  const [transcriptDelta, setTranscriptDelta] = useState<TranscriptDelta | null>(null);
   const [transcriptRev, setTranscriptRev] = useState(0);
+  const deltaSeqRef = useRef(0);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("transcript");
   const [localTheme, setLocalTheme] = useState<UiTheme>("Dark");
   const [showWizard, setShowWizard] = useState(false);
@@ -242,6 +280,9 @@ export function App(): React.ReactElement {
         const st = await probeClient.fetchState();
         if (seq !== probeSeqRef.current) return;
         setSnapshot(st);
+        setPendingTranscriptLine(
+          typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
+        );
         setConnMode("connected");
         if (!isWizardDone()) {
           setShowWizard(true);
@@ -337,10 +378,14 @@ export function App(): React.ReactElement {
                   recapJobIdRef.current = null;
                 }
               }
+              setPendingTranscriptLine(
+                typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
+              );
             }
             if (Array.isArray(data.captions)) {
               setCaptions(data.captions as CaptionLine[]);
             }
+            setTranscriptDelta(null);
             setTranscriptRev((r) => r + 1);
             break;
           }
@@ -348,12 +393,19 @@ export function App(): React.ReactElement {
             if (Array.isArray(data.lines)) {
               setCaptions(data.lines as CaptionLine[]);
             }
+            if (typeof data.pending_line === "string") {
+              setPendingTranscriptLine(data.pending_line);
+            }
             break;
           }
           case "transcript_line": {
+            const action = typeof data.action === "string" ? data.action : "update";
             const count = typeof data.count === "number" ? data.count : undefined;
             const boundFn = typeof data.bound_filename === "string" ? data.bound_filename : undefined;
             const hasUns = typeof data.has_unsaved === "boolean" ? data.has_unsaved : undefined;
+            if (typeof data.pending_line === "string") {
+              setPendingTranscriptLine(data.pending_line);
+            }
             if (count !== undefined || boundFn !== undefined || hasUns !== undefined) {
               setSnapshot((prev) =>
                 prev
@@ -366,7 +418,26 @@ export function App(): React.ReactElement {
                   : prev
               );
             }
-            setTranscriptRev((r) => r + 1);
+            if (
+              action !== "remap" &&
+              typeof count === "number" &&
+              typeof data.tail_offset === "number" &&
+              Array.isArray(data.tail_lines)
+            ) {
+              const tailLines = (data.tail_lines as unknown[]).filter(
+                (x): x is string => typeof x === "string"
+              );
+              setTranscriptDelta({
+                seq: ++deltaSeqRef.current,
+                action,
+                count,
+                tailOffset: data.tail_offset,
+                tailLines,
+              });
+            } else {
+              setTranscriptDelta(null);
+              setTranscriptRev((r) => r + 1);
+            }
             break;
           }
           case "speaker_update": {
@@ -386,7 +457,10 @@ export function App(): React.ReactElement {
                   }
                 : prev
             );
-            setTranscriptRev((r) => r + 1);
+            if (data.transcript_changed === true) {
+              setTranscriptDelta(null);
+              setTranscriptRev((r) => r + 1);
+            }
             break;
           }
           case "status": {
@@ -717,6 +791,8 @@ export function App(): React.ReactElement {
     setToken("");
     setSnapshot(null);
     setCaptions([]);
+    setPendingTranscriptLine("");
+    setTranscriptDelta(null);
     resetAnChunks();
     setAnRunning(false);
     setAnStatus("");
@@ -860,7 +936,10 @@ export function App(): React.ReactElement {
     const marginRight = align === "right" ? "0" : "auto";
     const marginInline = `0 ${marginRight} 0 ${marginLeft}`;
     const linesMargin = `${flowMode === "rollup" ? "auto" : "0"} ${marginRight} 0 ${marginLeft}`;
-    const visibleLines = captions.slice(-maxLines);
+    const visibleLines = reflowPreviewCaptionLines(
+      captions.slice(-maxLines),
+      Boolean(cfg?.sentence_breaks)
+    );
     return {
       fontSize,
       lineHeight,
@@ -1311,6 +1390,8 @@ export function App(): React.ReactElement {
                 theme={currentTheme}
                 transcriptCount={snapshot.transcript_count}
                 transcriptRev={transcriptRev}
+                lastDelta={transcriptDelta}
+                pendingLine={pendingTranscriptLine}
                 loggingEnabled={snapshot.logging_enabled}
                 keywordWatchEnabled={Boolean(snapshot.config.keyword_watch_enabled)}
                 keywordWatchTerms={snapshot.config.keyword_watch_terms || ""}

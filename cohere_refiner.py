@@ -345,6 +345,9 @@ class CohereTranscribeOnnx:
             np.empty((1, 1), dtype=np.int64),
             np.empty((1, 1), dtype=np.int64),
         )
+        self._logits_cpu_buf: np.ndarray | None = None
+        self._logits_cpu_ov: Any = None
+        self._dec_out_names: tuple[str, ...] = ()
         self._enc_out_dtype: Any = np.float32
         self._dec_enc_dtype: Any = np.float16
         self._enc_out_name: str = "last_hidden_state"
@@ -421,7 +424,15 @@ class CohereTranscribeOnnx:
         enc_out_name = enc_out.name
         enc_out_dtype = _ort_type_to_numpy(enc_out.type)
         dec_ins = dec_sess.get_inputs()
-        dec_outs = [o.name for o in dec_sess.get_outputs()]
+        dec_out_objs = dec_sess.get_outputs()
+        dec_outs = [o.name for o in dec_out_objs]
+        logits_out_obj = next((o for o in dec_out_objs if o.name == "logits"), dec_out_objs[0])
+        logits_dtype = _ort_type_to_numpy(logits_out_obj.type)
+        logits_vocab_dim = (
+            int(logits_out_obj.shape[-1])
+            if (len(logits_out_obj.shape) == 3 and isinstance(logits_out_obj.shape[-1], int))
+            else 0
+        )
         kv_specs: list[tuple[str, str, int, int, Any]] = []
         dec_kv_specs: list[tuple[str, str, int, int, Any]] = []
         enc_kv_specs: list[tuple[str, str, int, int, Any]] = []
@@ -456,11 +467,16 @@ class CohereTranscribeOnnx:
             for in_name, _out_name, heads, hdim, dt in kv_specs
         }
         empty_kv_ovs: list[tuple[str, Any]] = []
+        logits_cpu_buf: np.ndarray | None = None
+        logits_cpu_ov: Any = None
         if both_cuda:
             for in_name, _out_name, heads, hdim, dt in (*dec_kv_specs, *enc_kv_specs):
                 empty_kv_ovs.append(
                     (in_name, ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0))
                 )
+            if logits_vocab_dim > 0:
+                logits_cpu_buf = np.empty((1, 1, logits_vocab_dim), dtype=logits_dtype)
+                logits_cpu_ov = ort.OrtValue.ortvalue_from_numpy(logits_cpu_buf)
         base_lang_key = (self.language or "en").strip().lower()
         with self._infer_lock:
             self._enc = enc_sess
@@ -476,8 +492,11 @@ class CohereTranscribeOnnx:
             self._kv_specs = kv_specs
             self._dec_kv_specs = dec_kv_specs
             self._enc_kv_specs = enc_kv_specs
+            self._dec_out_names = tuple(out_name for _in_name, out_name, _h, _d, _dt in dec_kv_specs)
             self._empty_kv_cpu = empty_kv_cpu
             self._empty_kv_ovs = empty_kv_ovs
+            self._logits_cpu_buf = logits_cpu_buf
+            self._logits_cpu_ov = logits_cpu_ov
             self._ort = ort
             self._shrink_run_opts = shrink_opts if both_cuda else None
             self._call_count = 0
@@ -494,7 +513,10 @@ class CohereTranscribeOnnx:
             self._kv_specs = []
             self._dec_kv_specs = []
             self._enc_kv_specs = []
+            self._dec_out_names = ()
             self._empty_kv_ovs = []
+            self._logits_cpu_buf = None
+            self._logits_cpu_ov = None
             self._empty_kv_cpu = {}
             self._prompt_arr_cache = {}
             self._ort = None
@@ -684,6 +706,8 @@ class CohereTranscribeOnnx:
                     ov_z = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0)
                     io_prefill.bind_ortvalue_input(in_name, ov_z)
 
+            logits_ov = self._logits_cpu_ov
+            logits_buf = self._logits_cpu_buf
             io_prefill.bind_output("logits", "cpu")
             for _in_name, out_name, _h, _d, _dt in (*dec_specs, *enc_specs):
                 io_prefill.bind_output(out_name, "cuda", 0)
@@ -710,8 +734,10 @@ class CohereTranscribeOnnx:
                 for k, (in_name, _out_name, _h, _d, _dt) in enumerate(enc_specs):
                     io_b.bind_ortvalue_input(in_name, enc_kv_ovs[k])
 
-            # 4. Decode steps 1..N: ping-pong GPU decoder KV caches, copying only 1-token ID & logits
+            # 4. Decode steps 1..N: ping-pong GPU decoder KV caches with pre-allocated host logits OrtValue
             token_bufs = self._token_bufs
+            dec_in_names = tuple(spec[0] for spec in dec_specs)
+            dec_out_names = self._dec_out_names or tuple(spec[1] for spec in dec_specs)
             for step in range(max_new_tokens - 1):
                 if deadline is not None and (step & 3) == 0 and time.perf_counter() > deadline:
                     raise TimeoutError("Cohere CUDA decode exceeded refine_timeout_s")
@@ -720,19 +746,25 @@ class CohereTranscribeOnnx:
                 tok_buf = token_bufs[slot]
                 tok_buf[0, 0] = next_id
                 io_cur.bind_cpu_input("input_ids", tok_buf)
-                for k, (in_name, _out_name, _h, _d, _dt) in enumerate(dec_specs):
+                for k, in_name in enumerate(dec_in_names):
                     io_cur.bind_ortvalue_input(in_name, dec_kv_ovs[k])
 
-                # Reset dynamic output allocation on io_cur (dec_kv_ovs live in the other slot)
+                # Reset dynamic KV output allocation on io_cur (dec_kv_ovs live in the other slot)
                 io_cur.clear_binding_outputs()
-                io_cur.bind_output("logits", "cpu")
-                for _in_name, out_name, _h, _d, _dt in dec_specs:
+                if logits_ov is not None and logits_buf is not None:
+                    io_cur.bind_ortvalue_output("logits", logits_ov)
+                else:
+                    io_cur.bind_output("logits", "cpu")
+                for out_name in dec_out_names:
                     io_cur.bind_output(out_name, "cuda", 0)
 
                 self._dec.run_with_iobinding(io_cur)
                 step_outs = io_cur.get_outputs()
-                logits = step_outs[0].numpy()
-                next_id = int(np.argmax(logits[0, -1]))
+                if logits_ov is not None and logits_buf is not None:
+                    next_id = int(np.argmax(logits_buf[0, 0]))
+                else:
+                    logits = step_outs[0].numpy()
+                    next_id = int(np.argmax(logits[0, -1]))
                 if next_id == eos_id or next_id == nospeech_id:
                     break
                 generated.append(next_id)

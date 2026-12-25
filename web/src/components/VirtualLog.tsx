@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
 import { compileKeywordWatch, matchLogLineKeywords } from "../lib/keywordWatch";
 import { formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteText";
-import type { SpeakerInfo, TranscriptItem, UiTheme } from "../types";
+import type { SpeakerInfo, TranscriptDelta, TranscriptItem, UiTheme } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
 
 interface VirtualLogProps {
@@ -10,6 +10,8 @@ interface VirtualLogProps {
   theme: UiTheme;
   transcriptCount: number;
   transcriptRev: number;
+  lastDelta?: TranscriptDelta | null;
+  pendingLine?: string;
   loggingEnabled: boolean;
   keywordWatchEnabled: boolean;
   keywordWatchTerms: string;
@@ -250,6 +252,8 @@ export const VirtualLog = React.memo(function VirtualLog({
   theme,
   transcriptCount,
   transcriptRev,
+  lastDelta,
+  pendingLine,
   loggingEnabled,
   keywordWatchEnabled,
   keywordWatchTerms,
@@ -325,6 +329,10 @@ export const VirtualLog = React.memo(function VirtualLog({
   const preSearchFollowRef = useRef(true);
   const fetchSeqRef = useRef(0);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const hasLoadedInitialRef = useRef(false);
+  const itemsAreContiguousRef = useRef(true);
+  const lastAppliedDeltaSeqRef = useRef(0);
+  const transcriptCountRef = useRef(transcriptCount);
   const activeMatchPosRef = useRef(0);
   const pendingScrollEntryRef = useRef<number | null>(null);
   const pendingAlignEntryRef = useRef<number | null>(null);
@@ -340,6 +348,7 @@ export const VirtualLog = React.memo(function VirtualLog({
   activeMatchPosRef.current = activeMatchPos;
   followBottomRef.current = followBottom;
   queryRef.current = query;
+  transcriptCountRef.current = transcriptCount;
 
   const scrollToBottomPinned = useCallback((el: HTMLDivElement) => {
     pendingAlignEntryRef.current = null;
@@ -425,6 +434,8 @@ export const VirtualLog = React.memo(function VirtualLog({
           if (reqId !== fetchSeqRef.current) return;
           setSessionTotal(res.session_total);
           setMatchItems(res.items);
+          hasLoadedInitialRef.current = true;
+          itemsAreContiguousRef.current = false;
 
           const anchorEntry =
             focusEntryIndex !== undefined
@@ -497,13 +508,15 @@ export const VirtualLog = React.memo(function VirtualLog({
             lastAutoScrollKeyRef.current = "";
           }
         } else {
-          const offset = Math.max(0, transcriptCount - 2000);
+          const offset = Math.max(0, transcriptCountRef.current - 2000);
           const res = await client.fetchTranscript({ offset, limit: 2000, signal: sig });
           if (reqId !== fetchSeqRef.current) return;
           setSessionTotal(res.session_total);
           setItems(res.items);
           setMatchItems([]);
           lastAutoScrollKeyRef.current = "";
+          hasLoadedInitialRef.current = true;
+          itemsAreContiguousRef.current = true;
         }
       } catch {
         // Ignore aborted or transient network errors during reconnect
@@ -513,15 +526,78 @@ export const VirtualLog = React.memo(function VirtualLog({
         }
       }
     },
-    [client, matchesOnly, query, speakerFilter, transcriptCount]
+    [client, matchesOnly, query, speakerFilter]
   );
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void fetchWindow();
-    }, query ? 90 : 25);
+    }, query ? 90 : 20);
     return () => window.clearTimeout(timer);
   }, [fetchWindow, transcriptRev, query]);
+
+  // Apply 0-HTTP WebSocket tail deltas directly in live unfiltered mode
+  useEffect(() => {
+    if (!lastDelta || lastDelta.seq === lastAppliedDeltaSeqRef.current) return;
+    lastAppliedDeltaSeqRef.current = lastDelta.seq;
+
+    if (query.trim() || speakerFilter) {
+      const timer = window.setTimeout(() => {
+        void fetchWindow();
+      }, 40);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (lastDelta.action === "clear" || lastDelta.count === 0) {
+      fetchSeqRef.current += 1;
+      if (fetchAbortRef.current !== null) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
+      setSessionTotal(0);
+      setItems([]);
+      setMatchItems([]);
+      hasLoadedInitialRef.current = true;
+      itemsAreContiguousRef.current = true;
+      return;
+    }
+
+    if (
+      !hasLoadedInitialRef.current ||
+      !itemsAreContiguousRef.current ||
+      fetchAbortRef.current !== null
+    ) {
+      void fetchWindow();
+      return;
+    }
+
+    setSessionTotal(lastDelta.count);
+    setItems((prev) => {
+      const firstIdx = prev.length > 0 ? prev[0].index : 0;
+      const nextExpectedIdx = prev.length > 0 ? prev[prev.length - 1].index + 1 : 0;
+      const isContiguous =
+        prev.length === 0 || nextExpectedIdx - firstIdx === prev.length;
+      if (
+        !isContiguous ||
+        (prev.length === 0 && lastDelta.tailOffset !== 0) ||
+        (prev.length > 0 &&
+          (lastDelta.tailOffset < firstIdx || lastDelta.tailOffset > nextExpectedIdx))
+      ) {
+        void fetchWindow();
+        return prev;
+      }
+      const keepCount = Math.max(0, lastDelta.tailOffset - firstIdx);
+      const nextRows: TranscriptItem[] = prev.slice(0, keepCount);
+      for (let i = 0; i < lastDelta.tailLines.length; i += 1) {
+        nextRows.push({
+          index: lastDelta.tailOffset + i,
+          line: lastDelta.tailLines[i],
+          spans: [],
+        });
+      }
+      return nextRows.length > 2000 ? nextRows.slice(nextRows.length - 2000) : nextRows;
+    });
+  }, [fetchWindow, lastDelta, query, speakerFilter]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -591,7 +667,16 @@ export const VirtualLog = React.memo(function VirtualLog({
     if (followBottom && !query.trim() && viewportRef.current) {
       scrollToBottomPinned(viewportRef.current);
     }
-  }, [followBottom, items.length, query, scrollToBottomPinned, scrollToEntryIndex, totalHeight, viewportHeight]);
+  }, [
+    followBottom,
+    items.length,
+    pendingLine,
+    query,
+    scrollToBottomPinned,
+    scrollToEntryIndex,
+    totalHeight,
+    viewportHeight,
+  ]);
 
   const jumpMatch = useCallback(
     (delta: number) => {
@@ -756,6 +841,17 @@ export const VirtualLog = React.memo(function VirtualLog({
       setMeasureTick((t) => t + 1);
     }
   }, [firstVis, slice, viewportWidth]);
+
+  const visiblePendingLine = useMemo(() => {
+    if (!loggingEnabled || !pendingLine || query.trim()) return "";
+    if (speakerFilter) {
+      const parsed = parseTranscriptLine(pendingLine);
+      if (parsed.speaker.toLowerCase() !== speakerFilter.toLowerCase()) {
+        return "";
+      }
+    }
+    return pendingLine;
+  }, [loggingEnabled, pendingLine, query, speakerFilter]);
 
   return (
     <section className="panel panel-log" aria-label="Transcript and live log">
@@ -961,7 +1057,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         tabIndex={0}
         onScroll={handleScroll}
       >
-        {items.length === 0 ? (
+        {items.length === 0 && !visiblePendingLine ? (
           <div style={{ padding: 20, color: "var(--text-muted)" }}>
             {query.trim()
               ? "No transcript lines matched your search."
@@ -1044,6 +1140,22 @@ export const VirtualLog = React.memo(function VirtualLog({
             </div>
             {bottomSpacerPx > 0 ? (
               <div style={{ height: bottomSpacerPx }} aria-hidden="true" />
+            ) : null}
+            {visiblePendingLine ? (
+              <div className="virtual-row virtual-row-pending" aria-label="Live in-progress turn">
+                {renderHighlightedLine(
+                  visiblePendingLine,
+                  [],
+                  [],
+                  false,
+                  speakerColorMap,
+                  isLightTheme,
+                  handleOpenInlineSpeaker
+                )}
+                <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
+                  LIVE
+                </span>
+              </div>
             ) : null}
           </div>
         )}
