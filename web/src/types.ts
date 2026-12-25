@@ -112,6 +112,9 @@ export interface OverlayConfig {
   target_language: string;
   dual_translator: "auto" | "canary_ast" | "local_llm";
   dual_log_translations: boolean;
+  dual_flush_gap_s: number;
+  dual_context_lines: number;
+  dual_vocab_hints_enabled: boolean;
   ui_theme: UiTheme;
   ui_mode: UiMode;
   provider: "cuda" | "cpu";

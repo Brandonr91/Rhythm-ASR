@@ -166,12 +166,14 @@ def _trie_to_regex(root: dict[str, dict]) -> str:
 class CustomVocabRules:
     """Single-pass compiled custom_vocab matcher (O(text_len) via prefix-trie regex)."""
 
-    __slots__ = ("_pattern", "_mapping", "_count")
+    __slots__ = ("_pattern", "_mapping", "_count", "_dst_canonical", "_dst_pattern")
 
     def __init__(self, pattern: re.Pattern[str] | None, mapping: dict[str, str], count: int) -> None:
         self._pattern = pattern
         self._mapping = mapping
         self._count = count
+        self._dst_canonical: dict[str, str] | None = None
+        self._dst_pattern: re.Pattern[str] | None = None
 
     def __len__(self) -> int:
         return self._count
@@ -192,6 +194,48 @@ class CustomVocabRules:
             return dst
 
         return self._pattern.sub(_replace, text)
+
+    def extract_canonical_terms(self, text: str, max_terms: int = 8) -> tuple[str, ...]:
+        """Return up to `max_terms` canonical destination vocab terms present in `text` in O(text_len)."""
+        if not text or self._count <= 0 or max_terms <= 0:
+            return ()
+        if self._dst_canonical is None:
+            canon: dict[str, str] = {}
+            for dst in self._mapping.values():
+                clean_d = dst.strip()
+                if len(clean_d) >= 2 and any(ch.isupper() or not ch.isalpha() for ch in clean_d):
+                    canon.setdefault(clean_d.lower(), clean_d)
+            self._dst_canonical = canon
+            if canon:
+                trie: dict[str, dict] = {}
+                for k in canon:
+                    node = trie
+                    for ch in k:
+                        node = node.setdefault(ch, {})
+                    node[""] = {}
+                try:
+                    body = _trie_to_regex(trie)
+                    self._dst_pattern = re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+                except (re.error, RecursionError):
+                    try:
+                        flat = "|".join(re.escape(k) for k in sorted(canon, key=len, reverse=True))
+                        self._dst_pattern = re.compile(rf"(?<!\w)(?:{flat})(?!\w)", re.IGNORECASE)
+                    except (re.error, RecursionError):
+                        self._dst_pattern = None
+        pat = self._dst_pattern
+        canon_map = self._dst_canonical
+        if pat is None or not canon_map:
+            return ()
+        found: list[str] = []
+        seen: set[str] = set()
+        for m in pat.finditer(text):
+            low = m.group(0).lower()
+            if low not in seen and low in canon_map:
+                seen.add(low)
+                found.append(canon_map[low])
+                if len(found) >= max_terms:
+                    break
+        return tuple(found)
 
 
 _EMPTY_CUSTOM_VOCAB = CustomVocabRules(None, {}, 0)
@@ -994,6 +1038,9 @@ class TranscriptLogger:
     MIN_SENTENCE_WORDS = 5
     SOFT_CLAUSE_WORDS = 26
     MAX_UTTERANCE_WORDS = 42
+    DUAL_MIN_FAST_WORDS = 3
+    DUAL_CLAUSE_WORDS = 14
+    DUAL_MAX_UTTERANCE_WORDS = 24
     GROUP_MAX_WORDS = 65
     GROUP_MAX_GAP_S = 10.0
     DISK_COALESCE_S = 0.25
@@ -1311,14 +1358,25 @@ class TranscriptLogger:
             return finalized
 
         sp = speaker_label if cfg.speaker_id_enabled else ""
+        dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
+        fast_gap = (
+            max(0.50, min(self.PARAGRAPH_GAP_S, float(getattr(cfg, "dual_flush_gap_s", 1.15))))
+            if dual_on
+            else self.PARAGRAPH_GAP_S
+        )
+        eff_clause_words = self.DUAL_CLAUSE_WORDS if dual_on else self.SOFT_CLAUSE_WORDS
+        eff_max_words = self.DUAL_MAX_UTTERANCE_WORDS if dual_on else self.MAX_UTTERANCE_WORDS
+        eff_min_sent = 4 if dual_on else self.MIN_SENTENCE_WORDS
 
-        if self._cur_words and (
-            (self._last_word_t and now - self._last_word_t >= self.PARAGRAPH_GAP_S)
-            or (sp and self._cur_speaker and sp != self._cur_speaker)
-        ):
-            item = self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t or now)
-            if item is not None:
-                finalized.append(item)
+        if self._cur_words:
+            dt_gap = (now - self._last_word_t) if self._last_word_t else 0.0
+            gap_triggered = (dt_gap >= self.PARAGRAPH_GAP_S) or (
+                dual_on and dt_gap >= fast_gap and len(self._cur_words) >= self.DUAL_MIN_FAST_WORDS
+            )
+            if gap_triggered or (sp and self._cur_speaker and sp != self._cur_speaker):
+                item = self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t or now)
+                if item is not None:
+                    finalized.append(item)
 
         for w in words:
             if not self._cur_words:
@@ -1329,9 +1387,9 @@ class TranscriptLogger:
             self._last_word_t = now
             n_cur = len(self._cur_words)
             should_flush = (
-                (_SENTENCE_END.search(w) and n_cur >= self.MIN_SENTENCE_WORDS)
-                or (_CLAUSE_END.search(w) and n_cur >= self.SOFT_CLAUSE_WORDS)
-                or n_cur >= self.MAX_UTTERANCE_WORDS
+                (_SENTENCE_END.search(w) and n_cur >= eff_min_sent)
+                or (_CLAUSE_END.search(w) and n_cur >= eff_clause_words)
+                or n_cur >= eff_max_words
             )
             if should_flush:
                 item = self._flush_current(cfg, logging_enabled=logging_enabled, now=now)
@@ -1345,7 +1403,15 @@ class TranscriptLogger:
         cfg: OverlayConfig,
         logging_enabled: bool = True,
     ) -> tuple[int, str] | None:
-        if self._cur_words and self._last_word_t and (now - self._last_word_t >= self.PARAGRAPH_GAP_S):
+        if not self._cur_words or not self._last_word_t:
+            return None
+        dt_gap = now - self._last_word_t
+        dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
+        if dual_on and len(self._cur_words) >= self.DUAL_MIN_FAST_WORDS:
+            fast_gap = max(0.50, min(self.PARAGRAPH_GAP_S, float(getattr(cfg, "dual_flush_gap_s", 1.15))))
+            if dt_gap >= fast_gap:
+                return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
+        if dt_gap >= self.PARAGRAPH_GAP_S:
             return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
         return None
 

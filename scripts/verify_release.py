@@ -532,6 +532,7 @@ def stage_4_unit_regressions() -> None:
     _test_dual_subtitles_v2_1()
     _test_ml_opt_batch1_embeddings()
     _test_ml_opt_batch2_diarization()
+    _test_ml_opt_batch3_translator()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2397,6 +2398,152 @@ def _test_ml_opt_batch2_diarization() -> None:
         # Straddled 50/50 2-speaker utterance reports dominant_share < 0.68 so Pass 2 refuses to clobber
         _cp, _ovr, dom_share = seg.extract_dominant_utterance_with_share(wav_3s)
         assert 0.45 <= dom_share <= 0.55 < sp_mod.SpeakerDiarizer.PASS2_DOMINANT_SHARE_MIN
+
+
+def _test_ml_opt_batch3_translator() -> None:
+    import gui_config
+    import text_format
+    import transcript_analyzer as ta
+
+    # 1. Tightened silence-gated & clause-gated utterance emission when dual_subtitles_enabled=True
+    with tempfile.TemporaryDirectory() as td:
+        cfg_dual = gui_config.OverlayConfig(dual_subtitles_enabled=True, dual_flush_gap_s=1.15)
+        tl = text_format.TranscriptLogger(Path(td))
+        tl.add_words(["Hola", "amigos", "como", "estan"], now=10.0, cfg=cfg_dual, speaker_label="Carlos")
+        assert tl.flush_if_quiet(10.8, cfg_dual) is None
+        fl_fast = tl.flush_if_quiet(11.20, cfg_dual)
+        assert fl_fast is not None and "Hola amigos como estan" in fl_fast[1], "Expected 1.15s fast dual-subtitle flush"
+        tl.close()
+
+    # 2. O(text_len) canonical domain vocab extraction & rolling <context> + vocab hints in translate_utterance_llm
+    packs = text_format.list_vocab_packs()
+    cfg_vocab = gui_config.OverlayConfig(
+        enabled_vocab_packs=[p.pack_id for p in packs],
+        custom_vocab="polymarket => Polymarket",
+    )
+    rules = text_format.parse_custom_vocab(text_format.resolve_effective_vocab_text(cfg_vocab))
+    matched_terms = rules.extract_canonical_terms("We discussed NVIDIA, S&P 500, and Polymarket today.")
+    assert "NVIDIA" in matched_terms and "Polymarket" in matched_terms
+
+    seen_req: dict[str, object] = {}
+
+    def _fake_chat(**kwargs):
+        seen_req.update(kwargs)
+        return "<context>leaked</context> <utterance>Buenos dias \u2013 NVIDIA NVIDIA NVIDIA NVIDIA</utterance>"
+
+    with unittest.mock.patch.object(ta, "_stream_chat_request", side_effect=_fake_chat):
+        tr = ta.translate_utterance_llm(
+            "Good morning NVIDIA",
+            source_lang="en",
+            target_lang="es",
+            context_lines=("Welcome everyone to the show.",),
+            vocab_terms=matched_terms,
+        )
+    assert tr == "Buenos dias - NVIDIA", f"Expected loop-trimmed dash-clean translation, got {tr!r}"
+    assert "\u2014" not in tr and "\u2013" not in tr
+    assert seen_req.get("num_ctx") == 1024 and seen_req.get("num_predict") == 160
+    up = str(seen_req.get("user_prompt", ""))
+    sp = str(seen_req.get("system_prompt", ""))
+    assert up.count("</utterance>") == 1 and "<context>\nWelcome everyone to the show.\n</context>" in up
+    assert "NVIDIA" in sp and "Polymarket" in sp
+
+    # Runaway hallucination guard rejects 40-word output for a 3-word source utterance
+    bloated = " ".join(f"palabra{i}" for i in range(40))
+    assert ta.sanitize_subtitle_translation(bloated, source_text="Hello my friend", target_lang="es") == ""
+
+    if importlib.util.find_spec("numpy") is None:
+        return
+    import numpy as np
+    import refiner as ref_mod
+
+    # 3. Single-encode joint B=2 Canary-1B-v2 ASR + AST & dynamic duration-sorted offline batching
+    class _FakeCanaryDecoderSess:
+        def get_inputs(self):
+            class _Meta:
+                def __init__(self, name, shape):
+                    self.name = name
+                    self.shape = shape
+            return [_Meta("decoder_mems", [6, "B", "T", 16])]
+
+        def run(self, _outs, feeds):
+            ids = feeds["input_ids"]
+            b_sz = ids.shape[0]
+            mems = feeds["decoder_mems"]
+            step_n = mems.shape[2]
+            logits = np.full((b_sz, ids.shape[1], 16), -10.0, dtype=np.float32)
+            for r_i in range(b_sz):
+                if step_n == 0:
+                    # Emit token 10 for target=es (token 1), token 11 for target=en (token 3)
+                    tgt_tok = int(ids[r_i, 5]) if ids.shape[1] > 5 else 3
+                    logits[r_i, -1, 10 if tgt_tok == 1 else 11] = 10.0
+                else:
+                    logits[r_i, -1, 9] = 10.0  # EOS=9
+            new_mems = np.zeros((6, b_sz, step_n + 1, 16), dtype=np.float32)
+            return [logits, new_mems]
+
+    class _FakeNativeCanaryInner:
+        def __init__(self) -> None:
+            self.encode_calls = 0
+            self.encode_batch_sizes: list[int] = []
+            self._tokens = {" ": 0, "<|es|>": 1, "<|fr|>": 2, "<|en|>": 3, "<|unklang|>": 4, "<|pnc|>": 5, "<|endoftext|>": 9}
+            self._vocab = {0: " ", 1: "<|es|>", 2: "<|fr|>", 3: "<|en|>", 4: "<|unklang|>", 5: "<|pnc|>", 9: "<|endoftext|>", 10: "Hola", 11: "Hello"}
+            self._eos_token_id = 9
+            self._transcribe_input = np.zeros((1, 10), dtype=np.int64)
+            self._encoder = object()
+            self._decoder = _FakeCanaryDecoderSess()
+
+        def _preprocessor(self, waveforms, waveforms_len):
+            return np.zeros((waveforms.shape[0], 128, max(4, int(np.max(waveforms_len)) // 160)), dtype=np.float32), (waveforms_len // 160).astype(np.int64)
+
+        def _encode(self, feats, feat_lens):
+            self.encode_calls += 1
+            self.encode_batch_sizes.append(int(feats.shape[0]))
+            t_enc = max(1, feats.shape[2] // 8)
+            return np.zeros((feats.shape[0], t_enc, 16), dtype=np.float32), np.ones((feats.shape[0], t_enc), dtype=np.int64)
+
+        def _decode_tokens(self, ids, _ts, _lp):
+            class _R:
+                def __init__(self, t):
+                    self.text = t
+            return _R(" ".join(self._vocab[i] for i in ids))
+
+    class _FakeNativeAdapter:
+        def __init__(self) -> None:
+            self.asr = _FakeNativeCanaryInner()
+
+    r_can = ref_mod.TranscriptRefiner(
+        provider="cpu",
+        model_kind="canary-1b",
+        source_language="es",
+        dual_subtitles_enabled=True,
+        target_language="en",
+        dual_translator="auto",
+    )
+    fake_ad = _FakeNativeAdapter()
+    r_can._model = fake_ad
+    r_can.active_model = "canary-1b"
+    r_can.active_provider = "CPUExecutionProvider"
+
+    asr_t, ast_t, ast_lg = r_can._refine_and_optional_canary_ast(np.zeros(16000, dtype=np.float32), want_ast=True)
+    assert asr_t == "Hola" and ast_t == "Hello" and ast_lg == "en"
+    assert fake_ad.asr.encode_calls == 1, f"Expected single Canary encoder pass for joint ASR+AST, got {fake_ad.asr.encode_calls}"
+
+    # Dynamic offline batching sorts mixed durations, batches <= max_batch_size, and preserves input order
+    fake_ad.asr.encode_calls = 0
+    fake_ad.asr.encode_batch_sizes.clear()
+    pcms = [
+        np.zeros(48000, dtype=np.float32),
+        np.zeros(16000, dtype=np.float32),
+        np.zeros(32000, dtype=np.float32),
+    ]
+    b_res = r_can.translate_audio_batch_offline(pcms, max_batch_size=4)
+    assert b_res == [("Hello", "en"), ("Hello", "en"), ("Hello", "en")]
+    assert fake_ad.asr.encode_batch_sizes == [3], f"Expected single batched encode of 3 clips, got {fake_ad.asr.encode_batch_sizes}"
+
+    # Draft-translation dedupe suppresses redundant re-translation when Pass 2 normalized text equals Pass 1
+    assert r_can._mark_translated_source(42, "  Hola   mundo ") is True
+    assert r_can._mark_translated_source(42, "hola mundo") is False
+    assert r_can._mark_translated_source(42, "Hola mundo nuevo") is True
 
 
 def stage_5_audit_stamps() -> None:

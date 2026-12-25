@@ -16,6 +16,7 @@ import queue
 import re
 import threading
 import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,7 @@ import numpy as np
 
 from cohere_refiner import CohereTranscribeOnnx
 from cuda_env import configure_cuda_dlls, cuda_ort_providers
+from transcript_analyzer import sanitize_subtitle_translation
 
 logger = logging.getLogger("parakeet_refiner")
 
@@ -58,9 +60,10 @@ class TranscriptRefiner:
         dual_subtitles_enabled: bool = False,
         target_language: str = "en",
         dual_translator: str = "auto",
+        dual_context_lines: int = 2,
         on_refined: Callable[[int, str], None] | None = None,
         on_translated: Callable[[int, str, str], None] | None = None,
-        llm_translate_fn: Callable[[str, str, str], str] | None = None,
+        llm_translate_fn: Callable[..., str] | None = None,
     ) -> None:
         self.tdt_dir = Path(model_dir)
         self.tdt_v2_dir = TDT_V2_REFINER_DIR
@@ -74,6 +77,7 @@ class TranscriptRefiner:
         self.dual_subtitles_enabled = bool(dual_subtitles_enabled)
         self.target_language = (target_language or "en").strip().lower()
         self.dual_translator = (dual_translator or "auto").strip().lower()
+        self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
         self.on_refined = on_refined
         self.on_translated = on_translated
         self.llm_translate_fn = llm_translate_fn
@@ -93,6 +97,8 @@ class TranscriptRefiner:
         self._turn_epoch: int = 0
         self._epoch_cancel_evt = threading.Event()
         self._prewarm_pending: bool = False
+        self._tr_context: deque[str] = deque(maxlen=4)
+        self._translated_src_norm: OrderedDict[int, str] = OrderedDict()
         self.on_telemetry: Callable[[str, dict], None] | None = None
 
     def current_epoch(self) -> int:
@@ -105,6 +111,8 @@ class TranscriptRefiner:
             self._turn_epoch += 1
             self._epoch_cancel_evt.set()
             self._epoch_cancel_evt = threading.Event()
+            self._tr_context.clear()
+            self._translated_src_norm.clear()
             new_ep = self._turn_epoch
         # Drain pending LLM translation queue items from old epoch
         while True:
@@ -143,6 +151,7 @@ class TranscriptRefiner:
         dual_subtitles_enabled: bool | None = None,
         target_language: str | None = None,
         dual_translator: str | None = None,
+        dual_context_lines: int | None = None,
     ) -> None:
         changed = False
         if provider is not None and provider != self.requested_provider:
@@ -166,6 +175,11 @@ class TranscriptRefiner:
             self.target_language = target_language.strip().lower() or "en"
         if dual_translator is not None:
             self.dual_translator = dual_translator.strip().lower() or "auto"
+        if dual_context_lines is not None:
+            with self._lock:
+                self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
+                if self.dual_context_lines == 0:
+                    self._tr_context.clear()
         if dual_disabled_now:
             self._stop_tr_worker()
         if changed:
@@ -433,11 +447,358 @@ class TranscriptRefiner:
             return False
         return True
 
+    @staticmethod
+    def _norm_tr_key(text: str) -> str:
+        return " ".join((text or "").split()).strip().lower()
+
+    def _record_tr_context(self, src_text: str) -> None:
+        clean = " ".join((src_text or "").split()).strip()
+        if not clean:
+            return
+        with self._lock:
+            if self.dual_context_lines <= 0:
+                self._tr_context.clear()
+                return
+            if not self._tr_context or self._tr_context[-1].lower() != clean.lower():
+                self._tr_context.append(clean)
+
+    def _snapshot_tr_context(self, exclude_text: str = "") -> tuple[str, ...]:
+        ex_low = " ".join((exclude_text or "").split()).strip().lower()
+        with self._lock:
+            limit = self.dual_context_lines
+            if limit <= 0 or not self._tr_context:
+                return ()
+            items = [c for c in self._tr_context if c.lower() != ex_low]
+            return tuple(items[-limit:])
+
+    def _mark_translated_source(self, entry_idx: int, src_text: str) -> bool:
+        """Record normalized source text translated for `entry_idx`; returns False if already identical."""
+        norm = self._norm_tr_key(src_text)
+        if not norm:
+            return False
+        with self._lock:
+            if self._translated_src_norm.get(entry_idx) == norm:
+                return False
+            self._translated_src_norm[entry_idx] = norm
+            self._translated_src_norm.move_to_end(entry_idx)
+            while len(self._translated_src_norm) > 64:
+                self._translated_src_norm.popitem(last=False)
+            return True
+
+    @staticmethod
+    def _has_canary_token_loop(tokens: list[int], min_repeats: int = 4, max_period: int = 6) -> int:
+        """Return number of trailing loop tokens to strip when a 4x token loop occurs (0 if clean)."""
+        n = len(tokens)
+        for period in range(1, max_period + 1):
+            need = period * min_repeats
+            if n < need:
+                continue
+            unit = tokens[n - period :]
+            if all(tokens[n - (k + 1) * period : n - k * period] == unit for k in range(1, min_repeats)):
+                return period * (min_repeats - 1)
+        return 0
+
+    def _has_native_canary_sessions(self) -> bool:
+        if self._model is None or self.active_model != "canary-1b":
+            return False
+        inner = getattr(self._model, "asr", self._model)
+        return all(
+            hasattr(inner, attr)
+            for attr in (
+                "_preprocessor",
+                "_encoder",
+                "_decoder",
+                "_tokens",
+                "_vocab",
+                "_eos_token_id",
+                "_transcribe_input",
+                "_decode_tokens",
+            )
+        )
+
+    def _decode_canary_encoded_locked(
+        self,
+        enc_emb: np.ndarray,
+        enc_mask: np.ndarray,
+        lang_pairs: list[tuple[str, str]],
+        max_new_tokens: int,
+    ) -> list[str]:
+        """Run Canary decoder across `B` prompt rows with GPU-resident IOBinding when on CUDA."""
+        inner = getattr(self._model, "asr", self._model)
+        b_size = len(lang_pairs)
+        if enc_emb.shape[0] == 1 and b_size > 1:
+            enc_emb_b = np.ascontiguousarray(np.repeat(enc_emb, b_size, axis=0), dtype=np.float32)
+            enc_mask_b = np.ascontiguousarray(np.repeat(enc_mask, b_size, axis=0), dtype=np.int64)
+        else:
+            enc_emb_b = np.ascontiguousarray(enc_emb, dtype=np.float32)
+            enc_mask_b = np.ascontiguousarray(enc_mask, dtype=np.int64)
+
+        prompt = np.repeat(inner._transcribe_input, b_size, axis=0).astype(np.int64, copy=True)
+        for row_i, (src_l, tgt_l) in enumerate(lang_pairs):
+            prompt[row_i, 4] = inner._tokens[f"<|{src_l}|>"]
+            prompt[row_i, 5] = inner._tokens[f"<|{tgt_l}|>"]
+            prompt[row_i, 6] = inner._tokens["<|pnc|>"]
+
+        dec_sess = inner._decoder
+        shapes = {x.name: x.shape for x in dec_sess.get_inputs()}
+        n_layers = int(shapes["decoder_mems"][0])
+        d_model = int(shapes["decoder_mems"][3])
+        eos_id = int(inner._eos_token_id)
+        generated: list[list[int]] = [[] for _ in range(b_size)]
+        finished = [False] * b_size
+
+        use_cuda_io = self.active_provider == "CUDAExecutionProvider"
+        if use_cuda_io:
+            import onnxruntime as ort
+
+            io_prefill = None
+            io_ping = None
+            io_pong = None
+            try:
+                enc_emb_ov = ort.OrtValue.ortvalue_from_numpy(enc_emb_b, "cuda", 0)
+                enc_mask_ov = ort.OrtValue.ortvalue_from_numpy(enc_mask_b, "cuda", 0)
+                empty_mems_ov = ort.OrtValue.ortvalue_from_numpy(
+                    np.zeros((n_layers, b_size, 0, d_model), dtype=np.float32), "cuda", 0
+                )
+                io_prefill = dec_sess.io_binding()
+                io_prefill.bind_cpu_input("input_ids", np.ascontiguousarray(prompt))
+                io_prefill.bind_ortvalue_input("encoder_embeddings", enc_emb_ov)
+                io_prefill.bind_ortvalue_input("encoder_mask", enc_mask_ov)
+                io_prefill.bind_ortvalue_input("decoder_mems", empty_mems_ov)
+                io_prefill.bind_output("logits", "cpu")
+                io_prefill.bind_output("decoder_hidden_states", "cuda", 0)
+                dec_sess.run_with_iobinding(io_prefill)
+                p_outs = io_prefill.get_outputs()
+                logits = p_outs[0].numpy()
+                mems_ov = p_outs[1]
+
+                next_ids = np.argmax(logits[:, -1], axis=-1).astype(np.int64)
+                for b in range(b_size):
+                    tid = int(next_ids[b])
+                    if tid == eos_id:
+                        finished[b] = True
+                    else:
+                        generated[b].append(tid)
+
+                if not all(finished):
+                    io_ping = dec_sess.io_binding()
+                    io_pong = dec_sess.io_binding()
+                    for io_b in (io_ping, io_pong):
+                        io_b.bind_ortvalue_input("encoder_embeddings", enc_emb_ov)
+                        io_b.bind_ortvalue_input("encoder_mask", enc_mask_ov)
+                    tok_bufs = (
+                        np.empty((b_size, 1), dtype=np.int64),
+                        np.empty((b_size, 1), dtype=np.int64),
+                    )
+                    for step in range(max_new_tokens - 1):
+                        if all(finished):
+                            break
+                        slot = step & 1
+                        io_cur = io_ping if slot == 0 else io_pong
+                        tbuf = tok_bufs[slot]
+                        for b in range(b_size):
+                            tbuf[b, 0] = eos_id if finished[b] else next_ids[b]
+                        io_cur.bind_cpu_input("input_ids", tbuf)
+                        io_cur.bind_ortvalue_input("decoder_mems", mems_ov)
+                        io_cur.clear_binding_outputs()
+                        io_cur.bind_output("logits", "cpu")
+                        io_cur.bind_output("decoder_hidden_states", "cuda", 0)
+                        dec_sess.run_with_iobinding(io_cur)
+                        s_outs = io_cur.get_outputs()
+                        logits = s_outs[0].numpy()
+                        mems_ov = s_outs[1]
+                        next_ids = np.argmax(logits[:, -1], axis=-1).astype(np.int64)
+                        for b in range(b_size):
+                            if finished[b]:
+                                continue
+                            tid = int(next_ids[b])
+                            if tid == eos_id:
+                                finished[b] = True
+                            else:
+                                generated[b].append(tid)
+                                strip_n = self._has_canary_token_loop(generated[b])
+                                if strip_n > 0:
+                                    del generated[b][-strip_n:]
+                                    finished[b] = True
+            finally:
+                for io_b in (io_pong, io_ping, io_prefill):
+                    if io_b is not None:
+                        io_b.clear_binding_inputs()
+                        io_b.clear_binding_outputs()
+        else:
+            mems = np.zeros((n_layers, b_size, 0, d_model), dtype=np.float32)
+            cur_in = prompt
+            for _step in range(max_new_tokens):
+                if all(finished):
+                    break
+                logits, mems = dec_sess.run(
+                    ["logits", "decoder_hidden_states"],
+                    {
+                        "input_ids": cur_in,
+                        "encoder_embeddings": enc_emb_b,
+                        "encoder_mask": enc_mask_b,
+                        "decoder_mems": mems,
+                    },
+                )
+                next_ids = np.argmax(logits[:, -1], axis=-1).astype(np.int64)
+                cur_in = np.empty((b_size, 1), dtype=np.int64)
+                for b in range(b_size):
+                    cur_in[b, 0] = eos_id if finished[b] else next_ids[b]
+                    if finished[b]:
+                        continue
+                    tid = int(next_ids[b])
+                    if tid == eos_id:
+                        finished[b] = True
+                    else:
+                        generated[b].append(tid)
+                        strip_n = self._has_canary_token_loop(generated[b])
+                        if strip_n > 0:
+                            del generated[b][-strip_n:]
+                            finished[b] = True
+
+        texts: list[str] = []
+        vocab = inner._vocab
+        for row_ids in generated:
+            clean_ids = [tid for tid in row_ids if not str(vocab.get(tid, "")).startswith("<|")]
+            res_obj = inner._decode_tokens(clean_ids, None, None)
+            txt = getattr(res_obj, "text", str(res_obj))
+            texts.append(str(txt).strip())
+        return texts
+
+    def _refine_and_optional_canary_ast(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        want_ast: bool,
+    ) -> tuple[str, str, str]:
+        """Single-encode Canary-1B-v2 ASR (+ optional simultaneous B=2 AST translation)."""
+        audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        c_src = ("unklang" if src == "auto" else src) if self._canary_supports_lang(src) else "en"
+        dur_s = float(audio.size) / 16000.0
+        max_toks = min(256, max(48, int(dur_s * 12) + 32))
+
+        with self._infer_lock:
+            model = self._model
+            if model is None or self.active_model != "canary-1b":
+                return "", "", ""
+            if self._has_native_canary_sessions():
+                try:
+                    inner = getattr(model, "asr", model)
+                    feats, feat_lens = inner._preprocessor(
+                        audio[None, :],
+                        np.array([audio.size], dtype=np.int64),
+                    )
+                    enc_emb, enc_mask = inner._encode(feats, feat_lens)
+                    pairs = [(c_src, c_src), (c_src, tgt)] if want_ast else [(c_src, c_src)]
+                    outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, pairs, max_toks)
+                    asr_txt = outs[0] if outs else ""
+                    ast_raw = outs[1] if (want_ast and len(outs) > 1) else ""
+                    ast_clean = (
+                        sanitize_subtitle_translation(ast_raw, source_text=asr_txt, target_lang=tgt)
+                        if ast_raw
+                        else ""
+                    )
+                    return asr_txt, ast_clean, (tgt if ast_clean else "")
+                except Exception as fast_exc:
+                    logger.debug("Fast Canary IOBinding path fell back to adapter.recognize: %s", fast_exc)
+
+            asr_txt = str(
+                model.recognize(  # type: ignore[union-attr]
+                    audio,
+                    sample_rate=16000,
+                    language=c_src,
+                    target_language=c_src,
+                )
+            ).strip()
+            ast_clean = ""
+            if want_ast:
+                ast_raw = str(
+                    model.recognize(  # type: ignore[union-attr]
+                        audio,
+                        sample_rate=16000,
+                        language=c_src,
+                        target_language=tgt,
+                    )
+                ).strip()
+                ast_clean = sanitize_subtitle_translation(ast_raw, source_text=asr_txt, target_lang=tgt)
+            return asr_txt, ast_clean, (tgt if ast_clean else "")
+
+    def translate_audio_batch_offline(
+        self,
+        pcm_batch: list[np.ndarray],
+        *,
+        max_batch_size: int = 4,
+    ) -> list[tuple[str, str]]:
+        """Duration-sorted dynamic batch translation on Canary-1B-v2 for offline multi-turn jobs."""
+        if not pcm_batch or not self.dual_subtitles_enabled:
+            return [("", "") for _ in pcm_batch]
+        if self._model is None and self.requested_model == "canary-1b" and self._has_canary_fp32():
+            self.load()
+        src = (self.source_language or "en").strip().lower()
+        tgt = (self.target_language or "en").strip().lower()
+        if not self._canary_supports_ast_pair(src, tgt):
+            return [("", "") for _ in pcm_batch]
+        c_src = "unklang" if src == "auto" else src
+        b_cap = max(1, min(8, int(max_batch_size)))
+
+        indexed = [
+            (i, np.asarray(w, dtype=np.float32).reshape(-1))
+            for i, w in enumerate(pcm_batch)
+        ]
+        valid = [(i, w) for i, w in indexed if w.size >= 8000]
+        results: list[tuple[str, str]] = [("", "") for _ in pcm_batch]
+        if not valid:
+            return results
+        valid.sort(key=lambda item: item[1].size)
+
+        with self._infer_lock:
+            model = self._model
+            if model is None or self.active_model != "canary-1b":
+                return results
+            native = self._has_native_canary_sessions()
+            inner = getattr(model, "asr", model)
+            for start in range(0, len(valid), b_cap):
+                chunk = valid[start : start + b_cap]
+                if native:
+                    max_len = max(w.size for _, w in chunk)
+                    padded = np.zeros((len(chunk), max_len), dtype=np.float32)
+                    lens = np.empty((len(chunk),), dtype=np.int64)
+                    for r_i, (_orig_i, w) in enumerate(chunk):
+                        padded[r_i, : w.size] = w
+                        lens[r_i] = w.size
+                    feats, feat_lens = inner._preprocessor(padded, lens)
+                    enc_emb, enc_mask = inner._encode(feats, feat_lens)
+                    max_toks = min(256, max(48, int((max_len / 16000.0) * 12) + 32))
+                    outs = self._decode_canary_encoded_locked(
+                        enc_emb,
+                        enc_mask,
+                        [(c_src, tgt) for _ in chunk],
+                        max_toks,
+                    )
+                else:
+                    raw_outs = model.recognize(  # type: ignore[union-attr]
+                        [w for _, w in chunk],
+                        sample_rate=16000,
+                        language=c_src,
+                        target_language=tgt,
+                    )
+                    outs = [str(x).strip() for x in (raw_outs if isinstance(raw_outs, list) else [raw_outs])]
+                for (orig_i, _w), raw_tr in zip(chunk, outs):
+                    clean_tr = sanitize_subtitle_translation(raw_tr, target_lang=tgt)
+                    if clean_tr:
+                        results[orig_i] = (clean_tr, tgt)
+        return results
+
     def refine_audio(self, pcm_16k: np.ndarray) -> str:
         if self._model is None:
             self.load()
         audio = pcm_16k.astype(np.float32, copy=False)
         src = (self.source_language or "en").strip().lower()
+        if self.active_model == "canary-1b":
+            asr_txt, _ast, _tgt = self._refine_and_optional_canary_ast(audio, want_ast=False)
+            return asr_txt
         with self._infer_lock:
             model = self._model
             active_m = self.active_model
@@ -445,18 +806,6 @@ class TranscriptRefiner:
                 return ""
             if active_m in ("cohere-2b", "cohere-nano"):
                 text = model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
-            elif active_m == "canary-1b":
-                c_src = (
-                    ("unklang" if src == "auto" else src)
-                    if self._canary_supports_lang(src)
-                    else "en"
-                )
-                text = model.recognize(  # type: ignore[union-attr]
-                    audio,
-                    sample_rate=16000,
-                    language=c_src,
-                    target_language=c_src,
-                )
             else:
                 text = model.recognize(audio, sample_rate=16000)  # type: ignore[union-attr]
         return str(text).strip()
@@ -477,20 +826,43 @@ class TranscriptRefiner:
         src = (self.source_language or "en").strip().lower()
         tgt = (self.target_language or "en").strip().lower()
         c_src = "unklang" if src == "auto" else src
-        audio = pcm_16k.astype(np.float32, copy=False)
+        audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        dur_s = float(audio.size) / 16000.0
+        max_toks = min(256, max(48, int(dur_s * 12) + 32))
         with self._infer_lock:
             model = self._model
             if model is None or self.active_model != "canary-1b":
                 return "", ""
-            ast_out = str(
-                model.recognize(  # type: ignore[union-attr]
-                    audio,
-                    sample_rate=16000,
-                    language=c_src,
-                    target_language=tgt,
-                )
-            ).strip()
-        if ast_out and ast_out.lower() != (polished_text or "").strip().lower():
+            if self._has_native_canary_sessions():
+                try:
+                    inner = getattr(model, "asr", model)
+                    feats, feat_lens = inner._preprocessor(
+                        audio[None, :],
+                        np.array([audio.size], dtype=np.int64),
+                    )
+                    enc_emb, enc_mask = inner._encode(feats, feat_lens)
+                    outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, [(c_src, tgt)], max_toks)
+                    ast_raw = outs[0] if outs else ""
+                except Exception:
+                    ast_raw = str(
+                        model.recognize(  # type: ignore[union-attr]
+                            audio,
+                            sample_rate=16000,
+                            language=c_src,
+                            target_language=tgt,
+                        )
+                    ).strip()
+            else:
+                ast_raw = str(
+                    model.recognize(  # type: ignore[union-attr]
+                        audio,
+                        sample_rate=16000,
+                        language=c_src,
+                        target_language=tgt,
+                    )
+                ).strip()
+        ast_out = sanitize_subtitle_translation(ast_raw, source_text=polished_text, target_lang=tgt)
+        if ast_out:
             return ast_out, tgt
         return "", ""
 
@@ -504,16 +876,22 @@ class TranscriptRefiner:
         fn = self.llm_translate_fn
         if fn is None or not text.strip():
             return ""
+        ctx_lines = self._snapshot_tr_context(exclude_text=text)
         try:
             sig = inspect.signature(fn)
-            if len(sig.parameters) >= 4:
+            params = sig.parameters
+            if "context_lines" in params:
+                out = fn(text, src, tgt, cancel_evt, context_lines=ctx_lines)  # type: ignore[call-arg]
+            elif len(params) >= 4:
                 out = fn(text, src, tgt, cancel_evt)  # type: ignore[call-arg]
             else:
                 out = fn(text, src, tgt)
         except (ValueError, TypeError):
             out = fn(text, src, tgt)
-        if out and out.strip().lower() != text.strip().lower():
-            return out.strip()
+        cleaned = sanitize_subtitle_translation(out or "", source_text=text, target_lang=tgt)
+        if cleaned:
+            self._record_tr_context(text)
+            return cleaned
         return ""
 
     def translate_turn(
@@ -707,6 +1085,8 @@ class TranscriptRefiner:
         tgt = (self.target_language or "en").strip().lower()
         if src != "auto" and src == tgt:
             return False
+        if not self._mark_translated_source(int(entry_index), clean):
+            return False
         self._ensure_tr_worker()
         payload = (int(entry_index), clean, src, tgt, int(job_epoch), cancel_evt)
         try:
@@ -730,6 +1110,24 @@ class TranscriptRefiner:
             ep = self._turn_epoch
             ce = self._epoch_cancel_evt
         return self._enqueue_llm_translation(int(entry_index), text, ep, ce)
+
+    def submit_draft_translation(self, entry_index: int, pass1_text: str) -> bool:
+        """Speculatively start LLM translation on Pass 1 text when translator queue is idle.
+
+        If Pass 2 later produces identical normalized source text, _mark_translated_source()
+        suppresses duplicate re-translation, avoiding Line-2 flicker and hiding Pass 2 lag.
+        """
+        if not self.dual_subtitles_enabled or self._tr_q.qsize() > 0:
+            return False
+        mode = (self.dual_translator or "auto").strip().lower()
+        if mode == "canary_ast":
+            return False
+        if mode == "auto" and self.requested_model == "canary-1b":
+            src = (self.source_language or "en").strip().lower()
+            tgt = (self.target_language or "en").strip().lower()
+            if self._canary_supports_ast_pair(src, tgt, hint_text=pass1_text):
+                return False
+        return self.submit_text_translation(entry_index, pass1_text)
 
     def _tr_loop(self) -> None:
         while not self._tr_stop_evt.is_set():
@@ -795,8 +1193,22 @@ class TranscriptRefiner:
             try:
                 t0 = time.perf_counter()
                 polished = ""
+                precomputed_ast = ""
+                precomputed_tgt = ""
+                want_joint_canary_ast = (
+                    self.active_model == "canary-1b"
+                    and self.dual_subtitles_enabled
+                    and self.on_translated is not None
+                    and self._can_try_canary_ast(pcm_16k, hint_text=pass1_text)
+                )
                 try:
-                    polished = self.refine_audio(pcm_16k)
+                    if want_joint_canary_ast:
+                        polished, precomputed_ast, precomputed_tgt = self._refine_and_optional_canary_ast(
+                            pcm_16k,
+                            want_ast=True,
+                        )
+                    else:
+                        polished = self.refine_audio(pcm_16k)
                 except Exception as ref_exc:
                     logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, ref_exc)
                     if self.on_telemetry is not None:
@@ -832,7 +1244,17 @@ class TranscriptRefiner:
                 if tr_source_text and self.dual_subtitles_enabled and self.on_translated is not None:
                     mode = (self.dual_translator or "auto").strip().lower()
                     handled_ast = False
-                    if mode in ("auto", "canary_ast") and self._can_try_canary_ast(
+                    if precomputed_ast and precomputed_tgt:
+                        if (
+                            not self._stop_evt.is_set()
+                            and not cancel_evt.is_set()
+                            and job_epoch == self.current_epoch()
+                        ):
+                            self._mark_translated_source(entry_idx, tr_source_text)
+                            self._record_tr_context(tr_source_text)
+                            self._emit_translated(entry_idx, precomputed_ast, precomputed_tgt, job_epoch)
+                            handled_ast = True
+                    elif mode in ("auto", "canary_ast") and self._can_try_canary_ast(
                         pcm_16k, hint_text=tr_source_text
                     ):
                         try:
@@ -844,6 +1266,8 @@ class TranscriptRefiner:
                                 and not cancel_evt.is_set()
                                 and job_epoch == self.current_epoch()
                             ):
+                                self._mark_translated_source(entry_idx, tr_source_text)
+                                self._record_tr_context(tr_source_text)
                                 self._emit_translated(entry_idx, ast_out, tgt_code, job_epoch)
                                 handled_ast = True
                         except Exception as tr_exc:

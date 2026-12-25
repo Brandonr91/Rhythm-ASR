@@ -171,6 +171,9 @@ class OverlayConfig:
     target_language: str = "en"       # target ISO code from VALID_TARGET_LANGUAGES
     dual_translator: str = "auto"     # auto | canary_ast | local_llm
     dual_log_translations: bool = True  # append [LANG: translation] to TranscriptLogger entries
+    dual_flush_gap_s: float = 1.15    # 0.50..3.00 s pause-gated utterance boundary emission when dual subtitles active
+    dual_context_lines: int = 2       # 0..4 rolling read-only prior utterances for LLM subtitle coherence
+    dual_vocab_hints_enabled: bool = True  # preserve matched domain vocab-pack spellings during translation
 
     # Engine & audio
     ui_theme: str = "Dark"            # Dark | OLED | Light (iOS 27.3 stylized menu)
@@ -506,6 +509,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("recap_window_min", 1, 30, 5),
             ("keyword_watch_cooldown_s", 5, 300, 30),
             ("speaker_collar_ms", 0, 400, 120),
+            ("dual_context_lines", 0, 4, 2),
         ):
             if key in filtered:
                 val = filtered[key]
@@ -526,6 +530,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("speaker_ambiguity_margin", 0.0, 0.25, 0.035),
             ("speaker_enroll_min_quality", 0.20, 0.95, 0.52),
             ("speaker_min_turn_s", 0.20, 2.00, 0.45),
+            ("dual_flush_gap_s", 0.50, 3.00, 1.15),
         ):
             if fkey in filtered:
                 fval = filtered[fkey]
@@ -540,6 +545,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         for bkey, bdef in (
             ("speaker_asnorm_enabled", False),
             ("speaker_strict_cuda", True),
+            ("dual_vocab_hints_enabled", True),
         ):
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef

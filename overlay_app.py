@@ -2040,6 +2040,7 @@ class OverlayApp(QObject):
             dual_subtitles_enabled=self.cfg.dual_subtitles_enabled,
             target_language=self.cfg.target_language,
             dual_translator=self.cfg.dual_translator,
+            dual_context_lines=self.cfg.dual_context_lines,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
             on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             llm_translate_fn=self._translate_via_llm,
@@ -3036,6 +3037,7 @@ class OverlayApp(QObject):
             dual_subtitles_enabled=cfg.dual_subtitles_enabled,
             target_language=cfg.target_language,
             dual_translator=cfg.dual_translator,
+            dual_context_lines=cfg.dual_context_lines,
         )
 
         # Unload speaker model if disabled, model changed, or provider changed
@@ -3145,6 +3147,7 @@ class OverlayApp(QObject):
             dual_subtitles_enabled=bool(self.cfg.dual_subtitles_enabled),
             target_language=self.cfg.target_language,
             dual_translator=self.cfg.dual_translator,
+            dual_context_lines=int(self.cfg.dual_context_lines),
         )
         self._sync_keyword_watch()
         self.overlay.apply_config()
@@ -3187,8 +3190,23 @@ class OverlayApp(QObject):
         src_lang: str,
         tgt_lang: str,
         cancel_evt: threading.Event | None = None,
+        *,
+        context_lines: tuple[str, ...] = (),
     ) -> str:
         cfg_snap = self.bridge_adapter.get_config()
+        vram_mb = self.bridge_adapter.get_vram_mb()
+        # Adaptive VRAM coexistence: release Ollama VRAM immediately if Canary-1B (~12.8 GB) is
+        # active on CUDA or total GPU VRAM < 11.5 GB; use short 45s lease otherwise.
+        heavy_canary = (
+            cfg_snap.provider == "cuda"
+            and cfg_snap.refiner_enabled
+            and cfg_snap.refiner_model == "canary-1b"
+        )
+        keep_alive: int | str = 0 if (heavy_canary or (0 < vram_mb < 11500)) else "45s"
+        vocab_terms: tuple[str, ...] = ()
+        if cfg_snap.dual_vocab_hints_enabled:
+            rules = self.buffer._get_vocab(cfg_snap)
+            vocab_terms = rules.extract_canonical_terms(text, max_terms=8)
         return translate_utterance_llm(
             text,
             source_lang=src_lang,
@@ -3197,8 +3215,11 @@ class OverlayApp(QObject):
             model=cfg_snap.summary_model,
             base_url=cfg_snap.summary_base_url,
             api_key_env=cfg_snap.summary_api_key_env,
-            keep_alive="5m",
+            keep_alive=keep_alive,
             timeout=12.0,
+            num_ctx=1024,
+            context_lines=context_lines,
+            vocab_terms=vocab_terms,
             cancel_evt=cancel_evt,
         )
 
@@ -3232,7 +3253,10 @@ class OverlayApp(QObject):
                     raw_s=float(audio.size) / float(SAMPLE_RATE),
                     pass1_text=p1_text,
                 )
-                if not submitted and need_dual and p1_text:
+                if submitted and need_dual and p1_text and len(p1_text.split()) >= 3:
+                    # Overlap LLM draft translation with Pass 2 ONNX when translator queue is idle
+                    self.refiner.submit_draft_translation(entry_idx, p1_text)
+                elif not submitted and need_dual and p1_text:
                     self.refiner.submit_text_translation(entry_idx, p1_text)
             elif need_dual and p1_text:
                 self.refiner.submit_text_translation(entry_idx, p1_text)
