@@ -87,6 +87,8 @@ function NumericConfigInput({
   min,
   max,
   fallback,
+  step = 1,
+  decimals = 0,
   width = 80,
   disabled = false,
   onCommit,
@@ -97,21 +99,30 @@ function NumericConfigInput({
   min: number;
   max: number;
   fallback: number;
+  step?: number;
+  decimals?: number;
   width?: number;
   disabled?: boolean;
   onCommit: (next: number) => void;
 }): React.ReactElement {
-  const [draft, setDraft] = useState(String(value));
+  const formatVal = (v: number): string =>
+    decimals > 0 ? Number(v).toFixed(decimals) : String(Math.round(v));
+
+  const [draft, setDraft] = useState(() => formatVal(value));
 
   useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
+    setDraft(formatVal(value));
+  }, [value, decimals]);
 
   const commit = () => {
     const parsed = Number(draft);
-    const clamped = Math.max(min, Math.min(max, Number.isFinite(parsed) && draft.trim() !== "" ? Math.round(parsed) : fallback));
-    setDraft(String(clamped));
-    if (clamped !== value) {
+    const valid = Number.isFinite(parsed) && draft.trim() !== "";
+    const rawVal = valid ? parsed : fallback;
+    const bounded = Math.max(min, Math.min(max, rawVal));
+    const clamped =
+      decimals > 0 ? Number(bounded.toFixed(decimals)) : Math.round(bounded);
+    setDraft(formatVal(clamped));
+    if (Math.abs(clamped - value) > 1e-9) {
       onCommit(clamped);
     }
   };
@@ -124,6 +135,7 @@ function NumericConfigInput({
       type="number"
       min={min}
       max={max}
+      step={step}
       style={{ width }}
       disabled={disabled}
       value={draft}
@@ -754,6 +766,85 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <details className="adv-disclosure">
+          <summary className="adv-disclosure-summary">
+            <span>Advanced Pass 2 safety guards</span>
+            <span className="adv-disclosure-badge tabular">
+              {config.refiner_timeout_s.toFixed(1)}s timeout ·{" "}
+              {config.refiner_min_word_retention.toFixed(2)} retention
+            </span>
+          </summary>
+          <div className="adv-disclosure-body">
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-refiner-timeout">
+                  Pass 2 timeout ceiling (1.0 to 20.0 s)
+                </label>
+                <span className="setting-sub">
+                  Cooperative latency budget before falling back cleanly to Pass 1 text
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="set-refiner-timeout"
+                  ariaLabel="Pass 2 timeout ceiling seconds"
+                  value={config.refiner_timeout_s}
+                  min={1.0}
+                  max={20.0}
+                  fallback={6.0}
+                  step={0.5}
+                  decimals={1}
+                  width={88}
+                  disabled={!config.refiner_enabled}
+                  onCommit={(n) => onPatchConfig({ refiner_timeout_s: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-refiner-retention">
+                  Minimum Pass 1 word retention (0.00 to 0.85)
+                </label>
+                <span className="setting-sub">
+                  Diff-guard floor preventing Pass 2 over-rewriting or truncating spoken content
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="set-refiner-retention"
+                  ariaLabel="Minimum Pass 1 word retention ratio"
+                  value={config.refiner_min_word_retention}
+                  min={0.0}
+                  max={0.85}
+                  fallback={0.4}
+                  step={0.05}
+                  decimals={2}
+                  width={88}
+                  disabled={!config.refiner_enabled}
+                  onCommit={(n) => onPatchConfig({ refiner_min_word_retention: n })}
+                />
+              </div>
+            </div>
+
+            <div className="adv-disclosure-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={!config.refiner_enabled}
+                onClick={() =>
+                  onPatchConfig({
+                    refiner_timeout_s: 6.0,
+                    refiner_min_word_retention: 0.4,
+                  })
+                }
+              >
+                Reset to calibrated defaults
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
       ) : null}
 
@@ -878,6 +969,108 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <details className="adv-disclosure">
+          <summary className="adv-disclosure-summary">
+            <span>Advanced dual-subtitle timing and context</span>
+            <span className="adv-disclosure-badge tabular">
+              {config.dual_flush_gap_s.toFixed(2)}s gap · {config.dual_context_lines} ctx ·{" "}
+              {config.dual_vocab_hints_enabled ? "Vocab locks ON" : "Vocab locks OFF"}
+            </span>
+          </summary>
+          <div className="adv-disclosure-body">
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-dual-flush-gap">
+                  Utterance pause flush gap (0.50 to 3.00 s)
+                </label>
+                <span className="setting-sub">
+                  Pause duration that emits an utterance for translation without slicing clauses
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="set-dual-flush-gap"
+                  ariaLabel="Dual subtitle utterance flush gap seconds"
+                  value={config.dual_flush_gap_s}
+                  min={0.5}
+                  max={3.0}
+                  fallback={1.15}
+                  step={0.05}
+                  decimals={2}
+                  width={88}
+                  disabled={!config.dual_subtitles_enabled}
+                  onCommit={(n) => onPatchConfig({ dual_flush_gap_s: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-dual-context-lines">
+                  Rolling LLM context utterances (0 to 4)
+                </label>
+                <span className="setting-sub">
+                  Read-only prior turns supplied to Local LLM subtitle translator for coherence
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="set-dual-context-lines"
+                  ariaLabel="Rolling LLM context utterances"
+                  value={config.dual_context_lines}
+                  min={0}
+                  max={4}
+                  fallback={2}
+                  width={88}
+                  disabled={!config.dual_subtitles_enabled}
+                  onCommit={(n) => onPatchConfig({ dual_context_lines: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Preserve vocab-pack canonical spellings</span>
+                <span className="setting-sub">
+                  Passes matched .vocab domain terms as spelling hints during subtitle translation
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Preserve vocab-pack canonical spellings in subtitles"
+                aria-checked={config.dual_vocab_hints_enabled}
+                disabled={!config.dual_subtitles_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    dual_vocab_hints_enabled: !config.dual_vocab_hints_enabled,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="adv-disclosure-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={!config.dual_subtitles_enabled}
+                onClick={() =>
+                  onPatchConfig({
+                    dual_flush_gap_s: 1.15,
+                    dual_context_lines: 2,
+                    dual_vocab_hints_enabled: true,
+                  })
+                }
+              >
+                Reset to calibrated defaults
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
       ) : null}
 
@@ -1144,6 +1337,189 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <details className="adv-disclosure">
+          <summary className="adv-disclosure-summary">
+            <span>Advanced diarization and calibration</span>
+            <span className="adv-disclosure-badge tabular">
+              {config.speaker_asnorm_enabled ? "AS-Norm ON" : "AS-Norm OFF"} ·{" "}
+              {config.speaker_collar_ms}ms collar · {config.speaker_min_turn_s.toFixed(2)}s turn
+            </span>
+          </summary>
+          <div className="adv-disclosure-body">
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Adaptive Score Normalization (AS-Norm)</span>
+                <span className="setting-sub">
+                  Top-K imposter cohort calibration across mixed mics and X Spaces codecs when
+                  local cohort is present
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable Adaptive Score Normalization"
+                aria-checked={config.speaker_asnorm_enabled}
+                disabled={!config.speaker_id_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    speaker_asnorm_enabled: !config.speaker_asnorm_enabled,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="sp-ambig-margin">
+                  Top-1 / Top-2 ambiguity margin (0.000 to 0.250)
+                </label>
+                <span className="setting-sub">
+                  Holds centroid updates when two speakers score within this similarity margin
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="sp-ambig-margin"
+                  ariaLabel="Speaker ambiguity margin"
+                  value={config.speaker_ambiguity_margin}
+                  min={0.0}
+                  max={0.25}
+                  fallback={0.035}
+                  step={0.005}
+                  decimals={3}
+                  width={92}
+                  disabled={!config.speaker_id_enabled}
+                  onCommit={(n) => onPatchConfig({ speaker_ambiguity_margin: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="sp-enroll-qual">
+                  Minimum enrollment quality (0.20 to 0.95)
+                </label>
+                <span className="setting-sub">
+                  SNR and cleanliness floor required before updating speaker voiceprint centroids
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="sp-enroll-qual"
+                  ariaLabel="Speaker enrollment minimum quality"
+                  value={config.speaker_enroll_min_quality}
+                  min={0.2}
+                  max={0.95}
+                  fallback={0.52}
+                  step={0.02}
+                  decimals={2}
+                  width={92}
+                  disabled={!config.speaker_id_enabled}
+                  onCommit={(n) => onPatchConfig({ speaker_enroll_min_quality: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="sp-collar-ms">
+                  Segmentation collar smoothing (0 to 400 ms)
+                </label>
+                <span className="setting-sub">
+                  Temporal collar smoothing applied to pyannote speaker masks to reduce micro-splits
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="sp-collar-ms"
+                  ariaLabel="Speaker segmentation collar milliseconds"
+                  value={config.speaker_collar_ms}
+                  min={0}
+                  max={400}
+                  fallback={120}
+                  step={10}
+                  width={92}
+                  disabled={!config.speaker_id_enabled}
+                  onCommit={(n) => onPatchConfig({ speaker_collar_ms: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="sp-min-turn-s">
+                  Minimum turn switch duration (0.20 to 2.00 s)
+                </label>
+                <span className="setting-sub">
+                  Contiguous clean speech required before committing a live speaker switch
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="sp-min-turn-s"
+                  ariaLabel="Minimum speaker turn duration seconds"
+                  value={config.speaker_min_turn_s}
+                  min={0.2}
+                  max={2.0}
+                  fallback={0.45}
+                  step={0.05}
+                  decimals={2}
+                  width={92}
+                  disabled={!config.speaker_id_enabled}
+                  onCommit={(n) => onPatchConfig({ speaker_min_turn_s: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Strict CUDA fail-closed guard</span>
+                <span className="setting-sub">
+                  Prevents silent CPU speaker-model fallback when engine provider is set to CUDA
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable strict CUDA fail-closed speaker guard"
+                aria-checked={config.speaker_strict_cuda}
+                disabled={!config.speaker_id_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    speaker_strict_cuda: !config.speaker_strict_cuda,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="adv-disclosure-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={!config.speaker_id_enabled}
+                onClick={() =>
+                  onPatchConfig({
+                    speaker_asnorm_enabled: true,
+                    speaker_ambiguity_margin: 0.035,
+                    speaker_enroll_min_quality: 0.52,
+                    speaker_collar_ms: 120,
+                    speaker_min_turn_s: 0.45,
+                    speaker_strict_cuda: true,
+                  })
+                }
+              >
+                Reset to calibrated defaults
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
       ) : null}
 

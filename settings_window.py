@@ -1920,6 +1920,41 @@ class SettingsWindow(QWidget):
             subtitle="Refines finished sentences right on screen",
         )
 
+        self.adv_refiner_disc = IOSDisclosureSection(
+            "Advanced Pass 2 Safety Guards",
+            "6.0s timeout · 0.40 retention",
+            stacked_summary=True,
+        )
+        adv_ref_card = IOSCard()
+        self.refiner_timeout_spin = QDoubleSpinBox()
+        self.refiner_timeout_spin.setRange(1.0, 20.0)
+        self.refiner_timeout_spin.setSingleStep(0.5)
+        self.refiner_timeout_spin.setDecimals(1)
+        self.refiner_timeout_spin.setSuffix(" s")
+        self.refiner_timeout_spin.valueChanged.connect(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "Pass 2 Timeout Ceiling",
+            self.refiner_timeout_spin,
+            subtitle="Soft latency budget before falling back cleanly to Pass 1",
+        )
+        self.refiner_retention_spin = QDoubleSpinBox()
+        self.refiner_retention_spin.setRange(0.00, 0.85)
+        self.refiner_retention_spin.setSingleStep(0.05)
+        self.refiner_retention_spin.setDecimals(2)
+        self.refiner_retention_spin.valueChanged.connect(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "Min Pass 1 Word Retention",
+            self.refiner_retention_spin,
+            subtitle="Diff-guard floor preventing Pass 2 over-rewrites or truncations",
+        )
+        self.btn_reset_ref_adv = QPushButton("Reset to Calibrated Defaults")
+        self.btn_reset_ref_adv.setObjectName("compactPillBtn")
+        self.btn_reset_ref_adv.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_ref_adv.clicked.connect(self._reset_advanced_refiner_defaults)
+        adv_ref_card.add_row("Safety Guard Defaults", self.btn_reset_ref_adv)
+        self.adv_refiner_disc.body_lay.addWidget(adv_ref_card)
+        mod_card.add_widget_row(self.adv_refiner_disc, pad_x=0, pad_y=0)
+
         self.src_lang_combo = QComboBox()
         for code, name in SOURCE_LANGUAGES:
             self.src_lang_combo.addItem(f"{name} ({code})", code)
@@ -1966,6 +2001,46 @@ class SettingsWindow(QWidget):
             self.dual_log_switch,
             subtitle="Appends [LANG: translation] to saved transcript turns",
         )
+
+        self.adv_dual_disc = IOSDisclosureSection(
+            "Advanced Dual-Subtitle Timing & Context",
+            "1.15s gap · 2 ctx · Vocab locks ON",
+            stacked_summary=True,
+        )
+        adv_dual_card = IOSCard()
+        self.dual_flush_gap_spin = QDoubleSpinBox()
+        self.dual_flush_gap_spin.setRange(0.50, 3.00)
+        self.dual_flush_gap_spin.setSingleStep(0.05)
+        self.dual_flush_gap_spin.setDecimals(2)
+        self.dual_flush_gap_spin.setSuffix(" s")
+        self.dual_flush_gap_spin.valueChanged.connect(self._on_captions_changed)
+        adv_dual_card.add_row(
+            "Utterance Pause Flush Gap",
+            self.dual_flush_gap_spin,
+            subtitle="Pause duration emitting utterance boundaries for translation",
+        )
+        self.dual_context_spin = QSpinBox()
+        self.dual_context_spin.setRange(0, 4)
+        self.dual_context_spin.setSuffix(" lines")
+        self.dual_context_spin.valueChanged.connect(self._on_captions_changed)
+        adv_dual_card.add_row(
+            "Rolling LLM Context Lines",
+            self.dual_context_spin,
+            subtitle="Read-only prior utterances supplied for LLM subtitle coherence",
+        )
+        self.dual_vocab_hints_switch = self._new_switch(self._on_captions_changed)
+        adv_dual_card.add_row(
+            "Preserve Vocab-Pack Spellings",
+            self.dual_vocab_hints_switch,
+            subtitle="Passes matched .vocab canonical terms during subtitle translation",
+        )
+        self.btn_reset_dual_adv = QPushButton("Reset to Calibrated Defaults")
+        self.btn_reset_dual_adv.setObjectName("compactPillBtn")
+        self.btn_reset_dual_adv.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_dual_adv.clicked.connect(self._reset_advanced_dual_defaults)
+        adv_dual_card.add_row("Subtitle Tuning Defaults", self.btn_reset_dual_adv)
+        self.adv_dual_disc.body_lay.addWidget(adv_dual_card)
+        mod_card.add_widget_row(self.adv_dual_disc, pad_x=0, pad_y=0)
         col.addWidget(mod_card)
 
         # TEXT FORMATTING
@@ -2434,6 +2509,73 @@ class SettingsWindow(QWidget):
         sm_lay.addWidget(self.sp_max_spin)
         sm_lay.addWidget(btn_reset_sp)
         sp_card.add_row("Max Speakers", sp_max_wrap)
+
+        self.adv_speaker_disc = IOSDisclosureSection(
+            "Advanced Diarization & Calibration",
+            "AS-Norm ON · 120ms collar · 0.45s turn",
+            stacked_summary=True,
+        )
+        adv_sp_card = IOSCard()
+        self.sp_asnorm_switch = self._new_switch(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Adaptive Score Normalization (AS-Norm)",
+            self.sp_asnorm_switch,
+            subtitle="Top-K cohort calibration across mixed mics when local cohort exists",
+        )
+        self.sp_ambig_spin = QDoubleSpinBox()
+        self.sp_ambig_spin.setRange(0.000, 0.250)
+        self.sp_ambig_spin.setSingleStep(0.005)
+        self.sp_ambig_spin.setDecimals(3)
+        self.sp_ambig_spin.valueChanged.connect(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Top-1 / Top-2 Ambiguity Margin",
+            self.sp_ambig_spin,
+            subtitle="Holds centroid updates when two speakers score nearly equal",
+        )
+        self.sp_enroll_qual_spin = QDoubleSpinBox()
+        self.sp_enroll_qual_spin.setRange(0.20, 0.95)
+        self.sp_enroll_qual_spin.setSingleStep(0.02)
+        self.sp_enroll_qual_spin.setDecimals(2)
+        self.sp_enroll_qual_spin.valueChanged.connect(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Min Enrollment Quality",
+            self.sp_enroll_qual_spin,
+            subtitle="SNR cleanliness floor required before updating speaker centroids",
+        )
+        self.sp_collar_spin = QSpinBox()
+        self.sp_collar_spin.setRange(0, 400)
+        self.sp_collar_spin.setSingleStep(10)
+        self.sp_collar_spin.setSuffix(" ms")
+        self.sp_collar_spin.valueChanged.connect(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Segmentation Collar Smoothing",
+            self.sp_collar_spin,
+            subtitle="Temporal collar smoothing across pyannote speaker masks",
+        )
+        self.sp_min_turn_spin = QDoubleSpinBox()
+        self.sp_min_turn_spin.setRange(0.20, 2.00)
+        self.sp_min_turn_spin.setSingleStep(0.05)
+        self.sp_min_turn_spin.setDecimals(2)
+        self.sp_min_turn_spin.setSuffix(" s")
+        self.sp_min_turn_spin.valueChanged.connect(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Min Turn Switch Duration",
+            self.sp_min_turn_spin,
+            subtitle="Contiguous clean speech required before committing a speaker switch",
+        )
+        self.sp_strict_cuda_switch = self._new_switch(self._on_speaker_changed)
+        adv_sp_card.add_row(
+            "Strict CUDA Fail-Closed Guard",
+            self.sp_strict_cuda_switch,
+            subtitle="Prevents silent CPU speaker fallback when provider is CUDA",
+        )
+        self.btn_reset_sp_adv = QPushButton("Reset to Calibrated Defaults")
+        self.btn_reset_sp_adv.setObjectName("compactPillBtn")
+        self.btn_reset_sp_adv.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_sp_adv.clicked.connect(self._reset_advanced_speaker_defaults)
+        adv_sp_card.add_row("Diarization Defaults", self.btn_reset_sp_adv)
+        self.adv_speaker_disc.body_lay.addWidget(adv_sp_card)
+        sp_card.add_widget_row(self.adv_speaker_disc, pad_x=0, pad_y=0)
 
         self.sp_detect_disc.body_lay.addWidget(sp_card)
         sp_outer_card.add_widget_row(self.sp_detect_disc, pad_x=0, pad_y=0)
@@ -3287,9 +3429,21 @@ class SettingsWindow(QWidget):
         if idx_dt >= 0:
             self.dual_trans_combo.setCurrentIndex(idx_dt)
         self.dual_log_switch.set_checked_instant(bool(cfg.dual_log_translations))
-        self.tgt_lang_combo.setEnabled(bool(cfg.dual_subtitles_enabled))
-        self.dual_trans_combo.setEnabled(bool(cfg.dual_subtitles_enabled))
-        self.dual_log_switch.setEnabled(bool(cfg.dual_subtitles_enabled))
+        self.dual_flush_gap_spin.setValue(float(cfg.dual_flush_gap_s))
+        self.dual_context_spin.setValue(int(cfg.dual_context_lines))
+        self.dual_vocab_hints_switch.set_checked_instant(bool(cfg.dual_vocab_hints_enabled))
+        dual_on = bool(cfg.dual_subtitles_enabled)
+        self.tgt_lang_combo.setEnabled(dual_on)
+        self.dual_trans_combo.setEnabled(dual_on)
+        self.dual_log_switch.setEnabled(dual_on)
+        self.dual_flush_gap_spin.setEnabled(dual_on)
+        self.dual_context_spin.setEnabled(dual_on)
+        self.dual_vocab_hints_switch.setEnabled(dual_on)
+        self.btn_reset_dual_adv.setEnabled(dual_on)
+        self.adv_dual_disc.set_summary(
+            f"{float(cfg.dual_flush_gap_s):.2f}s gap · {int(cfg.dual_context_lines)} ctx · "
+            f"{'Vocab locks ON' if cfg.dual_vocab_hints_enabled else 'Vocab locks OFF'}"
+        )
         self._sync_dual_trans_subtitle(cfg)
         if self.refiner_sub_lbl is not None:
             m_lbl = {
@@ -3307,6 +3461,16 @@ class SettingsWindow(QWidget):
             }.get(cfg.refiner_precision, cfg.refiner_precision.upper())
             self.refiner_sub_lbl.setText(f"{m_lbl} · {p_lbl}")
         self.overlay_polish_switch.set_checked_instant(bool(cfg.overlay_polish_enabled))
+        self.refiner_timeout_spin.setValue(float(cfg.refiner_timeout_s))
+        self.refiner_retention_spin.setValue(float(cfg.refiner_min_word_retention))
+        ref_on = bool(cfg.refiner_enabled)
+        self.overlay_polish_switch.setEnabled(ref_on)
+        self.refiner_timeout_spin.setEnabled(ref_on)
+        self.refiner_retention_spin.setEnabled(ref_on)
+        self.btn_reset_ref_adv.setEnabled(ref_on)
+        self.adv_refiner_disc.set_summary(
+            f"{float(cfg.refiner_timeout_s):.1f}s timeout · {float(cfg.refiner_min_word_retention):.2f} retention"
+        )
 
         idx_fl = self.flow_combo.findData(cfg.flow_mode)
         if idx_fl >= 0:
@@ -3333,9 +3497,36 @@ class SettingsWindow(QWidget):
         self.sp_thresh_slider.setValue(t_val)
         self.sp_thresh_lbl.setText(f"{t_val / 100:.2f}")
         self.sp_max_spin.setValue(int(cfg.speaker_max_count))
+        self.sp_asnorm_switch.set_checked_instant(bool(cfg.speaker_asnorm_enabled))
+        self.sp_ambig_spin.setValue(float(cfg.speaker_ambiguity_margin))
+        self.sp_enroll_qual_spin.setValue(float(cfg.speaker_enroll_min_quality))
+        self.sp_collar_spin.setValue(int(cfg.speaker_collar_ms))
+        self.sp_min_turn_spin.setValue(float(cfg.speaker_min_turn_s))
+        self.sp_strict_cuda_switch.set_checked_instant(bool(cfg.speaker_strict_cuda))
+        sp_on = bool(cfg.speaker_id_enabled)
+        for sp_w in (
+            self.sp_model_combo,
+            self.sp_vad_btn,
+            self.sp_overlay_btn,
+            self.sp_colors_btn,
+            self.sp_thresh_slider,
+            self.sp_max_spin,
+            self.sp_asnorm_switch,
+            self.sp_ambig_spin,
+            self.sp_enroll_qual_spin,
+            self.sp_collar_spin,
+            self.sp_min_turn_spin,
+            self.sp_strict_cuda_switch,
+            self.btn_reset_sp_adv,
+        ):
+            sp_w.setEnabled(sp_on)
         sp_tag = SpeakerDiarizer.short_model_tag(cfg.speaker_model)
-        sp_state_txt = f"{sp_tag} · Match {t_val / 100:.2f} · Max {int(cfg.speaker_max_count)}" if cfg.speaker_id_enabled else "Disabled"
+        sp_state_txt = f"{sp_tag} · Match {t_val / 100:.2f} · Max {int(cfg.speaker_max_count)}" if sp_on else "Disabled"
         self.sp_detect_disc.set_summary(sp_state_txt)
+        self.adv_speaker_disc.set_summary(
+            f"{'AS-Norm ON' if cfg.speaker_asnorm_enabled else 'AS-Norm OFF'} · "
+            f"{int(cfg.speaker_collar_ms)}ms collar · {float(cfg.speaker_min_turn_s):.2f}s turn"
+        )
         if self.vocab_edit.toPlainText() != cfg.custom_vocab:
             self.vocab_edit.setPlainText(cfg.custom_vocab)
         self._sync_vocab_pack_pills()
@@ -3513,14 +3704,34 @@ class SettingsWindow(QWidget):
         cfg = self.ctrl.cfg
         cfg.refiner_enabled = self.refiner_switch.isChecked()
         cfg.overlay_polish_enabled = self.overlay_polish_switch.isChecked()
+        cfg.refiner_timeout_s = round(float(self.refiner_timeout_spin.value()), 1)
+        cfg.refiner_min_word_retention = round(float(self.refiner_retention_spin.value()), 2)
+        self.overlay_polish_switch.setEnabled(cfg.refiner_enabled)
+        self.refiner_timeout_spin.setEnabled(cfg.refiner_enabled)
+        self.refiner_retention_spin.setEnabled(cfg.refiner_enabled)
+        self.btn_reset_ref_adv.setEnabled(cfg.refiner_enabled)
+        self.adv_refiner_disc.set_summary(
+            f"{cfg.refiner_timeout_s:.1f}s timeout · {cfg.refiner_min_word_retention:.2f} retention"
+        )
         cfg.source_language = str(self.src_lang_combo.currentData() or "en")
         cfg.dual_subtitles_enabled = self.dual_sub_switch.isChecked()
         cfg.target_language = str(self.tgt_lang_combo.currentData() or "en")
         cfg.dual_translator = str(self.dual_trans_combo.currentData() or "auto")
         cfg.dual_log_translations = self.dual_log_switch.isChecked()
+        cfg.dual_flush_gap_s = round(float(self.dual_flush_gap_spin.value()), 2)
+        cfg.dual_context_lines = int(self.dual_context_spin.value())
+        cfg.dual_vocab_hints_enabled = self.dual_vocab_hints_switch.isChecked()
         self.tgt_lang_combo.setEnabled(cfg.dual_subtitles_enabled)
         self.dual_trans_combo.setEnabled(cfg.dual_subtitles_enabled)
         self.dual_log_switch.setEnabled(cfg.dual_subtitles_enabled)
+        self.dual_flush_gap_spin.setEnabled(cfg.dual_subtitles_enabled)
+        self.dual_context_spin.setEnabled(cfg.dual_subtitles_enabled)
+        self.dual_vocab_hints_switch.setEnabled(cfg.dual_subtitles_enabled)
+        self.btn_reset_dual_adv.setEnabled(cfg.dual_subtitles_enabled)
+        self.adv_dual_disc.set_summary(
+            f"{cfg.dual_flush_gap_s:.2f}s gap · {cfg.dual_context_lines} ctx · "
+            f"{'Vocab locks ON' if cfg.dual_vocab_hints_enabled else 'Vocab locks OFF'}"
+        )
         self._sync_dual_trans_subtitle(cfg)
         if not cfg.refiner_enabled:
             self.ctrl.refiner.unload()
@@ -3740,17 +3951,88 @@ class SettingsWindow(QWidget):
         cfg.speaker_threshold = self.sp_thresh_slider.value() / 100.0
         self.sp_thresh_lbl.setText(f"{cfg.speaker_threshold:.2f}")
         cfg.speaker_max_count = self.sp_max_spin.value()
+        cfg.speaker_asnorm_enabled = self.sp_asnorm_switch.isChecked()
+        cfg.speaker_ambiguity_margin = round(float(self.sp_ambig_spin.value()), 3)
+        cfg.speaker_enroll_min_quality = round(float(self.sp_enroll_qual_spin.value()), 2)
+        cfg.speaker_collar_ms = int(self.sp_collar_spin.value())
+        cfg.speaker_min_turn_s = round(float(self.sp_min_turn_spin.value()), 2)
+        cfg.speaker_strict_cuda = self.sp_strict_cuda_switch.isChecked()
+        for sp_w in (
+            self.sp_model_combo,
+            self.sp_vad_btn,
+            self.sp_overlay_btn,
+            self.sp_colors_btn,
+            self.sp_thresh_slider,
+            self.sp_max_spin,
+            self.sp_asnorm_switch,
+            self.sp_ambig_spin,
+            self.sp_enroll_qual_spin,
+            self.sp_collar_spin,
+            self.sp_min_turn_spin,
+            self.sp_strict_cuda_switch,
+            self.btn_reset_sp_adv,
+        ):
+            sp_w.setEnabled(cfg.speaker_id_enabled)
         sp_tag = SpeakerDiarizer.short_model_tag(cfg.speaker_model)
         sp_state_txt = f"{sp_tag} · Match {cfg.speaker_threshold:.2f} · Max {int(cfg.speaker_max_count)}" if cfg.speaker_id_enabled else "Disabled"
         self.sp_detect_disc.set_summary(sp_state_txt)
+        self.adv_speaker_disc.set_summary(
+            f"{'AS-Norm ON' if cfg.speaker_asnorm_enabled else 'AS-Norm OFF'} · "
+            f"{cfg.speaker_collar_ms}ms collar · {cfg.speaker_min_turn_s:.2f}s turn"
+        )
         self.ctrl.diarizer.configure(
             cfg.speaker_threshold,
             cfg.speaker_max_count,
             model_choice=cfg.speaker_model,
             provider=cfg.provider,
             use_vad=cfg.speaker_use_vad,
+            collar_ms=cfg.speaker_collar_ms,
+            min_turn_s=cfg.speaker_min_turn_s,
+            ambiguity_margin=cfg.speaker_ambiguity_margin,
+            enroll_min_quality=cfg.speaker_enroll_min_quality,
+            asnorm_enabled=cfg.speaker_asnorm_enabled,
+            strict_cuda=cfg.speaker_strict_cuda,
         )
         self.ctrl.apply_overlay_settings()
+
+    def _reset_advanced_refiner_defaults(self) -> None:
+        cfg = self.ctrl.cfg
+        cfg.refiner_timeout_s = 6.0
+        cfg.refiner_min_word_retention = 0.40
+        self.ctrl.apply_overlay_settings()
+        self.refresh()
+
+    def _reset_advanced_dual_defaults(self) -> None:
+        cfg = self.ctrl.cfg
+        cfg.dual_flush_gap_s = 1.15
+        cfg.dual_context_lines = 2
+        cfg.dual_vocab_hints_enabled = True
+        self.ctrl.apply_overlay_settings()
+        self.refresh()
+
+    def _reset_advanced_speaker_defaults(self) -> None:
+        cfg = self.ctrl.cfg
+        cfg.speaker_asnorm_enabled = True
+        cfg.speaker_ambiguity_margin = 0.035
+        cfg.speaker_enroll_min_quality = 0.52
+        cfg.speaker_collar_ms = 120
+        cfg.speaker_min_turn_s = 0.45
+        cfg.speaker_strict_cuda = True
+        self.ctrl.diarizer.configure(
+            cfg.speaker_threshold,
+            cfg.speaker_max_count,
+            model_choice=cfg.speaker_model,
+            provider=cfg.provider,
+            use_vad=cfg.speaker_use_vad,
+            collar_ms=cfg.speaker_collar_ms,
+            min_turn_s=cfg.speaker_min_turn_s,
+            ambiguity_margin=cfg.speaker_ambiguity_margin,
+            enroll_min_quality=cfg.speaker_enroll_min_quality,
+            asnorm_enabled=cfg.speaker_asnorm_enabled,
+            strict_cuda=cfg.speaker_strict_cuda,
+        )
+        self.ctrl.apply_overlay_settings()
+        self.refresh()
 
     def _on_audio_changed(self) -> None:
         if self._syncing:

@@ -889,6 +889,44 @@ def _test_web_bridge_v2_wave0() -> None:
                 st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=bad_raw_json)
                 assert st == 400, f"Expected 400 for non-finite JSON {bad_raw_json!r}, got {st}"
 
+            # 5b. Issue #19: 11 advanced ML tuning controls over PATCH /api/config (valid 200 + fail-closed 400 bounds)
+            adv_ok_payload = {
+                "speaker_asnorm_enabled": False,
+                "speaker_ambiguity_margin": 0.08,
+                "speaker_enroll_min_quality": 0.58,
+                "speaker_collar_ms": 220,
+                "speaker_min_turn_s": 0.65,
+                "speaker_strict_cuda": True,
+                "dual_flush_gap_s": 0.90,
+                "dual_context_lines": 3,
+                "dual_vocab_hints_enabled": False,
+                "refiner_timeout_s": 8.5,
+                "refiner_min_word_retention": 0.55,
+            }
+            st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(adv_ok_payload).encode("utf-8"))
+            assert st == 200, f"Expected 200 for valid 11-field ML tuning patch, got {st}"
+            for fk, fv in adv_ok_payload.items():
+                got_v = getattr(adapter.cfg, fk)
+                if isinstance(fv, float):
+                    assert abs(float(got_v) - fv) < 1e-6, f"PATCH /api/config mismatch on {fk}: {got_v} != {fv}"
+                else:
+                    assert got_v == fv, f"PATCH /api/config mismatch on {fk}: {got_v!r} != {fv!r}"
+            for bad_adv_patch in (
+                {"speaker_asnorm_enabled": "yes"},
+                {"speaker_ambiguity_margin": 0.50},
+                {"speaker_enroll_min_quality": 0.05},
+                {"speaker_collar_ms": 999},
+                {"speaker_min_turn_s": 0.05},
+                {"speaker_strict_cuda": 1},
+                {"dual_flush_gap_s": 5.0},
+                {"dual_context_lines": 9},
+                {"dual_vocab_hints_enabled": "false"},
+                {"refiner_timeout_s": 0.2},
+                {"refiner_min_word_retention": 0.95},
+            ):
+                st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(bad_adv_patch).encode("utf-8"))
+                assert st == 400, f"Expected 400 for out-of-bounds ML patch {bad_adv_patch}, got {st}"
+
             # 6. Authenticated GET /api/ollama/models proxy + SSRF/key override guards
             st, _h, _b = _raw_http(port, "GET", "/api/ollama/models?base_url=file:///etc/passwd", headers=auth_hdr)
             assert st == 400
@@ -3193,6 +3231,84 @@ def _test_speaker_confidence_automerge_v2() -> None:
     )
     assert der_exact["der_pct"] == 0.0 and der_exact["hyp_speakers"] == 2
     assert bml._corpus_chrf_pp(["Thousands of years ago"], ["Thousands of years ago"]) == 100.0
+
+    # 7. Issue #19 cross-surface 11-control ML tuning parity, WCAG 2.2 AA contrast, bundle size, and Pass 1 bench units
+    adv_ml_keys = (
+        "speaker_asnorm_enabled",
+        "speaker_ambiguity_margin",
+        "speaker_enroll_min_quality",
+        "speaker_collar_ms",
+        "speaker_min_turn_s",
+        "speaker_strict_cuda",
+        "dual_flush_gap_s",
+        "dual_context_lines",
+        "dual_vocab_hints_enabled",
+        "refiner_timeout_s",
+        "refiner_min_word_retention",
+    )
+    assert st_src.count('className="adv-disclosure"') == 3, "SettingsTab.tsx must expose 3 collapsible adv-disclosure panels"
+    assert st_src.count("Reset to calibrated defaults") == 3, "SettingsTab.tsx must expose 3 calibrated reset buttons"
+    assert "toFixed(decimals)" in st_src, "NumericConfigInput in SettingsTab.tsx must preserve floating-point precision"
+    for k_ml in adv_ml_keys:
+        assert k_ml in st_src, f"SettingsTab.tsx missing advanced ML key {k_ml}"
+        assert k_ml in sw_src, f"settings_window.py missing advanced ML key {k_ml}"
+    for qt_hook in (
+        "self.adv_refiner_disc",
+        "self.adv_dual_disc",
+        "self.adv_speaker_disc",
+        "def _reset_advanced_refiner_defaults",
+        "def _reset_advanced_dual_defaults",
+        "def _reset_advanced_speaker_defaults",
+    ):
+        assert qt_hook in sw_src, f"settings_window.py missing {qt_hook}"
+
+    # Web bundle <= 500 KiB ceiling + WCAG 2.2 AA (>= 4.5:1) contrast across Dark, OLED (#000000), and Light themes
+    dist_total_b = sum(p.stat().st_size for p in (REPO_ROOT / "web" / "dist").rglob("*") if p.is_file())
+    assert dist_total_b <= 500 * 1024, f"web/dist bundle {dist_total_b} B exceeds 500 KiB ceiling"
+    css_src = (REPO_ROOT / "web" / "src" / "styles.css").read_text(encoding="utf-8")
+    assert ".adv-disclosure" in css_src
+
+    def _hex_rgb(h_str: str) -> tuple[float, float, float]:
+        h_clean = h_str.strip().lstrip("#")
+        if len(h_clean) == 3:
+            h_clean = "".join(c * 2 for c in h_clean)
+        return (int(h_clean[0:2], 16) / 255.0, int(h_clean[2:4], 16) / 255.0, int(h_clean[4:6], 16) / 255.0)
+
+    def _rel_lum(rgb: tuple[float, float, float]) -> float:
+        def _lin(v: float) -> float:
+            return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+    def _contrast(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
+        l1, l2 = _rel_lum(c1), _rel_lum(c2)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+    for theme_tag in ("Dark", "OLED", "Light"):
+        m_blk = re.search(rf'\[data-theme="{theme_tag}"\]\s*\{{([^}}]+)\}}', css_src)
+        assert m_blk is not None, f"Missing [data-theme=\"{theme_tag}\"] in styles.css"
+        tv = dict(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);", m_blk.group(1)))
+        if theme_tag == "OLED":
+            assert tv["--bg"].strip() == "#000000"
+        c_card = _hex_rgb(tv["--card"])
+        c_surf = _hex_rgb(tv["--surface-container"])
+        c_inp = _hex_rgb(tv["--input-bg"])
+        c_txt = _hex_rgb(tv["--text"])
+        c_mut = _hex_rgb(tv["--text-muted"])
+        assert _contrast(c_txt, c_surf) >= 4.5, f"{theme_tag} text/surface contrast < 4.5"
+        assert _contrast(c_mut, c_surf) >= 4.5, f"{theme_tag} muted/surface contrast < 4.5"
+        assert _contrast(c_mut, c_card) >= 4.5, f"{theme_tag} muted/card contrast < 4.5"
+        assert _contrast(c_txt, c_inp) >= 4.5, f"{theme_tag} text/input contrast < 4.5"
+
+    # Pure-ONNX Multilingual Pass 1 benchmark unit invariants (LocalAgreement-2 sliding anchor + WER)
+    import bench_multilingual_pass1 as bmp1
+    assert bmp1.normalize_words("Milenios atrás, don't stop!") == ["milenios", "atrás", "don't", "stop"]
+    assert bmp1.levenshtein_distance(["a", "b", "c"], ["a", "x", "c"]) == (1, 3)
+    assert bmp1.SlidingWindowTdtStreamer._anchor_after_committed(["hello", "world"], ["hello", "world", "again"], False) == 2
+    assert bmp1.SlidingWindowTdtStreamer._anchor_after_committed(
+        ["one", "two", "three", "four", "five"],
+        ["three", "four", "five", "six", "seven"],
+        True,
+    ) == 3
 
 
 def stage_5_audit_stamps() -> None:
