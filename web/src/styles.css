@@ -591,6 +591,22 @@ input[type="range"]:disabled {
   flex-wrap: wrap;
 }
 
+.caption-translate-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.caption-lang-select {
+  width: auto;
+  min-width: 118px;
+  max-width: 165px;
+  padding: 6px 9px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
 .caption-stage {
   display: flex;
   flex-direction: column;
@@ -2017,6 +2033,7 @@ input[type="range"]:disabled {
 
   .segmented,
   .workspace-tabs,
+  .caption-translate-group,
   .recap-drawer-actions,
   .log-toolbar,
   .log-search-row,

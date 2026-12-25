@@ -2214,9 +2214,54 @@ def _test_dual_subtitles_v2_1() -> None:
         r_test.on_translated = lambda idx, txt, lg: (got_async.append((idx, txt, lg)), done_evt.set())
         assert r_test.submit_text_translation(7, "Hola mundo") is True
         assert done_evt.wait(timeout=2.0) and got_async == [(7, "LLM(es->fr): Hola mundo", "fr")]
+
+        # Issue #24 regression: dual ON -> dual OFF -> dual ON must NEVER poison _epoch_cancel_evt
+        # or silently drop subsequent translations, and changing target_language must allow re-translating.
+        r_test.configure(dual_subtitles_enabled=False)
+        assert not r_test._epoch_cancel_evt.is_set(), "_stop_tr_worker must never set Pass 2 _epoch_cancel_evt"
+        r_test.configure(dual_subtitles_enabled=True, target_language="ja")
+        done_evt.clear()
+        got_async.clear()
+        # Pre-set cancel_evt must be rejected without poisoning _translated_src_norm
+        stale_ce = threading.Event()
+        stale_ce.set()
+        assert r_test._enqueue_llm_translation(7, "Hola mundo", r_test.current_epoch(), stale_ce) is False
+        assert 7 not in r_test._translated_src_norm
+        assert r_test.submit_text_translation(7, "Hola mundo") is True
+        assert done_evt.wait(timeout=2.0) and got_async == [(7, "LLM(es->ja): Hola mundo", "ja")]
+
+        # Slow unwinding _tr_thread during toggle OFF -> immediate toggle ON must still spawn a fresh worker
+        entered_slow = threading.Event()
+        release_slow = threading.Event()
+        orig_llm_fn = r_test.llm_translate_fn
+        def _slow_then_fast(txt: str, s: str, t: str, ce: threading.Event | None = None) -> str:
+            if txt == "Slow turn":
+                entered_slow.set()
+                release_slow.wait(timeout=2.5)
+                return ""
+            return f"LLM({s}->{t}): {txt}"
+        r_test.llm_translate_fn = _slow_then_fast
+        r_test._llm_fn_sig_cache = None
+        done_evt.clear()
+        got_async.clear()
+        assert r_test.submit_text_translation(8, "Slow turn") is True
+        assert entered_slow.wait(timeout=1.0)
+        # Toggle OFF while slow thread is still blocked (outliving join), then toggle ON immediately
+        r_test.configure(dual_subtitles_enabled=False)
+        r_test.configure(dual_subtitles_enabled=True, target_language="de")
+        assert r_test.submit_text_translation(9, "Fast recovery") is True
+        assert done_evt.wait(timeout=2.0) and got_async == [(9, "LLM(es->de): Fast recovery", "de")]
+        release_slow.set()
+        r_test.llm_translate_fn = orig_llm_fn
+        r_test._llm_fn_sig_cache = None
+
         ep_before = r_test.current_epoch()
         assert r_test.bump_epoch() == ep_before + 1
         r_test.stop()
+
+    # Inline live caption target-language picker parity (#24)
+    app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert 'id="caption-target-lang"' in app_src and "SUBTITLE_LANG_OPTIONS" in app_src
 
     # 5. load_config() normalizes invalid source_language, target_language, dual_translator safely
     with tempfile.TemporaryDirectory() as td:

@@ -4,6 +4,7 @@ import {
   parseKeywordWatchTerms,
   setBrowserKeywordNotifyPref,
 } from "../lib/keywordWatch";
+import { SOURCE_LANG_OPTIONS, SUBTITLE_LANG_OPTIONS } from "../lib/languages";
 import { SPEAKER_MODEL_OPTIONS } from "../lib/speakerModels";
 import type { OverlayConfig, UiMode, VocabPackMeta } from "../types";
 
@@ -57,30 +58,6 @@ const REFINER_PRECISION_SPEC: Record<
   "tdt-v2": { allowed: ["fp32", "int8"], defaultPrec: "fp32" },
   "canary-1b": { allowed: ["fp32"], defaultPrec: "fp32" },
 };
-
-const SUBTITLE_LANG_OPTIONS: [string, string][] = [
-  ["en", "English"],
-  ["he", "Hebrew"],
-  ["yi", "Yiddish"],
-  ["es", "Spanish"],
-  ["fr", "French"],
-  ["de", "German"],
-  ["ru", "Russian"],
-  ["ar", "Arabic"],
-  ["pt", "Portuguese"],
-  ["it", "Italian"],
-  ["zh", "Chinese"],
-  ["ja", "Japanese"],
-  ["ko", "Korean"],
-  ["uk", "Ukrainian"],
-  ["nl", "Dutch"],
-  ["pl", "Polish"],
-];
-
-const SOURCE_LANG_OPTIONS: [string, string][] = [
-  ["auto", "Auto-Detect (Multilingual)"],
-  ...SUBTITLE_LANG_OPTIONS,
-];
 
 function NumericConfigInput({
   id,

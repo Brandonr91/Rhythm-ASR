@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { maybeFireBrowserKeywordNotification } from "./lib/keywordWatch";
+import { SUBTITLE_LANG_OPTIONS } from "./lib/languages";
 import { MarkdownView } from "./lib/markdown";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
@@ -1347,20 +1348,45 @@ export function App(): React.ReactElement {
                   {snapshot.config.model_preset}
                 </span>
                 <div className="caption-actions">
-                  <button
-                    className={snapshot.config.dual_subtitles_enabled ? "btn btn-primary" : "btn"}
-                    type="button"
-                    title="Toggle live dual-language subtitles"
-                    onClick={() =>
-                      void handlePatchConfig({
-                        dual_subtitles_enabled: !snapshot.config.dual_subtitles_enabled,
-                      })
-                    }
-                  >
-                    {snapshot.config.dual_subtitles_enabled
-                      ? `Translate: ${(snapshot.config.target_language || "en").toUpperCase()}`
-                      : "Translate: OFF"}
-                  </button>
+                  <div className="caption-translate-group">
+                    <button
+                      className={snapshot.config.dual_subtitles_enabled ? "btn btn-primary" : "btn"}
+                      type="button"
+                      aria-pressed={Boolean(snapshot.config.dual_subtitles_enabled)}
+                      title="Toggle live dual-language subtitles (translates into the selected target language)"
+                      onClick={() => {
+                        const nextOn = !snapshot.config.dual_subtitles_enabled;
+                        const tgtCode = (snapshot.config.target_language || "en").toUpperCase();
+                        void handlePatchConfig({ dual_subtitles_enabled: nextOn });
+                        if (nextOn) {
+                          notify(`Live translation ON -> ${tgtCode}`);
+                        }
+                      }}
+                    >
+                      {snapshot.config.dual_subtitles_enabled ? "Translate: ON" : "Translate"}
+                    </button>
+                    <select
+                      id="caption-target-lang"
+                      name="caption-target-lang"
+                      className="select caption-lang-select"
+                      aria-label="Live subtitle target language"
+                      title="Select target language for live dual subtitles"
+                      value={snapshot.config.target_language || "en"}
+                      onChange={(e) => {
+                        const nextLang = e.target.value;
+                        void handlePatchConfig({ target_language: nextLang });
+                        if (snapshot.config.dual_subtitles_enabled) {
+                          notify(`Live translation target -> ${nextLang.toUpperCase()}`);
+                        }
+                      }}
+                    >
+                      {SUBTITLE_LANG_OPTIONS.map(([code, name]) => (
+                        <option key={code} value={code}>
+                          {name} ({code.toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <button
                     className="btn caption-desktop-btn"
                     type="button"

@@ -3281,6 +3281,9 @@ class OverlayApp(QObject):
             enabled=bool(self.cfg.replay_buffer_enabled),
             seconds=int(self.cfg.replay_buffer_seconds),
         )
+        prev_dual = bool(self.refiner.dual_subtitles_enabled)
+        prev_tgt = self.refiner.target_language
+        prev_src = self.refiner.source_language
         self.refiner.configure(
             source_language=self.cfg.source_language,
             dual_subtitles_enabled=bool(self.cfg.dual_subtitles_enabled),
@@ -3290,6 +3293,12 @@ class OverlayApp(QObject):
             refine_timeout_s=float(self.cfg.refiner_timeout_s),
             min_word_retention=float(self.cfg.refiner_min_word_retention),
         )
+        if bool(self.cfg.dual_subtitles_enabled) and (
+            not prev_dual
+            or self.refiner.target_language != prev_tgt
+            or self.refiner.source_language != prev_src
+        ):
+            self._translate_latest_finalized_turn()
         self._sync_keyword_watch()
         self.overlay.apply_config()
         self._render_buffer(force_publish=True)
@@ -3371,6 +3380,23 @@ class OverlayApp(QObject):
             s_seq, e_seq, _ = self._turn_spans[entry_idx]
             return self.buffer.span_text(s_seq, e_seq, self.cfg)
         return ""
+
+    def _translate_latest_finalized_turn(self) -> None:
+        """Immediately translate the most recent finalized turn on toggle-ON or target-language change."""
+        if not self.cfg.dual_subtitles_enabled:
+            return
+        last_idx: int | None = None
+        last_text = ""
+        with self.transcript._records_lock:
+            if self.transcript._records:
+                last_idx = len(self.transcript._records) - 1
+                last_text = (self.transcript._records[last_idx].text or "").strip()
+        if (last_idx is None or not last_text) and self._turn_spans:
+            last_idx = next(reversed(self._turn_spans))
+            s_seq, e_seq, _ = self._turn_spans[last_idx]
+            last_text = self.buffer.span_text(s_seq, e_seq, self.cfg).strip()
+        if last_idx is not None and last_text:
+            self.refiner.submit_text_translation(last_idx, last_text)
 
     def _record_flushed_turn_spans(
         self,

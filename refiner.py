@@ -127,6 +127,7 @@ class TranscriptRefiner:
         self._gen: int = 0
         self._turn_epoch: int = 0
         self._epoch_cancel_evt = threading.Event()
+        self._tr_cancel_evt = threading.Event()
         self._prewarm_pending: bool = False
         self._tr_context: deque[str] = deque(maxlen=4)
         self._translated_src_norm: OrderedDict[int, str] = OrderedDict()
@@ -144,6 +145,8 @@ class TranscriptRefiner:
             self._turn_epoch += 1
             self._epoch_cancel_evt.set()
             self._epoch_cancel_evt = threading.Event()
+            self._tr_cancel_evt.set()
+            self._tr_cancel_evt = threading.Event()
             self._tr_context.clear()
             self._translated_src_norm.clear()
             new_ep = self._turn_epoch
@@ -198,18 +201,31 @@ class TranscriptRefiner:
         if precision is not None and precision != self.requested_precision:
             self.requested_precision = precision
             changed = True
+        tr_reset_needed = False
         if source_language is not None:
-            self.source_language = source_language.strip().lower() or "en"
+            new_src = source_language.strip().lower() or "en"
+            if new_src != self.source_language:
+                tr_reset_needed = True
+            self.source_language = new_src
         dual_disabled_now = False
+        dual_enabled_now = False
         if dual_subtitles_enabled is not None:
             new_dual = bool(dual_subtitles_enabled)
             if self.dual_subtitles_enabled and not new_dual:
                 dual_disabled_now = True
+            elif not self.dual_subtitles_enabled and new_dual:
+                dual_enabled_now = True
             self.dual_subtitles_enabled = new_dual
         if target_language is not None:
-            self.target_language = target_language.strip().lower() or "en"
+            new_tgt = target_language.strip().lower() or "en"
+            if new_tgt != self.target_language:
+                tr_reset_needed = True
+            self.target_language = new_tgt
         if dual_translator is not None:
-            self.dual_translator = dual_translator.strip().lower() or "auto"
+            new_mode = dual_translator.strip().lower() or "auto"
+            if new_mode != self.dual_translator:
+                tr_reset_needed = True
+            self.dual_translator = new_mode
         if dual_context_lines is not None:
             with self._lock:
                 self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
@@ -221,6 +237,16 @@ class TranscriptRefiner:
             self.min_word_retention = max(0.0, min(0.85, float(min_word_retention)))
         if dual_disabled_now:
             self._stop_tr_worker()
+        elif dual_enabled_now or tr_reset_needed:
+            with self._lock:
+                self._tr_cancel_evt.set()
+                self._tr_cancel_evt = threading.Event()
+                self._translated_src_norm.clear()
+            while True:
+                try:
+                    self._tr_q.get_nowait()
+                except queue.Empty:
+                    break
         if changed:
             self.unload()
 
@@ -509,19 +535,23 @@ class TranscriptRefiner:
             items = [c for c in self._tr_context if c.lower() != ex_low]
             return tuple(items[-limit:])
 
-    def _mark_translated_source(self, entry_idx: int, src_text: str) -> bool:
-        """Record normalized source text translated for `entry_idx`; returns False if already identical."""
+    def _mark_translated_source_locked(self, entry_idx: int, src_text: str) -> bool:
+        """Caller MUST hold self._lock. Record normalized source text; return False if duplicate."""
         norm = self._norm_tr_key(src_text)
         if not norm:
             return False
+        if self._translated_src_norm.get(entry_idx) == norm:
+            return False
+        self._translated_src_norm[entry_idx] = norm
+        self._translated_src_norm.move_to_end(entry_idx)
+        while len(self._translated_src_norm) > 64:
+            self._translated_src_norm.popitem(last=False)
+        return True
+
+    def _mark_translated_source(self, entry_idx: int, src_text: str) -> bool:
+        """Record normalized source text translated for `entry_idx`; returns False if already identical."""
         with self._lock:
-            if self._translated_src_norm.get(entry_idx) == norm:
-                return False
-            self._translated_src_norm[entry_idx] = norm
-            self._translated_src_norm.move_to_end(entry_idx)
-            while len(self._translated_src_norm) > 64:
-                self._translated_src_norm.popitem(last=False)
-            return True
+            return self._mark_translated_source_locked(entry_idx, src_text)
 
     @staticmethod
     def _has_canary_token_loop(tokens: list[int], min_repeats: int = 4, max_period: int = 6) -> int:
@@ -1112,16 +1142,29 @@ class TranscriptRefiner:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="parakeet-refiner")
         self._thread.start()
 
-    def _ensure_tr_worker(self) -> None:
-        if self._tr_thread and self._tr_thread.is_alive():
-            return
-        self._tr_stop_evt.clear()
-        self._tr_thread = threading.Thread(
-            target=self._tr_loop,
-            daemon=True,
-            name="rhythm-llm-translator",
-        )
-        self._tr_thread.start()
+    def _ensure_tr_worker(self) -> bool:
+        with self._lock:
+            if not self.dual_subtitles_enabled:
+                return False
+            if (
+                self._tr_thread is not None
+                and self._tr_thread.is_alive()
+                and not self._tr_stop_evt.is_set()
+            ):
+                return True
+            worker_stop = threading.Event()
+            self._tr_stop_evt = worker_stop
+            if self._tr_cancel_evt.is_set():
+                self._tr_cancel_evt = threading.Event()
+            th = threading.Thread(
+                target=self._tr_loop,
+                args=(worker_stop,),
+                daemon=True,
+                name="rhythm-llm-translator",
+            )
+            self._tr_thread = th
+            th.start()
+        return True
 
     def _stop_refiner_worker(self) -> None:
         self._stop_evt.set()
@@ -1135,21 +1178,29 @@ class TranscriptRefiner:
             self._thread = None
 
     def _stop_tr_worker(self) -> None:
-        self._tr_stop_evt.set()
         with self._lock:
-            self._epoch_cancel_evt.set()
-        try:
-            self._tr_q.put_nowait(None)
-        except queue.Full:
+            # Cancel ONLY in-flight translation requests and immediately swap in fresh events
+            # so toggling Translate OFF never poisons Pass 2 ONNX _epoch_cancel_evt or strands
+            # future toggle-ON jobs even if the old worker is still unwinding a slow HTTP call.
+            old_th = self._tr_thread
+            old_stop = self._tr_stop_evt
+            old_stop.set()
+            self._tr_stop_evt = threading.Event()
+            self._tr_cancel_evt.set()
+            self._tr_cancel_evt = threading.Event()
+            self._translated_src_norm.clear()
+            self._tr_thread = None
+        while True:
             try:
                 self._tr_q.get_nowait()
+            except queue.Empty:
+                break
+        if old_th is not None and old_th.is_alive():
+            try:
                 self._tr_q.put_nowait(None)
-            except Exception:
+            except queue.Full:
                 pass
-        if self._tr_thread and self._tr_thread.is_alive():
-            self._tr_thread.join(timeout=1.5)
-        if self._tr_thread and not self._tr_thread.is_alive():
-            self._tr_thread = None
+            old_th.join(timeout=1.5)
 
     def stop(self) -> None:
         self.bump_epoch()
@@ -1259,7 +1310,7 @@ class TranscriptRefiner:
         cancel_evt: threading.Event,
     ) -> bool:
         clean = (text or "").strip()
-        if not clean or not self.dual_subtitles_enabled or self.llm_translate_fn is None:
+        if not clean or self.llm_translate_fn is None or cancel_evt.is_set():
             return False
         mode = (self.dual_translator or "auto").strip().lower()
         if mode not in ("auto", "local_llm"):
@@ -1268,10 +1319,19 @@ class TranscriptRefiner:
         tgt = (self.target_language or "en").strip().lower()
         if src != "auto" and src == tgt:
             return False
-        if not self._mark_translated_source(int(entry_index), clean):
+        with self._lock:
+            if (
+                not self.dual_subtitles_enabled
+                or cancel_evt.is_set()
+                or int(job_epoch) != self._turn_epoch
+            ):
+                return False
+            if not self._mark_translated_source_locked(int(entry_index), clean):
+                return False
+            tr_ce = self._tr_cancel_evt
+        if not self._ensure_tr_worker():
             return False
-        self._ensure_tr_worker()
-        payload = (int(entry_index), clean, src, tgt, int(job_epoch), cancel_evt)
+        payload = (int(entry_index), clean, src, tgt, int(job_epoch), tr_ce)
         try:
             self._tr_q.put_nowait(payload)
             return True
@@ -1291,7 +1351,7 @@ class TranscriptRefiner:
         """Queue an asynchronous text-only LLM subtitle translation without touching the ONNX queue."""
         with self._lock:
             ep = self._turn_epoch
-            ce = self._epoch_cancel_evt
+            ce = self._tr_cancel_evt
         return self._enqueue_llm_translation(int(entry_index), text, ep, ce)
 
     def submit_draft_translation(self, entry_index: int, pass1_text: str) -> bool:
@@ -1312,17 +1372,20 @@ class TranscriptRefiner:
                 return False
         return self.submit_text_translation(entry_index, pass1_text)
 
-    def _tr_loop(self) -> None:
-        while not self._tr_stop_evt.is_set():
+    def _tr_loop(self, stop_evt: threading.Event | None = None) -> None:
+        my_stop = stop_evt if stop_evt is not None else self._tr_stop_evt
+        while not my_stop.is_set():
             try:
                 item = self._tr_q.get(timeout=0.5)
             except queue.Empty:
                 continue
             if item is None:
-                break
+                if my_stop.is_set():
+                    break
+                continue
             entry_idx, src_text, src_lang, tgt_lang, job_epoch, cancel_evt = item
             if (
-                self._tr_stop_evt.is_set()
+                my_stop.is_set()
                 or cancel_evt.is_set()
                 or not self.dual_subtitles_enabled
                 or job_epoch != self.current_epoch()
@@ -1354,7 +1417,7 @@ class TranscriptRefiner:
                 tr_ms = (time.perf_counter() - t_tr0) * 1000.0
                 if (
                     translated
-                    and not self._tr_stop_evt.is_set()
+                    and not my_stop.is_set()
                     and not cancel_evt.is_set()
                     and self.dual_subtitles_enabled
                     and job_epoch == self.current_epoch()
@@ -1398,7 +1461,7 @@ class TranscriptRefiner:
             except InterruptedError:
                 pass
             except Exception as tr_exc:
-                logger.debug("LLM dual-subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
+                logger.warning("LLM dual-subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
