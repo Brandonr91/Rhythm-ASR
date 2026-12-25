@@ -754,7 +754,7 @@ namespace RhythmAsr.WebSetup
                 cfg["step_chunks"] = 1;
                 cfg["right_frames"] = 8;
                 cfg["capture_block_ms"] = 10;
-                cfg["speaker_model"] = "redimnet2_b6";
+                cfg["speaker_model"] = "redimnet2_plus";
                 cfg["refiner_enabled"] = true;
                 cfg["refiner_model"] = "cohere-nano";
                 cfg["refiner_precision"] = "fp32";
@@ -767,7 +767,7 @@ namespace RhythmAsr.WebSetup
                 cfg["step_chunks"] = 2;
                 cfg["right_frames"] = 16;
                 cfg["capture_block_ms"] = 25;
-                cfg["speaker_model"] = "redimnet2_b6";
+                cfg["speaker_model"] = "redimnet2_plus";
                 cfg["refiner_enabled"] = true;
                 cfg["refiner_model"] = "tdt-v3";
                 cfg["refiner_precision"] = "int8";
@@ -806,7 +806,7 @@ namespace RhythmAsr.WebSetup
                 cfg["step_chunks"] = 1;
                 cfg["right_frames"] = 16;
                 cfg["capture_block_ms"] = 10;
-                cfg["speaker_model"] = "redimnet2_b6";
+                cfg["speaker_model"] = "redimnet2_plus";
                 cfg["refiner_enabled"] = true;
                 cfg["refiner_model"] = "cohere-2b";
                 cfg["refiner_precision"] = "q4f16";

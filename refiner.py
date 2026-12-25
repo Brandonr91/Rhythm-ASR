@@ -708,6 +708,68 @@ class TranscriptRefiner:
             texts.append(str(txt).strip())
         return texts
 
+    def _detect_canary_langs_locked(
+        self,
+        enc_emb: np.ndarray,
+        enc_mask: np.ndarray,
+    ) -> list[str]:
+        """1-step 4-token Canary-1B-v2 decoder LID probe across trained CANARY_ASR_LANGS (~1.5 ms)."""
+        inner = getattr(self._model, "asr", self._model)
+        b_size = int(enc_emb.shape[0])
+        candidates = [
+            (lc, int(inner._tokens[f"<|{lc}|>"]))
+            for lc in sorted(CANARY_ASR_LANGS)
+            if f"<|{lc}|>" in inner._tokens
+        ]
+        if not candidates or inner._transcribe_input.shape[1] < 4:
+            return ["en"] * b_size
+        dec_sess = inner._decoder
+        shapes = {x.name: x.shape for x in dec_sess.get_inputs()}
+        n_layers = int(shapes["decoder_mems"][0])
+        d_model = int(shapes["decoder_mems"][3])
+        prefix4 = np.repeat(inner._transcribe_input[:, :4], b_size, axis=0).astype(np.int64, copy=True)
+        empty_mems = np.zeros((n_layers, b_size, 0, d_model), dtype=np.float32)
+
+        if self.active_provider == "CUDAExecutionProvider":
+            import onnxruntime as ort
+
+            io_lid = dec_sess.io_binding()
+            try:
+                enc_ov = ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(enc_emb, dtype=np.float32), "cuda", 0)
+                mask_ov = ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(enc_mask, dtype=np.int64), "cuda", 0)
+                mem_ov = ort.OrtValue.ortvalue_from_numpy(empty_mems, "cuda", 0)
+                io_lid.bind_cpu_input("input_ids", prefix4)
+                io_lid.bind_ortvalue_input("encoder_embeddings", enc_ov)
+                io_lid.bind_ortvalue_input("encoder_mask", mask_ov)
+                io_lid.bind_ortvalue_input("decoder_mems", mem_ov)
+                io_lid.bind_output("logits", "cpu")
+                io_lid.bind_output("decoder_hidden_states", "cuda", 0)
+                dec_sess.run_with_iobinding(io_lid)
+                logits4 = io_lid.get_outputs()[0].numpy()
+            finally:
+                io_lid.clear_binding_inputs()
+                io_lid.clear_binding_outputs()
+        else:
+            logits4, _ = dec_sess.run(
+                ["logits", "decoder_hidden_states"],
+                {
+                    "input_ids": prefix4,
+                    "encoder_embeddings": np.ascontiguousarray(enc_emb, dtype=np.float32),
+                    "encoder_mask": np.ascontiguousarray(enc_mask, dtype=np.int64),
+                    "decoder_mems": empty_mems,
+                },
+            )
+
+        out_langs: list[str] = []
+        for r_i in range(b_size):
+            row_logits = logits4[r_i, -1]
+            best_lc = max(
+                candidates,
+                key=lambda item: float(row_logits[item[1]]) if item[1] < row_logits.shape[0] else -1e9,
+            )[0]
+            out_langs.append(best_lc)
+        return out_langs
+
     def _refine_and_optional_canary_ast(
         self,
         pcm_16k: np.ndarray,
@@ -737,7 +799,17 @@ class TranscriptRefiner:
                     enc_emb, enc_mask = inner._encode(feats, feat_lens)
                     if time.perf_counter() > deadline:
                         raise TimeoutError("Canary encode exceeded refine_timeout_s")
-                    pairs = [(c_src, c_src), (c_src, tgt)] if want_ast else [(c_src, c_src)]
+                    eff_src = (
+                        self._detect_canary_langs_locked(enc_emb, enc_mask)[0]
+                        if src == "auto"
+                        else c_src
+                    )
+                    run_ast = bool(
+                        want_ast
+                        and eff_src != tgt
+                        and self._canary_supports_ast_pair(eff_src, tgt)
+                    )
+                    pairs = [(eff_src, eff_src), (eff_src, tgt)] if run_ast else [(eff_src, eff_src)]
                     outs = self._decode_canary_encoded_locked(
                         enc_emb,
                         enc_mask,
@@ -746,7 +818,7 @@ class TranscriptRefiner:
                         deadline=deadline,
                     )
                     asr_txt = outs[0] if outs else ""
-                    ast_raw = outs[1] if (want_ast and len(outs) > 1) else ""
+                    ast_raw = outs[1] if (run_ast and len(outs) > 1) else ""
                     ast_clean = (
                         sanitize_subtitle_translation(ast_raw, source_text=asr_txt, target_lang=tgt)
                         if ast_raw
@@ -825,10 +897,14 @@ class TranscriptRefiner:
                     feats, feat_lens = inner._preprocessor(padded, lens)
                     enc_emb, enc_mask = inner._encode(feats, feat_lens)
                     max_toks = min(256, max(48, int((max_len / 16000.0) * 12) + 32))
+                    if src == "auto":
+                        row_srcs = self._detect_canary_langs_locked(enc_emb, enc_mask)
+                    else:
+                        row_srcs = [c_src] * len(chunk)
                     outs = self._decode_canary_encoded_locked(
                         enc_emb,
                         enc_mask,
-                        [(c_src, tgt) for _ in chunk],
+                        [(rs, tgt) for rs in row_srcs],
                         max_toks,
                     )
                 else:
@@ -899,7 +975,14 @@ class TranscriptRefiner:
                         np.array([audio.size], dtype=np.int64),
                     )
                     enc_emb, enc_mask = inner._encode(feats, feat_lens)
-                    outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, [(c_src, tgt)], max_toks)
+                    eff_src = (
+                        self._detect_canary_langs_locked(enc_emb, enc_mask)[0]
+                        if src == "auto"
+                        else c_src
+                    )
+                    if eff_src == tgt or not self._canary_supports_ast_pair(eff_src, tgt):
+                        return "", ""
+                    outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, [(eff_src, tgt)], max_toks)
                     ast_raw = outs[0] if outs else ""
                 except Exception:
                     ast_raw = str(

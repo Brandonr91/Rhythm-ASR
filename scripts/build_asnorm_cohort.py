@@ -26,25 +26,44 @@ if str(REPO_ROOT) not in sys.path:
 import speaker_id as sp
 
 
+AUDIO_EXTS = (".wav", ".flac", ".ogg")
+
+
 def load_wav_16k_mono(path: Path) -> np.ndarray:
-    with wave.open(str(path), "rb") as wf:
-        sr = wf.getframerate()
-        ch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        raw = wf.readframes(wf.getnframes())
-    if sw == 2:
-        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sw == 4:
-        pcm = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        raise ValueError(f"Unsupported WAV sample width {sw} in {path}")
-    if ch > 1:
-        pcm = pcm.reshape(-1, ch).mean(axis=1)
-    if sr != 16000:
-        n_out = max(1, int(round(pcm.size * 16000.0 / float(sr))))
-        xp = np.linspace(0.0, 1.0, pcm.size, endpoint=False)
-        xq = np.linspace(0.0, 1.0, n_out, endpoint=False)
-        pcm = np.interp(xq, xp, pcm).astype(np.float32)
+    """Load `.wav` (PCM or IEEE float32), `.flac`, or `.ogg` as 16 kHz mono float32."""
+    pcm: np.ndarray | None = None
+    sr = 16000
+    try:
+        import soundfile as sf
+
+        data, sr_in = sf.read(str(path), dtype="float32", always_2d=False)
+        sr = int(sr_in)
+        arr = np.asarray(data, dtype=np.float32)
+        pcm = arr.mean(axis=1) if arr.ndim > 1 else arr
+    except Exception:
+        with wave.open(str(path), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            raw = wf.readframes(wf.getnframes())
+        if sw == 2:
+            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 4:
+            pcm = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width {sw} in {path}")
+        if ch > 1:
+            pcm = pcm.reshape(-1, ch).mean(axis=1)
+    if sr != 16000 and pcm.size > 0:
+        try:
+            import soxr
+
+            pcm = soxr.resample(pcm, sr, 16000).astype(np.float32, copy=False)
+        except Exception:
+            n_out = max(1, int(round(pcm.size * 16000.0 / float(sr))))
+            xp = np.linspace(0.0, 1.0, pcm.size, endpoint=False)
+            xq = np.linspace(0.0, 1.0, n_out, endpoint=False)
+            pcm = np.interp(xq, xp, pcm).astype(np.float32)
     return np.ascontiguousarray(pcm, dtype=np.float32)
 
 
@@ -150,6 +169,38 @@ def save_cohort_npz(out_path: Path, centroids: np.ndarray, *, min_speakers: int 
     return target
 
 
+def _degrade_xspaces_codec(pcm: np.ndarray, seed: int) -> np.ndarray:
+    """Apply deterministic X Spaces Opus bandpass, room reflections, AGC, and ~26 dB noise."""
+    rng = np.random.default_rng(seed)
+    x = pcm.astype(np.float32, copy=False).reshape(-1)
+    n = x.size
+    if n < 512:
+        return x.copy()
+    reverb = x.copy()
+    for d, g in ((288, 0.24), (688, 0.16), (1424, 0.10)):
+        if d < n:
+            reverb[d:] += g * x[:-d]
+    spec = np.fft.rfft(reverb)
+    freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
+    low_roll = np.clip((freqs - 125.0) / 145.0, 0.18, 1.0)
+    boom = 0.35 * np.exp(-0.5 * ((freqs - 74.0) / 18.0) ** 2)
+    high_roll = np.where(freqs <= 6400.0, 1.0, np.exp(-((freqs - 6400.0) / 650.0) ** 2))
+    shaped = np.fft.irfft(spec * ((low_roll + boom) * high_roll), n=n).astype(np.float32)
+    rms = float(np.sqrt(np.mean(shaped * shaped)) + 1e-8)
+    comp = np.tanh((shaped / (rms * 3.0)) * 1.40).astype(np.float32) * 0.24
+    noise_rms = float(np.sqrt(np.mean(comp * comp)) + 1e-8) * 0.048
+    out = comp + rng.standard_normal(n).astype(np.float32) * noise_rms
+    return np.clip(out, -0.98, 0.98).astype(np.float32)
+
+
+def _collect_audio_files(root_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for p in sorted(root_dir.rglob("*")):
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+            files.append(p)
+    return files
+
+
 def build_for_model(
     model_choice: str,
     *,
@@ -161,15 +212,19 @@ def build_for_model(
     max_pairwise_cos: float = 0.72,
     max_cohort_size: int = 400,
     min_speakers: int = 5,
+    group_by_parent: bool = False,
+    max_clips_per_speaker: int = 3,
+    augment_xspaces: bool = False,
 ) -> tuple[Path, int]:
     candidates: list[np.ndarray] = []
+    aug_candidates: list[np.ndarray] = []
     if voiceprints_path is not None:
         candidates.extend(extract_version_matched_voiceprints(voiceprints_path, model_choice))
 
     wav_paths: list[Path] = []
     for d in wav_dirs:
         if d.is_dir():
-            wav_paths.extend(sorted(d.rglob("*.wav")))
+            wav_paths.extend(_collect_audio_files(d))
     if wav_paths:
         diar = sp.SpeakerDiarizer(
             model_choice=model_choice,
@@ -179,24 +234,85 @@ def build_for_model(
         )
         diar.load()
         try:
-            for wp in wav_paths:
-                try:
-                    pcm = load_wav_16k_mono(wp)
-                    if pcm.size < sp.SAMPLE_RATE:
+            aug_seed = 70000
+            if group_by_parent:
+                grouped: dict[Path, list[Path]] = {}
+                for wp in wav_paths:
+                    grouped.setdefault(wp.parent, []).append(wp)
+                clip_cap = max(1, int(max_clips_per_speaker))
+                for _spk_dir, paths in sorted(grouped.items(), key=lambda kv: str(kv[0])):
+                    embs: list[np.ndarray] = []
+                    weights: list[float] = []
+                    xsp_embs: list[np.ndarray] = []
+                    xsp_weights: list[float] = []
+                    for wp in paths[:clip_cap]:
+                        try:
+                            pcm = load_wav_16k_mono(wp)
+                            if pcm.size < sp.SAMPLE_RATE:
+                                continue
+                            emb, q = diar.extract_embedding_with_quality(pcm)
+                            if emb is not None and q >= min_quality:
+                                embs.append(emb)
+                                weights.append(max(0.2, float(q)))
+                            if augment_xspaces:
+                                deg = _degrade_xspaces_codec(pcm, seed=aug_seed)
+                                aug_seed += 1
+                                x_emb, x_q = diar.extract_embedding_with_quality(deg)
+                                if x_emb is not None and x_q >= max(0.35, min_quality - 0.10):
+                                    xsp_embs.append(x_emb)
+                                    xsp_weights.append(max(0.2, float(x_q)))
+                        except Exception:
+                            continue
+                    if embs:
+                        w_arr = np.asarray(weights, dtype=np.float32)
+                        mean_v = (np.stack(embs, axis=0) * w_arr[:, None]).sum(axis=0)
+                        nrm = float(np.linalg.norm(mean_v))
+                        if nrm > 1e-8:
+                            candidates.append((mean_v / nrm).astype(np.float32, copy=False))
+                    if xsp_embs:
+                        xw_arr = np.asarray(xsp_weights, dtype=np.float32)
+                        xmean_v = (np.stack(xsp_embs, axis=0) * xw_arr[:, None]).sum(axis=0)
+                        xnrm = float(np.linalg.norm(xmean_v))
+                        if xnrm > 1e-8:
+                            aug_candidates.append((xmean_v / xnrm).astype(np.float32, copy=False))
+            else:
+                for wp in wav_paths:
+                    try:
+                        pcm = load_wav_16k_mono(wp)
+                        if pcm.size < sp.SAMPLE_RATE:
+                            continue
+                        emb, q = diar.extract_embedding_with_quality(pcm)
+                        if emb is not None and q >= min_quality:
+                            candidates.append(emb)
+                        if augment_xspaces:
+                            deg = _degrade_xspaces_codec(pcm, seed=aug_seed)
+                            aug_seed += 1
+                            x_emb, x_q = diar.extract_embedding_with_quality(deg)
+                            if x_emb is not None and x_q >= max(0.35, min_quality - 0.10):
+                                aug_candidates.append(x_emb)
+                    except Exception:
                         continue
-                    emb, q = diar.extract_embedding_with_quality(pcm)
-                    if emb is not None and q >= min_quality:
-                        candidates.append(emb)
-                except Exception:
-                    continue
         finally:
             diar.unload()
 
-    mat = build_cohort_from_embeddings(
+    half_cap = max(5, max_cohort_size // 2) if aug_candidates else max_cohort_size
+    clean_mat = build_cohort_from_embeddings(
         candidates,
         max_pairwise_cos=max_pairwise_cos,
-        max_cohort_size=max_cohort_size,
+        max_cohort_size=half_cap,
     )
+    if aug_candidates:
+        aug_mat = build_cohort_from_embeddings(
+            aug_candidates,
+            max_pairwise_cos=max_pairwise_cos,
+            max_cohort_size=max(5, max_cohort_size - int(clean_mat.shape[0])),
+        )
+        if clean_mat.size > 0 and aug_mat.size > 0 and clean_mat.shape[1] == aug_mat.shape[1]:
+            mat = np.ascontiguousarray(np.concatenate([clean_mat, aug_mat], axis=0), dtype=np.float32)
+        else:
+            mat = clean_mat if clean_mat.size > 0 else aug_mat
+    else:
+        mat = clean_mat
     out_path = out_dir / f"asnorm_cohort_{model_choice}.npz"
     save_cohort_npz(out_path, mat, min_speakers=min_speakers)
     return out_path, int(mat.shape[0])
@@ -205,7 +321,10 @@ def build_for_model(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build local AS-Norm imposter cohorts for Rhythm-ASR speaker models.")
     ap.add_argument("--models", nargs="+", default=["redimnet2_b6"], choices=["redimnet2_b6", "redimnet2_plus", "resnet293"])
-    ap.add_argument("--wav-dir", action="append", type=Path, default=[], help="Folder(s) containing 16 kHz / WAV speech clips")
+    ap.add_argument("--wav-dir", action="append", type=Path, default=[], help="Folder(s) containing WAV/FLAC/OGG speech clips")
+    ap.add_argument("--group-by-parent", action="store_true", help="Aggregate clips per speaker parent folder into 1 centroid")
+    ap.add_argument("--max-clips-per-speaker", type=int, default=3, help="Max clips aggregated per speaker folder")
+    ap.add_argument("--augment-xspaces", action="store_true", help="Add X Spaces codec-matched imposter centroids alongside clean centroids")
     ap.add_argument("--include-voiceprints", action="store_true", help="Include version-matched centroids from voiceprints.json")
     ap.add_argument("--voiceprints-path", type=Path, default=sp.VOICEPRINTS_FILE)
     ap.add_argument("--out-dir", type=Path, default=sp.COHORTS_DIR)
@@ -228,6 +347,9 @@ def main(argv: list[str] | None = None) -> int:
             max_pairwise_cos=args.max_pairwise_cos,
             max_cohort_size=args.max_cohort_size,
             min_speakers=args.min_speakers,
+            group_by_parent=bool(args.group_by_parent),
+            max_clips_per_speaker=int(args.max_clips_per_speaker),
+            augment_xspaces=bool(args.augment_xspaces),
         )
         print(f"[ok] Built {out_p} ({count} diverse speaker centroids)")
     return 0

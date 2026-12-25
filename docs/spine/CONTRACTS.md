@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.13 | updated=2026-12-25 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.14 | updated=2026-12-25 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -9,8 +9,8 @@
 ## 1. Persistent Config Contract (`gui_config.py` <-> `config.example.json`)
 * **1:1 Field Parity:** Every dataclass field of `OverlayConfig` in `gui_config.py` MUST exist in `config.example.json` (`0` missing, `0` extra), verified by Stage 3 of `scripts/verify_release.py`.
 * **First-Run Auto-VRAM Preset (`default_config_for_hardware()`):**
-  * `vram_mb >= 11500` -> `Best · Cohere 2B (Multi)` (`provider="cuda"`, `refiner_model="cohere-2b"`, `refiner_precision="q4f16"`, `speaker_model="redimnet2_b6"`)
-  * `7500 <= vram_mb < 11500` -> `Balanced · TDT v3 INT8 (Multi)` (`provider="cuda"`, `refiner_model="tdt-v3"`, `refiner_precision="int8"`, `speaker_model="redimnet2_b6"`)
+  * `vram_mb >= 11500` -> `Best · Cohere 2B (Multi)` (`provider="cuda"`, `refiner_model="cohere-2b"`, `refiner_precision="q4f16"`, `speaker_model="redimnet2_plus"`)
+  * `7500 <= vram_mb < 11500` -> `Balanced · TDT v3 INT8 (Multi)` (`provider="cuda"`, `refiner_model="tdt-v3"`, `refiner_precision="int8"`, `speaker_model="redimnet2_plus"`)
   * `3500 <= vram_mb < 7500` -> `Eco · Low VRAM (EN)` (`provider="cuda"`, `refiner_enabled=False`, `speaker_model="campplus"`)
   * `vram_mb < 3500` -> `Eco · Low VRAM (EN)` (`provider="cpu"`, `refiner_enabled=False`, `speaker_model="campplus"`)
 * **Non-Destructive Load:** `load_config()` reads UTF-8 with optional BOM (`utf-8-sig`), runs `default_config_for_hardware()` ONLY when `config.json` does not exist on disk, backs up corrupt JSON to `config.json.corrupt.<ts>` before falling back, and writes atomic LF UTF-8 via `save_config()`.
@@ -27,8 +27,8 @@
   * `recap_window_min: int = 5` (`1..30`).
   * `keyword_watch_enabled: bool = False`, `keyword_watch_terms: str = ""`, `keyword_watch_cooldown_s: int = 30` (`5..300`), `keyword_watch_notify_tray: bool = True`.
   * `source_language: str = "en"` (`VALID_SOURCE_LANGUAGES`: `auto` + 16 ISO codes), `dual_subtitles_enabled: bool = False`, `target_language: str = "en"` (`VALID_TARGET_LANGUAGES`), `dual_translator: str = "auto"` (`auto` | `canary_ast` | `local_llm`), `dual_log_translations: bool = True`.
-* **ML Pipeline Optimization & Safety Guards Config (`v1.12`):**
-  * Speaker embedding & diarization controls: `speaker_model` accepts `VALID_SPEAKER_MODELS` (`redimnet2_b6` | `redimnet2_plus` | `resnet293` | `campplus`), `speaker_ambiguity_margin: float = 0.035` (`0.0..0.25`), `speaker_enroll_min_quality: float = 0.52` (`0.20..0.95`), `speaker_collar_ms: int = 120` (`0..400`), `speaker_min_turn_s: float = 0.45` (`0.20..2.00`), `speaker_asnorm_enabled: bool = False`, `speaker_strict_cuda: bool = True`.
+* **ML Pipeline Optimization & Safety Guards Config (`v1.14`, Issues `#16`, `#17`, `#18`):**
+  * Speaker embedding & diarization controls: `speaker_model: str = "redimnet2_plus"` accepts `VALID_SPEAKER_MODELS` (`redimnet2_plus` | `redimnet2_b6` | `resnet293` | `campplus`), `speaker_ambiguity_margin: float = 0.035` (`0.0..0.25`), `speaker_enroll_min_quality: float = 0.52` (`0.20..0.95`), `speaker_collar_ms: int = 120` (`0..400`), `speaker_min_turn_s: float = 0.45` (`0.20..2.00`), `speaker_asnorm_enabled: bool = True` (engages automatically when a version-matched `models/speaker/cohorts/asnorm_cohort_<model>.npz` file exists; clean calibrated fallback otherwise), `speaker_strict_cuda: bool = True`.
   * Dual-subtitle & Pass 2 safety controls: `dual_flush_gap_s: float = 1.15` (`0.50..3.00`), `dual_context_lines: int = 2` (`0..4`), `dual_vocab_hints_enabled: bool = True`, `refiner_timeout_s: float = 6.0` (`1.0..20.0`), `refiner_min_word_retention: float = 0.40` (`0.0..0.85`).
 * **Opt-In Attribution & Soak Diagnostics Config (`v1.13`, Issue `#15`):**
   * `telemetry_enabled: bool = False` (master JSONL logger), `debug_attribution_trace: bool = False` (correlated `entry_idx` trace events across `turn_boundary`, `translation_trace`, and `caption_emit`), `debug_soak_metrics: bool = False` (1h+ soak `soak_digest` watermarks and 50 MB JSONL rotation). Session-only CLI overrides (`--telemetry`, `--debug-attribution`, `--soak`) never mutate saved `config.json`.
@@ -40,13 +40,13 @@ Governed structurally by `docs/schemas/model-manifest.schema.json`. Every `--tie
 
 | Tier | Downloaded Models | Matched Starter Preset |
 |---|---|---|
-| `best` | Pass 1 `parakeet-unified-en-0.6b-streaming-240ms`, `silero_vad.onnx`, `pyannote-segmentation-3.0`, `ReDimNet2B6.onnx` (SHA-256 `d960e9f7...6ce59ec`), `cohere-transcribe-2.0` (`q4f16`) | `Best · Cohere 2B (Multi)` |
-| `fast` | Pass 1, Silero VAD, pyannote-seg, `ReDimNet2B6.onnx`, `cohere-transcribe-2.0-nano` (`fp32`) | `Fast · Cohere Nano (Multi)` |
-| `balanced` | Pass 1, Silero VAD, pyannote-seg, `ReDimNet2B6.onnx`, `parakeet-tdt-0.6b-v3` (`int8`) | `Balanced · TDT v3 INT8 (Multi)` |
+| `best` | Pass 1 `parakeet-unified-en-0.6b-streaming-240ms`, `silero_vad.onnx`, `pyannote-segmentation-3.0`, `redimnet2_plus_fp32.onnx` (SHA-256 `567e2056...315e17ec`), `cohere-transcribe-2.0` (`q4f16`) | `Best · Cohere 2B (Multi)` |
+| `fast` | Pass 1, Silero VAD, pyannote-seg, `redimnet2_plus_fp32.onnx`, `cohere-transcribe-2.0-nano` (`fp32`) | `Fast · Cohere Nano (Multi)` |
+| `balanced` | Pass 1, Silero VAD, pyannote-seg, `redimnet2_plus_fp32.onnx`, `parakeet-tdt-0.6b-v3` (`int8`) | `Balanced · TDT v3 INT8 (Multi)` |
 | `eco` / `cpu` | Pass 1, Silero VAD, pyannote-seg, `wespeaker_en_voxceleb_CAM++_LM.onnx` | `Eco · Low VRAM (EN)` |
-| `all` | All models above + `ResNet293-LM`, `TDT v3 FP32`, `TDT v2 FP32`, `Canary-1B-v2 FP32` | All 7 presets |
+| `all` | All models above + `ReDimNet2B6.onnx` (SHA-256 `d960e9f7...6ce59ec`), `ResNet293-LM`, `TDT v3 FP32`, `TDT v2 FP32`, `Canary-1B-v2 FP32` | All 7 presets |
 
-* **Optional LMFT Speaker Upgrade (`--include-redimnet2-plus`):** `download_pro_models.py --include-redimnet2-plus` downloads `models/speaker/redimnet2_plus_fp32.onnx` verified against pinned SHA-256 `567e20568262b39b1d78fb34d0b783759ce33a8033fb6fdc0436a6bd315e17ec`.
+* **Default LMFT Speaker Model & Optional B6 Rollback (`--include-redimnet2-b6` / `--include-redimnet2-plus`):** GPU tiers (`best`, `fast`, `balanced`) download `models/speaker/redimnet2_plus_fp32.onnx` verified against pinned SHA-256 `567e20568262b39b1d78fb34d0b783759ce33a8033fb6fdc0436a6bd315e17ec`; `--tier all` or `--include-redimnet2-b6` also downloads `models/speaker/ReDimNet2B6.onnx` verified against pinned SHA-256 `d960e9f713eaba712f44498e82221b6fc12fcd7eaacd367c9eac45d3a6ce59ec`.
 * **Upstream License Tracking:** NVIDIA NeMo (`CC-BY-4.0`), Cohere Transcribe 2 (`Apache-2.0`), Silero VAD (`MIT`), pyannote-segmentation-3.0 (`MIT`), ReDimNet2-B6 / ReDimNet2+ / WeSpeaker (`Apache-2.0` / upstream repo terms).
 
 ---

@@ -236,17 +236,18 @@ def stage_3_contracts_tiers_vocab() -> None:
 
         expected = {
             "eco": ["vad", "seg", "campplus"],
-            "best": ["vad", "seg", "redimnet2", "cohere_2b"],
-            "fast": ["vad", "seg", "redimnet2", "cohere_nano"],
-            "balanced": ["vad", "seg", "redimnet2", "refiner:int8"],
-            "all": ["vad", "seg", "redimnet2", "campplus", "resnet293", "refiner:fp32", "refiner:int8", "tdt_v2", "canary_1b", "cohere_2b", "cohere_nano"],
+            "best": ["vad", "seg", "redimnet2_plus", "cohere_2b"],
+            "fast": ["vad", "seg", "redimnet2_plus", "cohere_nano"],
+            "balanced": ["vad", "seg", "redimnet2_plus", "refiner:int8"],
+            "all": ["vad", "seg", "redimnet2_plus", "redimnet2_b6", "campplus", "resnet293", "refiner:fp32", "refiner:int8", "tdt_v2", "canary_1b", "cohere_2b", "cohere_nano"],
         }
         for tier, exp in expected.items():
             calls: list[str] = []
             with unittest.mock.patch.object(download_pro_models, "download_silero_vad", side_effect=lambda: calls.append("vad")), \
                  unittest.mock.patch.object(download_pro_models, "download_pyannote_segmentation", side_effect=lambda: calls.append("seg")), \
                  unittest.mock.patch.object(download_speaker_model, "download_speaker_model", side_effect=lambda: calls.append("campplus")), \
-                 unittest.mock.patch.object(download_pro_models, "download_redimnet2_b6", side_effect=lambda: calls.append("redimnet2")), \
+                 unittest.mock.patch.object(download_pro_models, "download_redimnet2_plus", side_effect=lambda: calls.append("redimnet2_plus")), \
+                 unittest.mock.patch.object(download_pro_models, "download_redimnet2_b6", side_effect=lambda: calls.append("redimnet2_b6")), \
                  unittest.mock.patch.object(download_pro_models, "download_resnet293", side_effect=lambda: calls.append("resnet293")), \
                  unittest.mock.patch.object(download_pro_models, "download_refiner", side_effect=lambda p="fp32": calls.append(f"refiner:{p}")), \
                  unittest.mock.patch.object(download_pro_models, "download_tdt_v2", side_effect=lambda: calls.append("tdt_v2")), \
@@ -2171,10 +2172,10 @@ def _test_ml_opt_batch1_embeddings() -> None:
             encoding="utf-8",
         )
         c_bad = gui_config.load_config(p_bad)
-        assert c_bad.speaker_model == "redimnet2_b6"
+        assert c_bad.speaker_model == "redimnet2_plus"
         assert abs(c_bad.speaker_ambiguity_margin - 0.25) < 1e-6
         assert abs(c_bad.speaker_enroll_min_quality - 0.52) < 1e-6
-        assert c_bad.speaker_asnorm_enabled is False
+        assert c_bad.speaker_asnorm_enabled is True
 
     if importlib.util.find_spec("numpy") is None:
         return
@@ -2999,6 +3000,138 @@ def _test_speaker_confidence_automerge_v2() -> None:
                 os.environ.pop("RHYTHM_ASR_COHORT_DIR", None)
             else:
                 os.environ["RHYTHM_ASR_COHORT_DIR"] = prev_env
+
+    # 6. Issue #18 promotion & real-audio suite invariants (CUDA 1-shape Conv cache, Canary auto LID, DER & chrF++)
+    import bench_ml_pipeline_ab as bml
+    import gui_config
+    import refiner as ref_lid
+
+    assert gui_config.OverlayConfig().speaker_model == "redimnet2_plus"
+    assert gui_config.OverlayConfig().speaker_asnorm_enabled is True
+    assert gui_config.default_config_for_hardware(16000).speaker_model == "redimnet2_plus"
+    assert gui_config.default_config_for_hardware(8000).speaker_model == "redimnet2_plus"
+    assert gui_config.default_config_for_hardware(2000).speaker_model == "campplus"
+
+    # CUDA 1-shape Conv cache guard: CUDAExecutionProvider keeps [1, 96000] slices by default
+    class _FakeCudaBatchSess:
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+
+        def run(self, _outs, feeds):
+            arr = next(iter(feeds.values()))
+            self.batch_sizes.append(int(arr.shape[0]))
+            out = np.ones((arr.shape[0], 192), dtype=np.float32)
+            return [out]
+
+    d_cuda_b = sp.SpeakerDiarizer(threshold=0.52, max_speakers=4, use_vad=False)
+    fake_cb = _FakeCudaBatchSess()
+    d_cuda_b._sess = fake_cb
+    d_cuda_b._input_mode = "waveform_96k"
+    d_cuda_b._supports_batch = True
+    d_cuda_b.active_provider = "CUDAExecutionProvider"
+    d_cuda_b._in_name = "waveform"
+    d_cuda_b._out_name = "embeddings"
+    w_sig = (0.08 * np.sin(2 * np.pi * 260.0 * (np.arange(24000, dtype=np.float32) / 16000.0))).astype(np.float32)
+    out_cb = d_cuda_b.extract_embeddings_batch([w_sig, w_sig * 0.9])
+    assert len(out_cb) == 2 and fake_cb.batch_sizes == [1, 1], f"Expected [1, 1] CUDA slices, got {fake_cb.batch_sizes}"
+    fake_cb.batch_sizes.clear()
+    out_cb_stack = d_cuda_b.extract_embeddings_batch([w_sig, w_sig * 0.9], preserve_cuda_shape_cache=False)
+    assert len(out_cb_stack) == 2 and fake_cb.batch_sizes == [2], f"Expected stacked [2], got {fake_cb.batch_sizes}"
+
+    # Canary-1B-v2 source_language='auto' 4-token LID probe routes Spanish -> B=2 ASR+AST and English -> B=1 ASR
+    class _FakeLidCanaryDec:
+        def __init__(self, detected_tok: int) -> None:
+            self.detected_tok = detected_tok
+            self.decode_batch_sizes: list[int] = []
+
+        def get_inputs(self):
+            class _M:
+                def __init__(self, name, shape):
+                    self.name = name
+                    self.shape = shape
+            return [_M("decoder_mems", [4, "B", "T", 16])]
+
+        def run(self, _outs, feeds):
+            ids = feeds["input_ids"]
+            b_sz = int(ids.shape[0])
+            step_n = int(feeds["decoder_mems"].shape[2])
+            logits = np.full((b_sz, ids.shape[1], 16), -10.0, dtype=np.float32)
+            if step_n == 0 and ids.shape[1] == 4:
+                for r_i in range(b_sz):
+                    logits[r_i, -1, self.detected_tok] = 12.0
+            elif step_n == 0:
+                self.decode_batch_sizes.append(b_sz)
+                for r_i in range(b_sz):
+                    tgt_tok = int(ids[r_i, 5])
+                    logits[r_i, -1, 10 if tgt_tok == 1 else 11] = 10.0
+            else:
+                logits[:, -1, 9] = 10.0
+            return [logits, np.zeros((4, b_sz, step_n + 1, 16), dtype=np.float32)]
+
+    class _FakeLidInner:
+        def __init__(self, det_tok: int) -> None:
+            self._tokens = {" ": 0, "<|es|>": 1, "<|en|>": 3, "<|unklang|>": 4, "<|pnc|>": 5, "<|endoftext|>": 9}
+            self._vocab = {0: " ", 1: "<|es|>", 3: "<|en|>", 4: "<|unklang|>", 5: "<|pnc|>", 9: "<|endoftext|>", 10: "Hola mundo", 11: "Hello world"}
+            self._eos_token_id = 9
+            self._transcribe_input = np.zeros((1, 10), dtype=np.int64)
+            self._encoder = object()
+            self._decoder = _FakeLidCanaryDec(det_tok)
+
+        def _preprocessor(self, w, wl):
+            return np.zeros((w.shape[0], 128, 16), dtype=np.float32), np.full((w.shape[0],), 16, dtype=np.int64)
+
+        def _encode(self, f, _fl):
+            return np.zeros((f.shape[0], 4, 16), dtype=np.float32), np.ones((f.shape[0], 4), dtype=np.int64)
+
+        def _decode_tokens(self, ids, _ts, _lp):
+            class _Res:
+                def __init__(self, txt):
+                    self.text = txt
+            return _Res(" ".join(self._vocab[i] for i in ids))
+
+    class _FakeLidWrap:
+        def __init__(self, det_tok: int) -> None:
+            self.asr = _FakeLidInner(det_tok)
+
+    r_auto_es = ref_lid.TranscriptRefiner(
+        provider="cpu",
+        model_kind="canary-1b",
+        source_language="auto",
+        dual_subtitles_enabled=True,
+        target_language="en",
+        dual_translator="canary_ast",
+    )
+    r_auto_es._model = _FakeLidWrap(1)  # <|es|> = 1
+    r_auto_es.active_model = "canary-1b"
+    r_auto_es.active_provider = "CPUExecutionProvider"
+    asr_es, ast_en, lg_en = r_auto_es._refine_and_optional_canary_ast(np.zeros(16000, dtype=np.float32), want_ast=True)
+    assert asr_es == "Hola mundo" and ast_en == "Hello world" and lg_en == "en"
+    assert r_auto_es._model.asr._decoder.decode_batch_sizes == [2]
+
+    r_auto_en = ref_lid.TranscriptRefiner(
+        provider="cpu",
+        model_kind="canary-1b",
+        source_language="auto",
+        dual_subtitles_enabled=True,
+        target_language="en",
+        dual_translator="canary_ast",
+    )
+    r_auto_en._model = _FakeLidWrap(3)  # <|en|> = 3 -> skips redundant en->en AST row
+    r_auto_en.active_model = "canary-1b"
+    r_auto_en.active_provider = "CPUExecutionProvider"
+    asr_en, ast_skip, lg_skip = r_auto_en._refine_and_optional_canary_ast(np.zeros(16000, dtype=np.float32), want_ast=True)
+    assert asr_en == "Hello world" and ast_skip == "" and lg_skip == ""
+    assert r_auto_en._model.asr._decoder.decode_batch_sizes == [1]
+
+    # NIST DER (0.25 s collar, overlap included) and chrF++ mathematical sanity checks
+    der_exact = bml.compute_nist_der(
+        [(0.0, 5.0, "A"), (5.5, 10.0, "B")],
+        [(0.0, 5.0, "SP2"), (5.5, 10.0, "SP1")],
+        duration_s=10.5,
+        collar_s=0.25,
+    )
+    assert der_exact["der_pct"] == 0.0 and der_exact["hyp_speakers"] == 2
+    assert bml._corpus_chrf_pp(["Thousands of years ago"], ["Thousands of years ago"]) == 100.0
 
 
 def stage_5_audit_stamps() -> None:

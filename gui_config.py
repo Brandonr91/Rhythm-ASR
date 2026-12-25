@@ -147,11 +147,11 @@ class OverlayConfig:
     speaker_ambiguity_margin: float = 0.035  # top-1 vs top-2 margin rejection guard (0.00..0.25)
     speaker_enroll_min_quality: float = 0.52  # min SNR/cleanliness quality floor for centroid updates (0.20..0.95)
     speaker_max_count: int = 8        # 2..50
-    speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | redimnet2_plus (GPU) | resnet293 (GPU) | campplus (CPU)
+    speaker_model: str = "redimnet2_plus"  # redimnet2_plus (GPU) | redimnet2_b6 (GPU) | resnet293 (GPU) | campplus (CPU)
     speaker_use_vad: bool = True
     speaker_collar_ms: int = 120      # 0..400 ms temporal collar smoothing for segmentation masks
     speaker_min_turn_s: float = 0.45  # 0.20..2.00 s min contiguous speech to establish a turn switch
-    speaker_asnorm_enabled: bool = False  # opt-in top-K adaptive score normalization when cohort is available
+    speaker_asnorm_enabled: bool = True   # top-K adaptive score normalization when local cohort is present
     speaker_strict_cuda: bool = True  # fail-closed against silent CPU fallback when provider == "cuda"
 
     # Accuracy & low-latency Pro options
@@ -314,7 +314,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_model": "redimnet2_plus", # ReDimNet2+ LMFT on CUDA (low VRAM, X Spaces calibrated)
         "speaker_use_vad": True,
         "refiner_enabled": True,
         "refiner_model": "cohere-2b",   # Cohere Transcribe 2 (2B Q4F16, Clean Mode)
@@ -329,7 +329,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_model": "redimnet2_plus", # ReDimNet2+ LMFT on CUDA (low VRAM, X Spaces calibrated)
         "speaker_use_vad": True,
         "refiner_enabled": True,
         "refiner_model": "cohere-nano", # Cohere Transcribe 2 Nano (450M FP32, Clean Mode)
@@ -344,7 +344,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_model": "redimnet2_plus", # ReDimNet2+ LMFT on CUDA (low VRAM, X Spaces calibrated)
         "speaker_use_vad": True,
         "refiner_enabled": True,
         "refiner_model": "tdt-v3",      # Full FP32 Parakeet TDT 0.6B v3 on CUDA (~43 ms)
@@ -359,7 +359,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 25,         # 25 ms relaxed WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_model": "redimnet2_plus", # ReDimNet2+ LMFT on CUDA (low VRAM, X Spaces calibrated)
         "speaker_use_vad": True,
         "refiner_enabled": True,
         "refiner_model": "tdt-v3",      # Compact int8 Parakeet TDT 0.6B v3
@@ -374,7 +374,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 10,         # 10 ms native WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6", # ReDimNet2-B6 on CUDA (18.5 ms flat)
+        "speaker_model": "redimnet2_plus", # ReDimNet2+ LMFT on CUDA (low VRAM, X Spaces calibrated)
         "speaker_use_vad": True,
         "refiner_enabled": True,
         "refiner_model": "canary-1b",   # NVIDIA Canary-1B-v2 (1.0B FP32 on CUDA)
@@ -389,7 +389,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "capture_block_ms": 5,          # 5 ms minimum WASAPI block
         "use_agc": True,
         "speaker_id_enabled": True,
-        "speaker_model": "redimnet2_b6",
+        "speaker_model": "redimnet2_plus",
         "speaker_use_vad": True,
         "refiner_enabled": False,
         "refiner_model": "tdt-v3",
@@ -529,7 +529,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             filtered["ui_mode"] = mode if mode in VALID_UI_MODES else "native_gui"
         if "speaker_model" in filtered:
             spm = str(filtered["speaker_model"]).strip().lower() if isinstance(filtered["speaker_model"], str) else ""
-            filtered["speaker_model"] = spm if spm in VALID_SPEAKER_MODELS else "redimnet2_b6"
+            filtered["speaker_model"] = spm if spm in VALID_SPEAKER_MODELS else "redimnet2_plus"
         for fkey, flo, fhi, fdef in (
             ("speaker_ambiguity_margin", 0.0, 0.25, 0.035),
             ("speaker_enroll_min_quality", 0.20, 0.95, 0.52),
@@ -549,7 +549,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
                     except (TypeError, ValueError):
                         filtered[fkey] = fdef
         for bkey, bdef in (
-            ("speaker_asnorm_enabled", False),
+            ("speaker_asnorm_enabled", True),
             ("speaker_strict_cuda", True),
             ("dual_vocab_hints_enabled", True),
         ):

@@ -882,7 +882,7 @@ class SpeakerDiarizer:
         model_path: Path | None = None,
         threshold: float = 0.52,
         max_speakers: int = 8,
-        model_choice: str = "redimnet2_b6",
+        model_choice: str = "redimnet2_plus",
         provider: str = "cuda",
         use_vad: bool = True,
         use_segmentation: bool = True,
@@ -890,7 +890,7 @@ class SpeakerDiarizer:
         min_turn_s: float = 0.45,
         ambiguity_margin: float = 0.035,
         enroll_min_quality: float = 0.52,
-        asnorm_enabled: bool = False,
+        asnorm_enabled: bool = True,
         asnorm_top_k: int = 30,
         strict_cuda: bool = True,
         voiceprints_path: Path = VOICEPRINTS_FILE,
@@ -1026,10 +1026,10 @@ class SpeakerDiarizer:
             return RESNET293_MODEL
         if c == "campplus" and CAMPPLUS_MODEL.is_file():
             return CAMPPLUS_MODEL
-        for fallback in (REDIMNET2_B6_MODEL, REDIMNET2_PLUS_MODEL, RESNET293_MODEL, CAMPPLUS_MODEL):
+        for fallback in (REDIMNET2_PLUS_MODEL, REDIMNET2_B6_MODEL, RESNET293_MODEL, CAMPPLUS_MODEL):
             if fallback.is_file():
                 return fallback
-        return REDIMNET2_PLUS_MODEL if c == "redimnet2_plus" else REDIMNET2_B6_MODEL
+        return REDIMNET2_B6_MODEL if c == "redimnet2_b6" else REDIMNET2_PLUS_MODEL
 
     def is_available(self) -> bool:
         return self._resolve_model_path(self.model_choice).is_file() or self.model_path.is_file()
@@ -1073,7 +1073,7 @@ class SpeakerDiarizer:
             )
 
         name_low = target_path.name.lower()
-        req_choice = (self.model_choice or "redimnet2_b6").strip().lower()
+        req_choice = (self.model_choice or "redimnet2_plus").strip().lower()
         req_tok = self.expected_model_token(req_choice)
         if req_tok not in name_low:
             logger.warning(
@@ -1549,6 +1549,56 @@ class SpeakerDiarizer:
         sd = max(float(np.std(top)), 1e-4)
         return mu, sd
 
+    def _is_redimnet2_plus_locked(self) -> bool:
+        mname = (self.active_model_name or self._profiles_model_name).lower()
+        return "redimnet2_plus" in mname
+
+    def _calibrate_raw_cosine_locked(self, raw_cos: float) -> float:
+        """Align ReDimNet2+ raw cosine distribution onto the unified [0.35..0.80] threshold scale."""
+        val = float(raw_cos)
+        if not math.isfinite(val):
+            return 0.0
+        if not self._is_redimnet2_plus_locked():
+            return float(max(-1.0, min(1.0, val)))
+        cal = (0.06 + 0.94 * val) if val >= 0.0 else (0.06 + 1.06 * val)
+        return float(max(-1.0, min(1.0, cal)))
+
+    def _cached_asnorm_stats_locked(self, vec: np.ndarray) -> tuple[float, float] | None:
+        if self._cohort_mat is None or not self.asnorm_enabled:
+            return None
+        ckey = vec.tobytes()
+        stats = self._asnorm_centroid_cache.get(ckey)
+        if stats is None:
+            stats = self._asnorm_stats_locked(vec)
+            if stats is None:
+                return None
+            self._asnorm_centroid_cache[ckey] = stats
+            while len(self._asnorm_centroid_cache) > self.MAX_ASNORM_CACHE:
+                self._asnorm_centroid_cache.popitem(last=False)
+        else:
+            self._asnorm_centroid_cache.move_to_end(ckey)
+        return stats
+
+    @staticmethod
+    def _map_asnorm_z(z: float) -> float:
+        # Calibrated non-saturating mapping from 73-speaker OpenSLR X Spaces benchmark:
+        # z=3.70 (~1% FAR on X Spaces same-channel) -> 0.52, z=5.31 -> 0.62, z=5.96 -> 0.66,
+        # z=8.04 (X Spaces cross-channel pos_mean) -> 0.789 without hard clamping top-1/top-2 margins.
+        return float(max(-1.0, min(1.0, 0.52 + 0.062 * (z - 3.70))))
+
+    def _score_raw_pair_locked(
+        self,
+        raw_sim: float,
+        stats_a: tuple[float, float] | None,
+        stats_b: tuple[float, float] | None,
+    ) -> float:
+        if stats_a is None or stats_b is None or self._cohort_mat is None:
+            return self._calibrate_raw_cosine_locked(raw_sim)
+        mu_a, sd_a = stats_a
+        mu_b, sd_b = stats_b
+        z = 0.5 * ((raw_sim - mu_a) / sd_a + (raw_sim - mu_b) / sd_b)
+        return self._map_asnorm_z(z)
+
     def _score_profile_locked(
         self,
         prof: SpeakerProfile,
@@ -1557,23 +1607,11 @@ class SpeakerDiarizer:
     ) -> float:
         raw_sim = prof.similarity(emb)
         if emb_stats is None or prof.centroid is None or self._cohort_mat is None:
-            return raw_sim
-        ckey = prof.centroid.tobytes()
-        p_stats = self._asnorm_centroid_cache.get(ckey)
+            return self._calibrate_raw_cosine_locked(raw_sim)
+        p_stats = self._cached_asnorm_stats_locked(prof.centroid)
         if p_stats is None:
-            p_stats = self._asnorm_stats_locked(prof.centroid)
-            if p_stats is None:
-                return raw_sim
-            self._asnorm_centroid_cache[ckey] = p_stats
-            while len(self._asnorm_centroid_cache) > self.MAX_ASNORM_CACHE:
-                self._asnorm_centroid_cache.popitem(last=False)
-        else:
-            self._asnorm_centroid_cache.move_to_end(ckey)
-        mu_e, sd_e = emb_stats
-        mu_p, sd_p = p_stats
-        z = 0.5 * ((raw_sim - mu_e) / sd_e + (raw_sim - mu_p) / sd_p)
-        # Affine calibration mapping z=2.85 (cross-channel EER boundary) -> 0.48 and z=3.15 -> 0.52
-        return float(max(-1.0, min(1.0, 0.48 + 0.13 * (z - 2.85))))
+            return self._calibrate_raw_cosine_locked(raw_sim)
+        return self._score_raw_pair_locked(raw_sim, emb_stats, p_stats)
 
     def reset(self, keep_saved: bool = True) -> None:
         with self._eval_lock:
@@ -2081,12 +2119,8 @@ class SpeakerDiarizer:
                     continue
                 sim = 0.0
                 if src.centroid is not None and p.centroid is not None:
-                    s_a = float(p.similarity(src.centroid))
-                    s_b = float(src.similarity(p.centroid))
-                    if not math.isfinite(s_a):
-                        s_a = 0.0
-                    if not math.isfinite(s_b):
-                        s_b = 0.0
+                    s_a = self._calibrate_raw_cosine_locked(float(p.similarity(src.centroid)))
+                    s_b = self._calibrate_raw_cosine_locked(float(src.similarity(p.centroid)))
                     sim = max(0.0, min(1.0, max(s_a, s_b)))
                 is_unseen_saved = bool(p.saved and not p.seen_in_session)
                 label = self._custom_names.get(p.speaker_id, p.speaker_id)
@@ -2133,16 +2167,16 @@ class SpeakerDiarizer:
                             top_row = 0.5 * (part[-1] + part[-2])
                         row_scores = 0.5 * c_dots[loc_a] + 0.5 * top_row
                         for loc_b, idx_b in enumerate(valid_c):
-                            val = float(row_scores[loc_b])
-                            dir_sim[idx_a, idx_b] = val if math.isfinite(val) else 0.0
+                            val = self._calibrate_raw_cosine_locked(float(row_scores[loc_b]))
+                            dir_sim[idx_a, idx_b] = val
                 else:
                     for idx_a in valid_c:
                         pa = profs[idx_a]
                         for idx_b in valid_c:
                             if idx_a == idx_b:
                                 continue
-                            val = float(pa.similarity(profs[idx_b].centroid))  # type: ignore[arg-type]
-                            dir_sim[idx_a, idx_b] = val if math.isfinite(val) else 0.0
+                            val = self._calibrate_raw_cosine_locked(float(pa.similarity(profs[idx_b].centroid)))  # type: ignore[arg-type]
+                            dir_sim[idx_a, idx_b] = val
 
             sym_mat = np.clip(np.maximum(dir_sim, dir_sim.T), 0.0, 1.0)
             out: dict[str, list[tuple[str, str, float, bool]]] = {}
@@ -2210,8 +2244,19 @@ class SpeakerDiarizer:
             return None, 0.0
         return (emb / norm).astype(np.float32, copy=False), snr_q
 
-    def extract_embeddings_batch(self, windows: list[np.ndarray]) -> list[tuple[np.ndarray, float]]:
-        """Extract L2-normalized speaker embeddings across multiple windows (batched on GPU when supported)."""
+    def extract_embeddings_batch(
+        self,
+        windows: list[np.ndarray],
+        *,
+        preserve_cuda_shape_cache: bool = True,
+    ) -> list[tuple[np.ndarray, float]]:
+        """Extract L2-normalized speaker embeddings across multiple windows.
+
+        Note: ONNX Runtime CUDA EP caches only 1 Conv input shape workspace at a time on
+        ReDimNet2; keeping `preserve_cuda_shape_cache=True` on live CUDA sessions runs fixed
+        `[1, 96000]` slices to avoid 2.4-3.5 s cuDNN re-autotune stalls when interleaving
+        with live `feed_audio()` calls.
+        """
         if not windows:
             return []
         with self._sess_lock:
@@ -2220,6 +2265,7 @@ class SpeakerDiarizer:
                 return []
             mode = self._input_mode
             can_batch = self._supports_batch
+            active_ep = self.active_provider
             in_name = self._in_name
             out_name = self._out_name
 
@@ -2237,10 +2283,15 @@ class SpeakerDiarizer:
                 quals.append(sq)
             if not prepared:
                 return []
+            use_stacked_batch = (
+                can_batch
+                and len(prepared) > 1
+                and not (preserve_cuda_shape_cache and active_ep == "CUDAExecutionProvider")
+            )
             with self._sess_lock:
                 if self._sess is None or self._sess is not sess:
                     return []
-                if can_batch and len(prepared) > 1:
+                if use_stacked_batch:
                     batch_inp = np.stack(prepared, axis=0).astype(np.float32, copy=False)
                     raw_embs = sess.run([out_name], {in_name: batch_inp})[0]
                 else:
@@ -2647,17 +2698,22 @@ class SpeakerDiarizer:
                     else:
                         keep, drop, drop_idx = pi, pj, j
 
-                    c_sim = float(np.dot(keep.centroid, drop.centroid))
+                    raw_c_dot = float(np.dot(keep.centroid, drop.centroid))
+                    keep_c_stats = self._cached_asnorm_stats_locked(keep.centroid)
+                    drop_c_stats = self._cached_asnorm_stats_locked(drop.centroid)
+                    c_sim = self._score_raw_pair_locked(raw_c_dot, keep_c_stats, drop_c_stats)
                     keep_mat = keep._get_ex_mat()
                     drop_mat = drop._get_ex_mat()
                     if keep_mat is not None and drop_mat is not None:
                         cross_dots = (keep_mat @ drop_mat.T).ravel()
-                        max_ex_sim = float(np.max(cross_dots))
+                        max_ex_raw = float(np.max(cross_dots))
                         if cross_dots.size >= 2:
                             top2_part = np.partition(cross_dots, cross_dots.size - 2)[-2:]
-                            top2_ex_sim = 0.5 * float(top2_part[0] + top2_part[1])
+                            top2_raw = 0.5 * float(top2_part[0] + top2_part[1])
                         else:
-                            top2_ex_sim = max_ex_sim
+                            top2_raw = max_ex_raw
+                        max_ex_sim = self._score_raw_pair_locked(max_ex_raw, keep_c_stats, drop_c_stats)
+                        top2_ex_sim = self._score_raw_pair_locked(top2_raw, keep_c_stats, drop_c_stats)
                     else:
                         max_ex_sim = c_sim
                         top2_ex_sim = c_sim
@@ -2690,8 +2746,6 @@ class SpeakerDiarizer:
                         not drop.saved and c_sim >= max(self.threshold + 0.04, 0.58)
                     )
                     if need_sym:
-                        drop_c_stats = self._asnorm_stats_locked(drop.centroid)
-                        keep_c_stats = self._asnorm_stats_locked(keep.centroid)
                         sym_sim = max(
                             self._score_profile_locked(keep, drop.centroid, drop_c_stats),
                             self._score_profile_locked(drop, keep.centroid, keep_c_stats),

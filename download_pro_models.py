@@ -298,7 +298,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-redimnet2-plus",
         action="store_true",
-        help="Also download and SHA-256 verify ReDimNet2+ (LMFT, ~51.0 MB, low-VRAM X Spaces option).",
+        help="Ensure ReDimNet2+ (LMFT, ~51.0 MB, default GPU X Spaces model) is downloaded (useful with --tier eco).",
+    )
+    parser.add_argument(
+        "--include-redimnet2-b6",
+        action="store_true",
+        help="Also download and SHA-256 verify ReDimNet2-B6 (~51.2 MB) alongside single-tier GPU installs.",
     )
     args = parser.parse_args(argv)
     tier = args.tier
@@ -310,12 +315,14 @@ def main(argv: list[str] | None = None) -> int:
         download_speaker_model()
         if args.include_redimnet2_plus:
             download_redimnet2_plus()
+        if args.include_redimnet2_b6:
+            download_redimnet2_b6()
         print("\nEco tier models ready (CAM++ CPU Speaker ID + Silero VAD + pyannote Segmentation).")
         return 0
 
-    download_redimnet2_b6()
-    if args.include_redimnet2_plus:
-        download_redimnet2_plus()
+    download_redimnet2_plus()
+    if args.include_redimnet2_b6:
+        download_redimnet2_b6()
     if tier == "best":
         download_cohere_2b()
     elif tier == "fast":
@@ -323,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     elif tier == "balanced":
         download_refiner("int8")
     else:
+        if not args.include_redimnet2_b6:
+            download_redimnet2_b6()
         download_speaker_model()
         download_resnet293()
         download_refiner("fp32")

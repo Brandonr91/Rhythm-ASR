@@ -39,7 +39,7 @@ import soundfile as sf
 from huggingface_hub import hf_hub_download
 
 from cuda_env import configure_cuda_dlls, cuda_ort_providers
-from speaker_id import RESNET293_MODEL, SAMPLE_RATE, kaldi_fbank_80
+from speaker_id import RESNET293_MODEL, SAMPLE_RATE, kaldi_fbank_80, preprocess_speaker_waveform
 
 ROOT = Path(__file__).resolve().parent
 SPEAKER_DIR = ROOT / "models" / "speaker"
@@ -380,17 +380,21 @@ class SpeakerModelRunner:
         assert self._sess is not None
         x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if self.kind == "resnet293":
+            _norm_x, _q = preprocess_speaker_waveform(x)
             feats = kaldi_fbank_80(x)
             out = self._sess.run([self._out_name], {self._in_name: feats[None, :, :]})[0][0]
             return _l2_norm(out)
         if self.kind == "redimnet2_plus":
-            # Fixed [1, 96000] avoids 2.4-3.5s per-shape cuDNN cache eviction on RTX 5080
-            buf = self._fit_fixed(x, self.REDIMNET_PLUS_WIN)
+            # Apply production <80 Hz boom high-pass + RMS leveler before fixed [1, 96000] inference
+            norm_x, _q = preprocess_speaker_waveform(x)
+            src_x = norm_x if norm_x.size >= 3200 else x
+            buf = self._fit_fixed(src_x, self.REDIMNET_PLUS_WIN)
             out = self._sess.run([self._out_name], {self._in_name: buf[None, :]})[0][0]
             return _l2_norm(out)
         if self.kind == "redimnet2_b6":
-            # Contract from soniqo/ReDimNet2-B6-ONNX-FP32: fixed [1, 96000], repeat shorter, center-crop longer
-            buf = self._fit_fixed(x, 96000)
+            norm_x, _q = preprocess_speaker_waveform(x)
+            src_x = norm_x if norm_x.size >= 3200 else x
+            buf = self._fit_fixed(src_x, 96000)
             out = self._sess.run([self._out_name], {self._in_name: buf[None, :]})[0][0]
             return _l2_norm(out)
         raise ValueError(f"Unknown model kind: {self.kind}")
@@ -552,7 +556,6 @@ def evaluate_model(
         cohort_file = COHORT_DIR / f"asnorm_cohort_{kind}.npz"
         np.savez_compressed(
             cohort_file,
-            model_name=model_path.name,
             speaker_centroids=cohort_mat,
             utterance_embs=cohort_utt_mat,
         )
@@ -663,7 +666,8 @@ def evaluate_model(
 
 def write_report(all_results: list[dict[str, Any]], out_md: Path, out_json: Path) -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(all_results, indent=2) + "\n", encoding="utf-8")
+    with out_json.open("w", encoding="utf-8", newline="\n") as fj:
+        fj.write(json.dumps(all_results, indent=2) + "\n")
 
     lines: list[str] = [
         "# Pure-ONNX Speaker Accuracy & AS-Norm A/B Benchmark (RTX 5080)",
@@ -722,7 +726,8 @@ def write_report(all_results: list[dict[str, Any]], out_md: Path, out_json: Path
                 f"{m['5_short_1_5s']['eer_threshold']:.4f} |"
             )
 
-    out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with out_md.open("w", encoding="utf-8", newline="\n") as fm:
+        fm.write("\n".join(lines) + "\n")
     print(f"\n[saved] {out_md}")
     print(f"[saved] {out_json}")
 
