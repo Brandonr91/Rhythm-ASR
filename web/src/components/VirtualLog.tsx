@@ -280,6 +280,7 @@ export const VirtualLog = React.memo(function VirtualLog({
   const [viewportWidth, setViewportWidth] = useState(860);
   const [measureTick, setMeasureTick] = useState(0);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [inlineSpTarget, setInlineSpTarget] = useState<{ id: string; label: string } | null>(null);
   const [inlineRenameDraft, setInlineRenameDraft] = useState("");
 
@@ -670,7 +671,6 @@ export const VirtualLog = React.memo(function VirtualLog({
   }, [
     followBottom,
     items.length,
-    pendingLine,
     query,
     scrollToBottomPinned,
     scrollToEntryIndex,
@@ -704,8 +704,11 @@ export const VirtualLog = React.memo(function VirtualLog({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        setMobileToolsOpen(true);
+        window.requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
       } else if (e.key === "F3" && query.trim()) {
         e.preventDefault();
         jumpMatch(e.shiftKey ? -1 : 1);
@@ -855,7 +858,7 @@ export const VirtualLog = React.memo(function VirtualLog({
 
   return (
     <section className="panel panel-log" aria-label="Transcript and live log">
-      <div className="log-toolbar">
+      <div className="log-mobile-head">
         <button
           className={loggingEnabled ? "btn btn-primary" : "btn"}
           type="button"
@@ -863,8 +866,27 @@ export const VirtualLog = React.memo(function VirtualLog({
         >
           {loggingEnabled ? "Stop logging" : "Start logging"}
         </button>
+        <button
+          className="btn log-tools-toggle"
+          type="button"
+          aria-expanded={mobileToolsOpen}
+          onClick={() => setMobileToolsOpen((v) => !v)}
+        >
+          {mobileToolsOpen ? "Hide tools" : "Tools & Search"}
+        </button>
+      </div>
 
-        <div style={{ display: "flex", gap: 6, flex: "1 1 220px", minWidth: 0 }}>
+      <div className={mobileToolsOpen ? "log-controls-wrap log-controls-open" : "log-controls-wrap"}>
+      <div className="log-toolbar">
+        <button
+          className={loggingEnabled ? "btn btn-primary log-desktop-logging-btn" : "btn log-desktop-logging-btn"}
+          type="button"
+          onClick={onToggleLogging}
+        >
+          {loggingEnabled ? "Stop logging" : "Start logging"}
+        </button>
+
+        <div style={{ display: "flex", gap: 8, flex: "1 1 220px", minWidth: 0 }}>
           <input
             className="input"
             type="text"
@@ -919,7 +941,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           aria-label="Filter by speaker"
           value={speakerFilterId}
           onChange={(e) => setSpeakerFilterId(e.target.value)}
-          style={{ width: "auto", minWidth: 140 }}
+          style={{ width: "auto", minWidth: 140, maxWidth: "100%" }}
         >
           <option value="">All speakers</option>
           {speakerFilterId && !speakers.some((sp) => sp.id === speakerFilterId) ? (
@@ -949,7 +971,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button
             className="btn"
             type="button"
@@ -969,6 +991,7 @@ export const VirtualLog = React.memo(function VirtualLog({
             Next
           </button>
         </div>
+      </div>
       </div>
 
       {inlineSpTarget ? (
@@ -1049,6 +1072,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         </div>
       ) : null}
 
+      <div className="virtual-viewport-wrap">
       <div
         ref={viewportRef}
         className="virtual-viewport"
@@ -1057,7 +1081,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         tabIndex={0}
         onScroll={handleScroll}
       >
-        {items.length === 0 && !visiblePendingLine ? (
+        {items.length === 0 ? (
           <div style={{ padding: 20, color: "var(--text-muted)" }}>
             {query.trim()
               ? "No transcript lines matched your search."
@@ -1141,25 +1165,43 @@ export const VirtualLog = React.memo(function VirtualLog({
             {bottomSpacerPx > 0 ? (
               <div style={{ height: bottomSpacerPx }} aria-hidden="true" />
             ) : null}
-            {visiblePendingLine ? (
-              <div className="virtual-row virtual-row-pending" aria-label="Live in-progress turn">
-                {renderHighlightedLine(
-                  visiblePendingLine,
-                  [],
-                  [],
-                  false,
-                  speakerColorMap,
-                  isLightTheme,
-                  handleOpenInlineSpeaker
-                )}
-                <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
-                  LIVE
-                </span>
-              </div>
-            ) : null}
           </div>
         )}
       </div>
+
+      {!followBottom && !query.trim() ? (
+        <button
+          className="btn btn-primary jump-latest-btn"
+          type="button"
+          onClick={() => {
+            followBottomRef.current = true;
+            setFollowBottom(true);
+            if (viewportRef.current) {
+              scrollToBottomPinned(viewportRef.current);
+            }
+          }}
+        >
+          Jump to latest
+        </button>
+      ) : null}
+      </div>
+
+      {visiblePendingLine ? (
+        <div className="log-live-dock" aria-label="Live in-progress turn">
+          {renderHighlightedLine(
+            visiblePendingLine,
+            [],
+            [],
+            false,
+            speakerColorMap,
+            isLightTheme,
+            handleOpenInlineSpeaker
+          )}
+          <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
+            LIVE
+          </span>
+        </div>
+      ) : null}
 
       <div className="log-footer tabular">
         <span>
@@ -1171,21 +1213,6 @@ export const VirtualLog = React.memo(function VirtualLog({
             : ""}
           {boundFilename ? ` | File: ${boundFilename}` : hasUnsaved ? " | Unsaved session" : ""}
         </span>
-        {!followBottom && !query.trim() ? (
-          <button
-            className="btn"
-            type="button"
-            onClick={() => {
-              followBottomRef.current = true;
-              setFollowBottom(true);
-              if (viewportRef.current) {
-                scrollToBottomPinned(viewportRef.current);
-              }
-            }}
-          >
-            Jump to latest
-          </button>
-        ) : null}
       </div>
     </section>
   );

@@ -1112,53 +1112,54 @@ export function App(): React.ReactElement {
                 Paired PC
               </span>
             ) : null}
-            {connMode === "connected" && snapshot ? (
-              <div className="status-inline">
-                <span
-                  className="status-dot"
-                  data-state={wsReconnecting ? "loading" : snapshot.state}
-                  aria-hidden="true"
-                />
-                {wsReconnecting ? (
-                  <span className="status-text">Reconnecting to Rhythm-ASR...</span>
-                ) : (
-                  <>
-                    <label
-                      className="status-label"
-                      htmlFor="topbar-audio-device"
-                      title={snapshot.status}
-                    >
-                      {topbarStatus.prefix}
-                    </label>
-                    <select
-                      id="topbar-audio-device"
-                      className="topbar-device-select"
-                      aria-label="Active audio output loopback source"
-                      title="Switch WASAPI audio output source"
-                      value={snapshot.config.device}
-                      onChange={(e) => void handlePatchConfig({ device: e.target.value })}
-                    >
-                      <option value="">
-                        {topbarStatus.activeDeviceLabel && !snapshot.config.device
-                          ? `Default: ${topbarStatus.activeDeviceLabel}`
-                          : "Windows Default Output"}
-                      </option>
-                      {topbarDevices.map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
-                    {topbarStatus.metaSuffix ? (
-                      <span className="status-meta" title={topbarStatus.metaSuffix}>
-                        {topbarStatus.metaSuffix}
-                      </span>
-                    ) : null}
-                  </>
-                )}
-              </div>
-            ) : null}
           </div>
+
+          {connMode === "connected" && snapshot ? (
+            <div className="status-inline">
+              <span
+                className="status-dot"
+                data-state={wsReconnecting ? "loading" : snapshot.state}
+                aria-hidden="true"
+              />
+              {wsReconnecting ? (
+                <span className="status-text">Reconnecting to Rhythm-ASR...</span>
+              ) : (
+                <>
+                  <label
+                    className="status-label"
+                    htmlFor="topbar-audio-device"
+                    title={snapshot.status}
+                  >
+                    {topbarStatus.prefix}
+                  </label>
+                  <select
+                    id="topbar-audio-device"
+                    className="topbar-device-select"
+                    aria-label="Active audio output loopback source"
+                    title="Switch WASAPI audio output source"
+                    value={snapshot.config.device}
+                    onChange={(e) => void handlePatchConfig({ device: e.target.value })}
+                  >
+                    <option value="">
+                      {topbarStatus.activeDeviceLabel && !snapshot.config.device
+                        ? `Default: ${topbarStatus.activeDeviceLabel}`
+                        : "Windows Default Output"}
+                    </option>
+                    {topbarDevices.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                  {topbarStatus.metaSuffix ? (
+                    <span className="status-meta" title={topbarStatus.metaSuffix}>
+                      {topbarStatus.metaSuffix}
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
 
           <div className="topbar-controls">
             <div className="segmented" role="group" aria-label="Color theme">
@@ -1298,30 +1299,33 @@ export function App(): React.ReactElement {
       ) : (
         <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
           {activeTab === "transcript" ? (
-          <div className="live-monitor-row live-monitor-split">
+          <div
+            className="live-monitor-row live-monitor-split"
+            data-recap-empty={recapMarkdown || recapRunning || recapError ? "false" : "true"}
+          >
             <section className="caption-strip" aria-label="Live captions monitor">
               <div className="caption-strip-head">
-                <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                <span className="caption-strip-meta">
                   {snapshot.config.device || "Windows Default Output"} |{" "}
                   {snapshot.config.model_preset}
                 </span>
                 <div className="caption-actions">
                   <button
-                    className="btn"
+                    className="btn caption-desktop-btn"
                     type="button"
                     onClick={() => void handleAction("locate_box")}
                   >
                     Locate
                   </button>
                   <button
-                    className="btn"
+                    className="btn caption-desktop-btn"
                     type="button"
                     onClick={() => void handleAction("test_caption")}
                   >
                     Test
                   </button>
                   <button
-                    className="btn"
+                    className="btn caption-desktop-btn"
                     type="button"
                     onClick={() => void handleAction("toggle_lock")}
                   >
@@ -1329,7 +1333,7 @@ export function App(): React.ReactElement {
                     {snapshot.config.locked ? "Locked" : "Unlocked"}
                   </button>
                   <button
-                    className="btn"
+                    className="btn caption-desktop-btn"
                     type="button"
                     onClick={() => void handleAction("snap_bottom_center")}
                   >
@@ -1427,6 +1431,7 @@ export function App(): React.ReactElement {
               return (
                 <section
                   className="recap-drawer"
+                  data-empty={recapMarkdown || recapRunning || recapError ? "false" : "true"}
                   aria-label="Catch Me Up live recap"
                   aria-live="polite"
                 >
@@ -1489,7 +1494,7 @@ export function App(): React.ReactElement {
                       <MarkdownView markdown={recapMarkdown} />
                     </div>
                   ) : (
-                    <p className="recap-drawer-meta" style={{ margin: "6px 0 0" }}>
+                    <p className="recap-drawer-meta recap-empty-hint" style={{ margin: "6px 0 0" }}>
                       {recapRunning
                         ? "Streaming 3-bullet recap without pausing live captions..."
                         : "Click Refresh or press Ctrl+Alt+R for a 3-bullet recap without pausing live captions."}

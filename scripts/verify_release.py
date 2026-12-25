@@ -1515,6 +1515,11 @@ def _test_pwa_static_bundle() -> None:
         for p in (dist_dir / "assets").glob("*.js")
     ]
     assert any("targetAddressSpace" in txt for txt in bridge_js_hits), "PWA bundle must include targetAddressSpace for Chrome LNA"
+    css_txt = "\n".join(
+        p.read_text(encoding="utf-8") for p in (dist_dir / "assets").glob("*.css")
+    )
+    for req_css in ("scrollbar-gutter:stable", "jump-latest-btn", "log-live-dock", "min-height:44px", "--btn-disabled-fg"):
+        assert req_css in css_txt.replace(" ", ""), f"Missing #21 responsive/a11y CSS rule: {req_css}"
 
     total_raw = 0
     total_gz = 0
