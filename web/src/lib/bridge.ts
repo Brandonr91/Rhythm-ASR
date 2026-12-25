@@ -201,7 +201,13 @@ export class BridgeClient {
 
   private async request<T>(
     path: string,
-    options: { method?: string; body?: unknown; timeoutMs?: number; skipAuth?: boolean } = {}
+    options: {
+      method?: string;
+      body?: unknown;
+      timeoutMs?: number;
+      skipAuth?: boolean;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<T> {
     const method = options.method || "GET";
     const headers: Record<string, string> = {};
@@ -216,6 +222,15 @@ export class BridgeClient {
     }
 
     const ctrl = new AbortController();
+    const extSignal = options.signal;
+    const onExtAbort = () => ctrl.abort();
+    if (extSignal) {
+      if (extSignal.aborted) {
+        ctrl.abort();
+      } else {
+        extSignal.addEventListener("abort", onExtAbort, { once: true });
+      }
+    }
     const timer = window.setTimeout(() => ctrl.abort(), options.timeoutMs ?? 6000);
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
@@ -245,6 +260,9 @@ export class BridgeClient {
       return parsed as unknown as T;
     } finally {
       window.clearTimeout(timer);
+      if (extSignal) {
+        extSignal.removeEventListener("abort", onExtAbort);
+      }
     }
   }
 
@@ -291,6 +309,7 @@ export class BridgeClient {
     speaker?: string;
     offset?: number;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<TranscriptPage> {
     const q = new URLSearchParams();
     if (params.query) q.set("query", params.query);
@@ -298,7 +317,9 @@ export class BridgeClient {
     if (params.offset !== undefined) q.set("offset", String(params.offset));
     if (params.limit !== undefined) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return this.request<TranscriptPage>(`/api/transcript${qs ? `?${qs}` : ""}`);
+    return this.request<TranscriptPage>(`/api/transcript${qs ? `?${qs}` : ""}`, {
+      signal: params.signal,
+    });
   }
 
   patchConfig(

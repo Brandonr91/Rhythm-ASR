@@ -57,7 +57,11 @@ function isTableDivider(line: string): boolean {
  * Pure React-element Markdown renderer (zero dangerouslySetInnerHTML, XSS-safe).
  * Supports headings, GFM tables, lists, blockquotes, fenced code blocks, and inline styles.
  */
-export function MarkdownView({ markdown }: { markdown: string }): React.ReactElement {
+export const MarkdownView = React.memo(function MarkdownView({
+  markdown,
+}: {
+  markdown: string;
+}): React.ReactElement {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -220,4 +224,4 @@ export function MarkdownView({ markdown }: { markdown: string }): React.ReactEle
   }
 
   return <div className="md-root">{blocks}</div>;
-}
+});

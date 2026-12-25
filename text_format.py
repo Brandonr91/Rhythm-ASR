@@ -1340,6 +1340,7 @@ class TranscriptLogger:
         self._vocab_epoch: int = 0
         self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
         # O(1) incremental + 64-record block-checkpointed grouped-paragraph cache
+        self._records_lock = threading.RLock()
         self._grouped_cache: list[str] | None = None
         self._grouped_cache_len: int = -1
         self._g_tail_state: tuple[str, str, list[str], int, float] | None = None
@@ -1350,7 +1351,7 @@ class TranscriptLogger:
         self._disk_lock = threading.Lock()
         self._disk_cond = threading.Condition(self._disk_lock)
         self._disk_io_lock = threading.Lock()
-        self._pending_disk_write: tuple[Path, str, int] | None = None
+        self._pending_disk_write: tuple[Path, str | None, int] | None = None
         self._disk_write_seq: int = 0
         self._disk_written_seq: int = 0
         self._disk_stop: bool = False
@@ -1548,7 +1549,8 @@ class TranscriptLogger:
 
     @property
     def record_count(self) -> int:
-        return len(self._get_grouped())
+        with self._records_lock:
+            return len(self._get_grouped())
 
     @property
     def pending_word_count(self) -> int:
@@ -1570,26 +1572,29 @@ class TranscriptLogger:
 
     @property
     def entries(self) -> list[str]:
-        return list(self._get_grouped())
+        with self._records_lock:
+            return list(self._get_grouped())
 
     def tail_entries(self, n: int) -> list[str]:
         k = max(0, int(n))
-        if k == 0 or not self._records:
-            return []
-        return list(self._get_grouped()[-k:])
+        with self._records_lock:
+            if k == 0 or not self._records:
+                return []
+            return list(self._get_grouped()[-k:])
 
     def entries_since(self, cutoff_monotonic: float, *, include_pending: bool = True) -> list[str]:
         """Return chronological '[HH:MM:SS] Speaker: text' lines created on or after cutoff_monotonic."""
         out: list[str] = []
-        for r in self._records:
-            if r.created_t >= cutoff_monotonic:
-                out.append(r.format_line())
-        if include_pending and self._cur_words and (
-            self._last_word_t <= 0.0 or self._last_word_t >= cutoff_monotonic
-        ):
-            stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
-            prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
-            out.append(f"[{stamp}] {prefix}{' '.join(self._cur_words)}")
+        with self._records_lock:
+            for r in self._records:
+                if r.created_t >= cutoff_monotonic:
+                    out.append(r.format_line())
+            if include_pending and self._cur_words and (
+                self._last_word_t <= 0.0 or self._last_word_t >= cutoff_monotonic
+            ):
+                stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
+                prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
+                out.append(f"[{stamp}] {prefix}{' '.join(self._cur_words)}")
         return out
 
     def target_dir(self, cfg: OverlayConfig) -> Path:
@@ -1610,17 +1615,18 @@ class TranscriptLogger:
         with self._disk_io_lock:
             if seq > self._disk_written_seq:
                 self._disk_written_seq = seq
-        self._records.clear()
-        self._invalidate_grouped_cache()
-        self._cur_words.clear()
-        self._cur_word_times.clear()
-        self._last_flush_word_counts.clear()
-        self._cur_stamp = ""
-        self._cur_speaker = ""
-        self.session_file = None
-        self._bound_file = False
-        self._dirty = False
-        self._has_pending_snapshot = False
+        with self._records_lock:
+            self._records.clear()
+            self._invalidate_grouped_cache()
+            self._cur_words.clear()
+            self._cur_word_times.clear()
+            self._last_flush_word_counts.clear()
+            self._cur_stamp = ""
+            self._cur_speaker = ""
+            self.session_file = None
+            self._bound_file = False
+            self._dirty = False
+            self._has_pending_snapshot = False
 
     def add_words(
         self,
@@ -1784,63 +1790,65 @@ class TranscriptLogger:
         return target
 
     def replace_entry_text(self, entry_index: int, new_text: str, cfg: OverlayConfig) -> str | None:
-        if entry_index < 0 or entry_index >= len(self._records):
-            return None
-        formatted_words = format_polished_words(new_text, cfg)
-        if not formatted_words:
-            return None
-        rec = self._records[entry_index]
-        rules = self._get_vocab(cfg)
-        cleaned = apply_custom_vocab(" ".join(formatted_words), rules).strip()
-        cleaned = normalize_surface_text(
-            rules.lock_canonical_terms(rec.text, cleaned),
-            smart_formatting=cfg.smart_formatting,
-        ).strip()
-        if not cleaned:
-            return None
-        # Guard against severe Pass 2 truncation or runaway hallucination dropping/bloating Pass 1 words
-        old_words = len(rec.text.split())
-        new_words = len(cleaned.split())
-        is_en = (getattr(cfg, "source_language", "en") or "en").strip().lower() == "en"
-        if old_words >= 6 and (new_words < int(old_words * 0.35) or new_words > int(old_words * 3.5)):
-            return None
-        if is_en and 1 <= old_words < 6 and new_words > max(old_words * 3 + 4, 12):
-            return None
-        if is_en and old_words >= 4 and new_words < 2:
-            return None
-        if not passes_refiner_diff_guard(
-            rec.text,
-            cleaned,
-            min_retention=float(getattr(cfg, "refiner_min_word_retention", 0.40)),
-            source_language=str(getattr(cfg, "source_language", "en")),
-            rules=rules,
-        ):
-            return None
-        orig_stamp = rec.stamp
-        orig_speaker = rec.speaker
-        if entry_index > 0:
-            prev_rec = self._records[entry_index - 1]
-            within_turn = (
-                rec.created_t <= 0.0
-                or prev_rec.created_t <= 0.0
-                or (rec.created_t - prev_rec.created_t) <= 25.0
-            )
-            if within_turn:
-                cleaned = dedupe_boundary_overlap(
-                    prev_rec.text,
-                    cleaned,
-                    allow_single_word=(prev_rec.speaker == rec.speaker),
+        with self._records_lock:
+            if entry_index < 0 or entry_index >= len(self._records):
+                return None
+            formatted_words = format_polished_words(new_text, cfg)
+            if not formatted_words:
+                return None
+            rec = self._records[entry_index]
+            rules = self._get_vocab(cfg)
+            cleaned = apply_custom_vocab(" ".join(formatted_words), rules).strip()
+            cleaned = normalize_surface_text(
+                rules.lock_canonical_terms(rec.text, cleaned),
+                smart_formatting=cfg.smart_formatting,
+            ).strip()
+            if not cleaned:
+                return None
+            # Guard against severe Pass 2 truncation or runaway hallucination dropping/bloating Pass 1 words
+            old_words = len(rec.text.split())
+            new_words = len(cleaned.split())
+            is_en = (getattr(cfg, "source_language", "en") or "en").strip().lower() == "en"
+            if old_words >= 6 and (new_words < int(old_words * 0.35) or new_words > int(old_words * 3.5)):
+                return None
+            if is_en and 1 <= old_words < 6 and new_words > max(old_words * 3 + 4, 12):
+                return None
+            if is_en and old_words >= 4 and new_words < 2:
+                return None
+            if not passes_refiner_diff_guard(
+                rec.text,
+                cleaned,
+                min_retention=float(getattr(cfg, "refiner_min_word_retention", 0.40)),
+                source_language=str(getattr(cfg, "source_language", "en")),
+                rules=rules,
+            ):
+                return None
+            orig_stamp = rec.stamp
+            orig_speaker = rec.speaker
+            if entry_index > 0:
+                prev_rec = self._records[entry_index - 1]
+                within_turn = (
+                    rec.created_t <= 0.0
+                    or prev_rec.created_t <= 0.0
+                    or (rec.created_t - prev_rec.created_t) <= 25.0
                 )
-        if rec.polished and rec.text == cleaned:
-            return None
-        rec.stamp = orig_stamp
-        rec.speaker = orig_speaker
-        rec.text = cleaned
-        rec.polished = True
-        self._invalidate_grouped_from(entry_index)
+                if within_turn:
+                    cleaned = dedupe_boundary_overlap(
+                        prev_rec.text,
+                        cleaned,
+                        allow_single_word=(prev_rec.speaker == rec.speaker),
+                    )
+            if rec.polished and rec.text == cleaned:
+                return None
+            rec.stamp = orig_stamp
+            rec.speaker = orig_speaker
+            rec.text = cleaned
+            rec.polished = True
+            self._invalidate_grouped_from(entry_index)
+            formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
-        return rec.format_line()
+        return formatted_line
 
     def set_entry_translation(
         self,
@@ -1850,35 +1858,39 @@ class TranscriptLogger:
         cfg: OverlayConfig,
     ) -> str | None:
         """Attach an asynchronous translated subtitle suffix `[LANG: translation]` to a logged entry."""
-        if entry_index < 0 or entry_index >= len(self._records):
-            return None
         tr = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
         if not tr:
             return None
-        rec = self._records[entry_index]
         lg = (lang_code or "").strip().upper()
-        if rec.translation == tr and rec.translation_lang == lg:
-            return None
-        rec.translation = tr
-        rec.translation_lang = lg
-        self._invalidate_grouped_from(entry_index)
+        with self._records_lock:
+            if entry_index < 0 or entry_index >= len(self._records):
+                return None
+            rec = self._records[entry_index]
+            if rec.translation == tr and rec.translation_lang == lg:
+                return None
+            rec.translation = tr
+            rec.translation_lang = lg
+            self._invalidate_grouped_from(entry_index)
+            formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
-        return rec.format_line()
+        return formatted_line
 
     def replace_entry_speaker(self, entry_index: int, speaker_label: str, cfg: OverlayConfig) -> str | None:
         """Update a finalized transcript entry's speaker label retroactively (Pass 2 speaker polish)."""
-        if entry_index < 0 or entry_index >= len(self._records):
-            return None
         sp = speaker_label if cfg.speaker_id_enabled else ""
-        rec = self._records[entry_index]
-        if rec.speaker == sp:
-            return None
-        rec.speaker = sp
-        self._invalidate_grouped_from(entry_index)
+        with self._records_lock:
+            if entry_index < 0 or entry_index >= len(self._records):
+                return None
+            rec = self._records[entry_index]
+            if rec.speaker == sp:
+                return None
+            rec.speaker = sp
+            self._invalidate_grouped_from(entry_index)
+            formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
-        return rec.format_line()
+        return formatted_line
 
     def remap_speaker(self, old_label: str, new_label: str, cfg: OverlayConfig) -> bool:
         """Relabel all entries belonging to an auto-merged duplicate speaker."""
@@ -1886,18 +1898,19 @@ class TranscriptLogger:
             return False
         changed = False
         first_changed_idx: int | None = None
-        if self._cur_speaker == old_label:
-            self._cur_speaker = new_sp = new_label
-            _ = new_sp
-            changed = True
-        for idx_r, rec in enumerate(self._records):
-            if rec.speaker == old_label:
-                rec.speaker = new_label
-                if first_changed_idx is None:
-                    first_changed_idx = idx_r
+        with self._records_lock:
+            if self._cur_speaker == old_label:
+                self._cur_speaker = new_sp = new_label
+                _ = new_sp
                 changed = True
-        if changed and first_changed_idx is not None:
-            self._invalidate_grouped_from(first_changed_idx)
+            for idx_r, rec in enumerate(self._records):
+                if rec.speaker == old_label:
+                    rec.speaker = new_label
+                    if first_changed_idx is None:
+                        first_changed_idx = idx_r
+                    changed = True
+            if changed and first_changed_idx is not None:
+                self._invalidate_grouped_from(first_changed_idx)
         if changed and self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
         return changed
@@ -1950,10 +1963,11 @@ class TranscriptLogger:
         self._cur_word_times.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
-        idx = len(self._records)
-        self._records.append(rec)
-        self._append_grouped_cache(rec)
-        line = rec.format_line()
+        with self._records_lock:
+            idx = len(self._records)
+            self._records.append(rec)
+            self._append_grouped_cache(rec)
+            line = rec.format_line()
         if self._should_write_disk(cfg):
             self._has_pending_snapshot = False
             if self.session_file is None or (not self._bound_file and self.session_file.parent != self.target_dir(cfg)):
@@ -1964,15 +1978,22 @@ class TranscriptLogger:
             self._dirty = True
         return idx, line
 
-    def _write_payload_atomic(self, target: Path, payload: str, seq: int) -> None:
+    def _materialize_grouped_payload(self) -> str:
+        with self._records_lock:
+            if not self._records:
+                return ""
+            return "\n".join(self._get_grouped()) + "\n"
+
+    def _write_payload_atomic(self, target: Path, payload: str | None, seq: int) -> None:
         with self._disk_io_lock:
             if seq > 0 and seq <= self._disk_written_seq:
                 return
+            text_payload = self._materialize_grouped_payload() if payload is None else payload
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(target.suffix + ".tmp")
             try:
                 with tmp.open("w", encoding="utf-8", newline="\n") as f:
-                    f.write(payload)
+                    f.write(text_payload)
                 tmp.replace(target)
             except Exception:
                 try:
@@ -2007,13 +2028,12 @@ class TranscriptLogger:
                     logger.warning("Background transcript write failed (%s): %s", target, exc)
 
     def _schedule_disk_rewrite(self) -> None:
-        if self.session_file is None:
-            return
-        payload = ("\n".join(self._get_grouped()) + "\n") if self._records else ""
         target = self.session_file
+        if target is None:
+            return
         with self._disk_cond:
             self._disk_write_seq += 1
-            self._pending_disk_write = (target, payload, self._disk_write_seq)
+            self._pending_disk_write = (target, None, self._disk_write_seq)
             if self._disk_thread is None or not self._disk_thread.is_alive():
                 self._disk_stop = False
                 self._disk_thread = threading.Thread(

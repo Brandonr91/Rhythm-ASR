@@ -13,6 +13,7 @@ Architecture:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from importlib.resources import files
@@ -50,13 +51,15 @@ class AudioLeveler:
     def process(self, audio: np.ndarray) -> np.ndarray:
         if audio.size == 0:
             return audio
-        rms = float(np.sqrt(np.mean(audio * audio)))
+        flat = audio if audio.ndim == 1 else audio.reshape(-1)
+        rms = math.sqrt(float(np.dot(flat, flat)) / float(flat.size))
         if rms > 0.005:
             desired = max(self.min_gain, min(self.max_gain, self.target_rms / rms))
             alpha = 0.25 if desired < self.gain else 0.08  # fast attack, smooth release
             self.gain = (1.0 - alpha) * self.gain + alpha * desired
         scaled = audio * self.gain
-        if float(np.max(np.abs(scaled))) > 0.95:
+        peak = max(-float(audio.min()), float(audio.max())) * self.gain
+        if peak > 0.95:
             scaled = np.tanh(scaled).astype(np.float32, copy=False)
         return scaled.astype(np.float32, copy=False)
 
@@ -95,6 +98,11 @@ class ParakeetUnifiedEngine:
         self._tok_arr = np.zeros((1, 1), dtype=np.int32)
         self._len1_arr = np.array([1], dtype=np.int32)
         self._enc_len_arr = np.zeros((1,), dtype=np.int64)
+        self._enc_in_flat = np.zeros(128 * (self.left + MAX_CHUNKS * SUB + 16), dtype=np.float32)
+        self.enc_out: list[str] = ["outputs"]
+        self.dec_out_names: list[str] = []
+        self.joi_in: list[str] = ["encoder_outputs", "decoder_outputs"]
+        self.joi_out: list[str] = ["outputs"]
         self._pre_buf = np.zeros(8192, dtype=np.float32)
         self._pre_start = 0
         self._pre_end = 256
@@ -157,7 +165,11 @@ class ParakeetUnifiedEngine:
         self.joi = ort.InferenceSession(
             str(self.model_dir / "joiner.onnx"), make_opts(1), providers=["CPUExecutionProvider"]
         )
+        self.enc_out = [o.name for o in self.enc.get_outputs()]
         self.dec_in = [i.name for i in self.dec.get_inputs()]
+        self.dec_out_names = [o.name for o in self.dec.get_outputs()]
+        self.joi_in = [i.name for i in self.joi.get_inputs()]
+        self.joi_out = [o.name for o in self.joi.get_outputs()]
 
         self.tokens: dict[int, str] = {}
         for line in (self.model_dir / "tokens.txt").read_text(encoding="utf-8").splitlines():
@@ -277,7 +289,8 @@ class ParakeetUnifiedEngine:
         span_start = self._pre_start + first
         span = self._pre_buf[span_start : span_start + (n_ready - 1) * HOP + 512]
         frames = np.lib.stride_tricks.sliding_window_view(span, 512)[::HOP][:n_ready] * self.window
-        spec = np.abs(np.fft.rfft(frames, 512)).astype(np.float32) ** 2
+        fft_c = np.fft.rfft(frames, 512)
+        spec = (fft_c.real * fft_c.real + fft_c.imag * fft_c.imag).astype(np.float32)
         mel = np.log(spec @ self.fbank + 2**-24).astype(np.float32)
 
         if self._feat_end + n_ready > self._feat_buf.shape[0]:
@@ -317,11 +330,17 @@ class ParakeetUnifiedEngine:
             w = np.concatenate([np.zeros((-a, 128), dtype=np.float32), w])
         w = (w - w.mean(0, keepdims=True)) / (w.std(0, keepdims=True) + 1e-5)
 
-        self._enc_len_arr[0] = w.shape[0]
+        t_len = w.shape[0]
+        need_elems = 128 * t_len
+        if need_elems > self._enc_in_flat.size:
+            self._enc_in_flat = np.zeros(max(need_elems, self._enc_in_flat.size * 2), dtype=np.float32)
+        enc_in = self._enc_in_flat[:need_elems].reshape((1, 128, t_len))
+        np.copyto(enc_in[0], w.T, casting="unsafe")
+        self._enc_len_arr[0] = t_len
         enc = self.enc.run(
-            None,
+            self.enc_out,
             {
-                "audio_signal": w.T[None].astype(np.float32, copy=False),
+                "audio_signal": enc_in,
                 "length": self._enc_len_arr,
             },
         )[0]
@@ -329,11 +348,13 @@ class ParakeetUnifiedEngine:
         first = self.left // SUB
         committed: list[str] = []
         new_phrase = False
+        joi_in0, joi_in1 = self.joi_in[0], self.joi_in[1]
+        joi_out = self.joi_out
         for f in range(first, first + chunks):
-            et = enc[:, :, f : f + 1]
+            et = np.ascontiguousarray(enc[:, :, f : f + 1])
             for _ in range(MAX_SYMBOLS):
                 logits = self.joi.run(
-                    None, {"encoder_outputs": et, "decoder_outputs": self.dec_out}
+                    joi_out, {joi_in0: et, joi_in1: self.dec_out}
                 )[0]
                 idx = int(np.argmax(logits.reshape(-1)[: self.blank + 1]))
                 if idx == self.blank:
@@ -350,7 +371,7 @@ class ParakeetUnifiedEngine:
     def _decode_step(self, token: int, s0: np.ndarray, s1: np.ndarray):
         self._tok_arr[0, 0] = token
         out = self.dec.run(
-            None,
+            self.dec_out_names or None,
             {
                 self.dec_in[0]: self._tok_arr,
                 self.dec_in[1]: self._len1_arr,

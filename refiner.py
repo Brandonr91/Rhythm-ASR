@@ -48,6 +48,32 @@ COHERE_2B_REFINER_DIR = REFINER_ROOT / "cohere-transcribe-2.0"
 COHERE_NANO_REFINER_DIR = REFINER_ROOT / "cohere-transcribe-2.0-nano"
 
 
+def _release_onnx_asr_sessions(model_obj: Any) -> None:
+    """Deterministically clear ONNX Runtime session references inside refiner wrappers."""
+    if model_obj is None:
+        return
+    if hasattr(model_obj, "unload"):
+        try:
+            model_obj.unload()
+        except Exception:
+            pass
+    targets = [model_obj]
+    inner_asr = getattr(model_obj, "asr", None)
+    if inner_asr is not None and inner_asr is not model_obj:
+        targets.append(inner_asr)
+    for pre_attr in ("preprocessor", "_preprocessor"):
+        pre_obj = getattr(model_obj, pre_attr, None)
+        if pre_obj is not None and pre_obj not in targets:
+            targets.append(pre_obj)
+    for obj in targets:
+        for attr in ("_encoder", "_decoder", "_joiner", "_preprocessor", "_model", "_session"):
+            if hasattr(obj, attr):
+                try:
+                    setattr(obj, attr, None)
+                except Exception:
+                    pass
+
+
 class TranscriptRefiner:
     """Runs offline Cohere 2B/Nano, Parakeet TDT v2/v3, or Canary-1B-v2 asynchronously."""
 
@@ -104,6 +130,7 @@ class TranscriptRefiner:
         self._prewarm_pending: bool = False
         self._tr_context: deque[str] = deque(maxlen=4)
         self._translated_src_norm: OrderedDict[int, str] = OrderedDict()
+        self._llm_fn_sig_cache: tuple[object, int] | None = None
         self.on_telemetry: Callable[[str, dict], None] | None = None
 
     def current_epoch(self) -> int:
@@ -218,11 +245,8 @@ class TranscriptRefiner:
                 self.active_provider = ""
                 self.active_model = ""
                 self.active_precision = ""
-            if model is not None and hasattr(model, "unload"):
-                try:
-                    model.unload()  # type: ignore[union-attr]
-                except Exception:
-                    pass
+            if model is not None:
+                _release_onnx_asr_sessions(model)
         if prev:
             logger.info("Unloaded 2nd-pass refiner (%s)", prev)
 
@@ -359,6 +383,7 @@ class TranscriptRefiner:
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
         opts.enable_mem_pattern = False
+        opts.enable_cpu_mem_arena = False
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
 
@@ -418,6 +443,7 @@ class TranscriptRefiner:
                 self.active_precision = prec
                 stale = False
         if stale:
+            _release_onnx_asr_sessions(loaded_model)
             logger.info("Discarded stale 2nd-pass refiner load (%s/%s)", kind, prec)
             return 0.0
 
@@ -897,6 +923,23 @@ class TranscriptRefiner:
             return ast_out, tgt
         return "", ""
 
+    def _resolve_llm_fn_call_mode(self, fn: Callable[..., str]) -> int:
+        """Cache inspect.signature dispatch mode (2=context_lines, 1=4-arg cancel_evt, 0=3-arg)."""
+        cached = self._llm_fn_sig_cache
+        if cached is not None and cached[0] is fn:
+            return cached[1]
+        mode = 0
+        try:
+            params = inspect.signature(fn).parameters
+            if "context_lines" in params:
+                mode = 2
+            elif len(params) >= 4:
+                mode = 1
+        except (ValueError, TypeError):
+            mode = 0
+        self._llm_fn_sig_cache = (fn, mode)
+        return mode
+
     def _invoke_llm_translate(
         self,
         text: str,
@@ -908,16 +951,16 @@ class TranscriptRefiner:
         if fn is None or not text.strip():
             return ""
         ctx_lines = self._snapshot_tr_context(exclude_text=text)
+        call_mode = self._resolve_llm_fn_call_mode(fn)
         try:
-            sig = inspect.signature(fn)
-            params = sig.parameters
-            if "context_lines" in params:
+            if call_mode == 2:
                 out = fn(text, src, tgt, cancel_evt, context_lines=ctx_lines)  # type: ignore[call-arg]
-            elif len(params) >= 4:
+            elif call_mode == 1:
                 out = fn(text, src, tgt, cancel_evt)  # type: ignore[call-arg]
             else:
                 out = fn(text, src, tgt)
-        except (ValueError, TypeError):
+        except TypeError:
+            self._llm_fn_sig_cache = (fn, 0)
             out = fn(text, src, tgt)
         cleaned = sanitize_subtitle_translation(out or "", source_text=text, target_lang=tgt)
         if cleaned:

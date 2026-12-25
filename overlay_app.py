@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from dataclasses import asdict
+from dataclasses import asdict, replace as dc_replace
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -371,7 +371,8 @@ class IdleSilenceGate:
         """Return (action, audio): 'feed' (active/woke), 'flush' (enter sleep), or 'skip' (asleep)."""
         if pcm_16k.size == 0:
             return ("skip", pcm_16k)
-        rms = float(np.sqrt(np.mean(pcm_16k * pcm_16k)))
+        flat = pcm_16k if pcm_16k.ndim == 1 else pcm_16k.reshape(-1)
+        rms = math.sqrt(float(np.dot(flat, flat)) / float(flat.size))
         if rms >= self.rms_thresh:
             self.silent_s = 0.0
             if self.sleeping:
@@ -489,7 +490,7 @@ class StandbyAudioWatchdog(QObject):
                             pcm = np.frombuffer(raw, dtype=np.float32)
                             if pcm.size == 0:
                                 continue
-                            rms = float(np.sqrt(np.mean(pcm * pcm)))
+                            rms = math.sqrt(float(np.dot(pcm, pcm)) / float(pcm.size))
                             with self._tracker_lock:
                                 triggered = self._tracker.update(rms, dt_s, time.monotonic())
                                 remind_s = float(self._tracker.remind_s)
@@ -572,7 +573,7 @@ class CaptureWorker(QObject):
         self._engine_cfg_lock = threading.Lock()
         self._pending_engine_cfg: tuple[int, int, bool] | None = None
         self._utt_lock = threading.Lock()
-        self._utt_chunks: list[np.ndarray] = []
+        self._utt_chunks: deque[np.ndarray] = deque()
         self._utt_len: int = 0
         self.replay_buf = AudioRingBuffer(
             enabled=bool(cfg.replay_buffer_enabled),
@@ -624,7 +625,7 @@ class CaptureWorker(QObject):
             self._utt_chunks.append(pcm_16k)
             self._utt_len += pcm_16k.size
             while self._utt_len > self.MAX_UTTERANCE_SAMPLES and len(self._utt_chunks) > 1:
-                dropped = self._utt_chunks.pop(0)
+                dropped = self._utt_chunks.popleft()
                 self._utt_len -= dropped.size
 
     def start(self) -> None:
@@ -846,6 +847,7 @@ class CaptureWorker(QObject):
                                 f"Listening: {label} ({ep_short} {step_ms}ms+{look_ms}ms, {block_ms}ms block{sp_tag})",
                             )
 
+                            last_sp_ver = getattr(self.diarizer, "speakers_version", -1)
                             last_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
                             self.speakers_changed.emit()
                             silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
@@ -919,10 +921,13 @@ class CaptureWorker(QObject):
                                             sp_load_failed = not sp_ready
                                     if sp_ready:
                                         speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
-                                        cur_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
-                                        if cur_sp_ids != last_sp_ids:
-                                            last_sp_ids = cur_sp_ids
-                                            self.speakers_changed.emit()
+                                        cur_sp_ver = getattr(self.diarizer, "speakers_version", -1)
+                                        if cur_sp_ver < 0 or cur_sp_ver != last_sp_ver:
+                                            last_sp_ver = cur_sp_ver
+                                            cur_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
+                                            if cur_sp_ids != last_sp_ids:
+                                                last_sp_ids = cur_sp_ids
+                                                self.speakers_changed.emit()
                                 else:
                                     sp_load_failed = False
 
@@ -1073,11 +1078,16 @@ class CaptionOverlay(QWidget):
 
         self._flash_timer = QTimer(self, singleShot=True, timeout=self._end_flash)
         self._hover_poll = QTimer(self, interval=150, timeout=self._poll_hover)
-        self._hover_poll.start()
         self._topmost_timer = QTimer(self, interval=2000, timeout=self._keep_topmost)
-        self._topmost_timer.start()
 
         self.apply_config(initial=True)
+
+    def stop_timers(self) -> None:
+        self._hover_poll.stop()
+        self._topmost_timer.stop()
+        self._flash_timer.stop()
+        self._fade_anim.stop()
+        self._scroll_anim.stop()
 
     def make_fits_fn(self, *, scale: float = 1.0):
         if scale < 0.99:
@@ -1196,8 +1206,15 @@ class CaptionOverlay(QWidget):
             x = self.x()
             y = self.geometry().bottom() + 1 - h
         self.setGeometry(x, y, w, h)
-        self._apply_lock()
         self.setVisible(self.cfg.visible)
+        self._apply_lock()
+        if self.cfg.visible:
+            if not self._topmost_timer.isActive():
+                self._topmost_timer.start()
+        else:
+            self._topmost_timer.stop()
+            self._hover_poll.stop()
+            self._hover = False
         self.update()
 
     @staticmethod
@@ -1210,7 +1227,7 @@ class CaptionOverlay(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, self.cfg.locked)
         if was_visible:
             self.show()
-        if self.cfg.locked:
+        if self.cfg.locked or not self.cfg.visible:
             self._hover_poll.stop()
             if self._hover:
                 self._hover = False
@@ -1736,8 +1753,17 @@ class QtBridgeAdapter(QObject):
             with self._lock:
                 self._pending_futures.discard(fut)
 
+    def get_allowed_origins(self) -> tuple[str, ...]:
+        return tuple(self.ctrl.cfg.web_bridge_allowed_origins)
+
     def get_config(self) -> OverlayConfig:
-        return OverlayConfig(**asdict(self.ctrl.cfg))
+        c = self.ctrl.cfg
+        return dc_replace(
+            c,
+            summary_modules=dict(c.summary_modules),
+            enabled_vocab_packs=list(c.enabled_vocab_packs),
+            web_bridge_allowed_origins=list(c.web_bridge_allowed_origins),
+        )
 
     def get_vram_mb(self) -> int:
         if self._cached_vram_mb is None:
@@ -2192,10 +2218,13 @@ class OverlayApp(QObject):
             )
         return out
 
-    def _set_overlay_lines(self, dlines: list[DisplayLine]) -> None:
-        self._logical_caption_lines = list(dlines)
+    def _set_overlay_lines(self, dlines: list[DisplayLine], *, force_publish: bool = False) -> None:
+        new_lines = list(dlines)
+        unchanged = (not force_publish) and (new_lines == self._logical_caption_lines)
+        self._logical_caption_lines = new_lines
         self.overlay.set_lines(dlines)
-        self._publish_captions()
+        if not unchanged:
+            self._publish_captions()
 
     def _publish_captions(self) -> None:
         if self.web_bridge._ws_clients_count <= 0:
@@ -2224,22 +2253,30 @@ class OverlayApp(QObject):
 
     def _serialize_speakers(self) -> list[dict]:
         out: list[dict] = []
+        rank_all_fn = getattr(self.diarizer, "rank_all_merge_targets", None)
+        all_ranked: dict[str, list[tuple[str, str, float, bool]]] | None = (
+            rank_all_fn() if callable(rank_all_fn) else None
+        )
         has_rank = callable(getattr(self.diarizer, "rank_merge_targets", None))
         for sid, lbl in self.diarizer.list_speakers():
             candidates: list[dict] = []
-            if has_rank:
-                for tgt_id, tgt_lbl, sim, is_unseen_saved in self.diarizer.rank_merge_targets(sid):
-                    sim_val = float(sim)
-                    if not math.isfinite(sim_val):
-                        sim_val = 0.0
-                    candidates.append(
-                        {
-                            "id": tgt_id,
-                            "label": tgt_lbl,
-                            "similarity": round(max(0.0, min(1.0, sim_val)), 3),
-                            "is_saved": bool(is_unseen_saved),
-                        }
-                    )
+            raw_cands = (
+                all_ranked.get(sid, [])
+                if all_ranked is not None
+                else (self.diarizer.rank_merge_targets(sid) if has_rank else [])
+            )
+            for tgt_id, tgt_lbl, sim, is_unseen_saved in raw_cands:
+                sim_val = float(sim)
+                if not math.isfinite(sim_val):
+                    sim_val = 0.0
+                candidates.append(
+                    {
+                        "id": tgt_id,
+                        "label": tgt_lbl,
+                        "similarity": round(max(0.0, min(1.0, sim_val)), 3),
+                        "is_saved": bool(is_unseen_saved),
+                    }
+                )
             out.append(
                 {
                     "id": sid,
@@ -2262,14 +2299,14 @@ class OverlayApp(QObject):
             },
         )
 
-    def _render_buffer(self) -> None:
+    def _render_buffer(self, *, force_publish: bool = False) -> None:
         dlines = self.buffer.display_lines(
             self.cfg,
             fits_px=self.overlay.make_fits_fn(),
             resolve_name=self.diarizer.display_name,
             fits_tr_px=self.overlay.make_fits_fn(scale=0.86),
         )
-        self._set_overlay_lines(dlines)
+        self._set_overlay_lines(dlines, force_publish=force_publish)
 
     def _notify_tray(
         self,
@@ -2526,7 +2563,7 @@ class OverlayApp(QObject):
         old_label = self.diarizer.display_name(speaker_id)
         self.diarizer.rename(speaker_id, clean)
         new_label = self.diarizer.display_name(speaker_id)
-        self._render_buffer()
+        self._render_buffer(force_publish=True)
         tx_changed = self.transcript.remap_speaker(old_label, new_label, self.cfg)
         if self.settings_win and self.settings_win.isVisible():
             if tx_changed:
@@ -3159,7 +3196,7 @@ class OverlayApp(QObject):
         )
         self._sync_keyword_watch()
         self.overlay.apply_config()
-        self._render_buffer()
+        self._render_buffer(force_publish=True)
         self._sync_menus()
         if notify_bridge:
             self._publish_config()
@@ -3720,8 +3757,16 @@ class OverlayApp(QObject):
                 self._analyzer_dialog = None
 
     def _cleanup(self) -> None:
+        self._tick_timer.stop()
+        self.overlay.stop_timers()
         self.hotkeys.unregister()
         self.telemetry.close()
+        if self.settings_win is not None:
+            try:
+                self.settings_win.close()
+            except Exception:
+                pass
+            self.settings_win = None
         if self._save_dialog is not None:
             self._save_dialog.close()
             self._save_dialog = None

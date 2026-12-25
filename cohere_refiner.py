@@ -116,7 +116,8 @@ def extract_cohere_features(pcm_16k: np.ndarray) -> np.ndarray:
     padded = np.pad(emph, (pad, pad), mode="constant")
     n_stft_frames = (padded.size - N_FFT) // HOP_LENGTH + 1
     frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP_LENGTH][:n_stft_frames] * _HANN_WIN_512
-    spec_power = np.abs(np.fft.rfft(frames, N_FFT)).astype(np.float32) ** 2
+    fft_c = np.fft.rfft(frames, N_FFT)
+    spec_power = (fft_c.real * fft_c.real + fft_c.imag * fft_c.imag).astype(np.float32)
     mel = np.log(spec_power @ _SLANEY_FBANK + LOG_ZERO_GUARD).astype(np.float32)
 
     # Match features_lengths = floor_divide(audio_len + n_fft - n_fft, hop_length)

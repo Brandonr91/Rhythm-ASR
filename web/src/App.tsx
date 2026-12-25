@@ -1,13 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnalyzerTab } from "./components/AnalyzerTab";
 import { maybeFireBrowserKeywordNotification } from "./lib/keywordWatch";
 import { MarkdownView } from "./lib/markdown";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
-import { SettingsTab } from "./components/SettingsTab";
-import { SetupWizard } from "./components/SetupWizard";
-import { SpeakersTab } from "./components/SpeakersTab";
 import { VirtualLog } from "./components/VirtualLog";
+
+const LazyAnalyzerTab = React.lazy(() =>
+  import("./components/AnalyzerTab").then((m) => ({ default: m.AnalyzerTab }))
+);
+const LazySettingsTab = React.lazy(() =>
+  import("./components/SettingsTab").then((m) => ({ default: m.SettingsTab }))
+);
+const LazySetupWizard = React.lazy(() =>
+  import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard }))
+);
+const LazySpeakersTab = React.lazy(() =>
+  import("./components/SpeakersTab").then((m) => ({ default: m.SpeakersTab }))
+);
 import {
   BridgeApiError,
   BridgeClient,
@@ -108,10 +117,71 @@ export function App(): React.ReactElement {
   const recapJobIdRef = useRef<number | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const anChunkBufRef = useRef("");
+  const anChunkRafRef = useRef<number | null>(null);
+  const recapChunkBufRef = useRef("");
+  const recapChunkRafRef = useRef<number | null>(null);
   const probeSeqRef = useRef(0);
   const remotePairPromptedRef = useRef(false);
   const captionStageRef = useRef<HTMLDivElement | null>(null);
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
+
+  const flushAnChunks = useCallback(() => {
+    if (anChunkRafRef.current !== null) {
+      window.cancelAnimationFrame(anChunkRafRef.current);
+      anChunkRafRef.current = null;
+    }
+    const pending = anChunkBufRef.current;
+    if (pending) {
+      anChunkBufRef.current = "";
+      setAnMarkdown((prev) => prev + pending);
+    }
+  }, []);
+
+  const resetAnChunks = useCallback(() => {
+    if (anChunkRafRef.current !== null) {
+      window.cancelAnimationFrame(anChunkRafRef.current);
+      anChunkRafRef.current = null;
+    }
+    anChunkBufRef.current = "";
+  }, []);
+
+  const flushRecapChunks = useCallback(() => {
+    if (recapChunkRafRef.current !== null) {
+      window.cancelAnimationFrame(recapChunkRafRef.current);
+      recapChunkRafRef.current = null;
+    }
+    const pending = recapChunkBufRef.current;
+    if (pending) {
+      recapChunkBufRef.current = "";
+      setRecapMarkdown((prev) => prev + pending);
+    }
+  }, []);
+
+  const resetRecapChunks = useCallback(() => {
+    if (recapChunkRafRef.current !== null) {
+      window.cancelAnimationFrame(recapChunkRafRef.current);
+      recapChunkRafRef.current = null;
+    }
+    recapChunkBufRef.current = "";
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      if (anChunkRafRef.current !== null) {
+        window.cancelAnimationFrame(anChunkRafRef.current);
+        anChunkRafRef.current = null;
+      }
+      if (recapChunkRafRef.current !== null) {
+        window.cancelAnimationFrame(recapChunkRafRef.current);
+        recapChunkRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!initialPair?.token) return;
@@ -358,6 +428,7 @@ export function App(): React.ReactElement {
             }
             if (jid !== null && anJobIdRef.current !== jid) {
               anJobIdRef.current = jid;
+              resetAnChunks();
               setAnMarkdown("");
               setAnError("");
             }
@@ -370,8 +441,18 @@ export function App(): React.ReactElement {
             if (jid !== null && anJobIdRef.current !== null && jid !== anJobIdRef.current) {
               break;
             }
-            if (typeof data.token === "string") {
-              setAnMarkdown((prev) => prev + data.token);
+            if (typeof data.token === "string" && data.token.length > 0) {
+              anChunkBufRef.current += data.token;
+              if (anChunkRafRef.current === null) {
+                anChunkRafRef.current = window.requestAnimationFrame(() => {
+                  anChunkRafRef.current = null;
+                  const chunk = anChunkBufRef.current;
+                  if (chunk) {
+                    anChunkBufRef.current = "";
+                    setAnMarkdown((prev) => prev + chunk);
+                  }
+                });
+              }
             }
             break;
           }
@@ -383,7 +464,10 @@ export function App(): React.ReactElement {
             setAnRunning(false);
             setAnStatus("Analysis complete");
             if (typeof data.markdown === "string") {
+              resetAnChunks();
               setAnMarkdown(data.markdown);
+            } else {
+              flushAnChunks();
             }
             break;
           }
@@ -392,6 +476,7 @@ export function App(): React.ReactElement {
             if (jid !== null && anJobIdRef.current !== null && jid !== anJobIdRef.current) {
               break;
             }
+            flushAnChunks();
             setAnRunning(false);
             const cancelled = Boolean(data.cancelled);
             setAnStatus(cancelled ? "Cancelled" : "Failed");
@@ -408,6 +493,7 @@ export function App(): React.ReactElement {
             }
             if (jid !== null && cur !== jid) {
               recapJobIdRef.current = jid;
+              resetRecapChunks();
               setRecapMarkdown("");
               setRecapError("");
             }
@@ -425,8 +511,18 @@ export function App(): React.ReactElement {
             if (jid !== null && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
               break;
             }
-            if (typeof data.token === "string") {
-              setRecapMarkdown((prev) => prev + data.token);
+            if (typeof data.token === "string" && data.token.length > 0) {
+              recapChunkBufRef.current += data.token;
+              if (recapChunkRafRef.current === null) {
+                recapChunkRafRef.current = window.requestAnimationFrame(() => {
+                  recapChunkRafRef.current = null;
+                  const chunk = recapChunkBufRef.current;
+                  if (chunk) {
+                    recapChunkBufRef.current = "";
+                    setRecapMarkdown((prev) => prev + chunk);
+                  }
+                });
+              }
             }
             break;
           }
@@ -438,7 +534,10 @@ export function App(): React.ReactElement {
             setRecapRunning(false);
             setRecapStatus("Recap ready");
             if (typeof data.markdown === "string") {
+              resetRecapChunks();
               setRecapMarkdown(data.markdown);
+            } else {
+              flushRecapChunks();
             }
             setRecapMeta((prev) => ({
               windowMin: typeof data.window_min === "number" ? data.window_min : prev.windowMin,
@@ -452,6 +551,7 @@ export function App(): React.ReactElement {
             if (jid !== null && jid !== 0 && recapJobIdRef.current !== null && jid !== recapJobIdRef.current) {
               break;
             }
+            flushRecapChunks();
             setRecapRunning(false);
             if (typeof data.window_min === "number") {
               const wm = data.window_min;
@@ -482,7 +582,18 @@ export function App(): React.ReactElement {
       },
     });
     return dispose;
-  }, [bridgeUrl, client, connMode, probeAndConnect, token]);
+  }, [
+    bridgeUrl,
+    client,
+    connMode,
+    flushAnChunks,
+    flushRecapChunks,
+    notify,
+    probeAndConnect,
+    resetAnChunks,
+    resetRecapChunks,
+    token,
+  ]);
 
   const handlePatchConfig = useCallback(
     async (patch: Partial<OverlayConfig>) => {
@@ -544,6 +655,7 @@ export function App(): React.ReactElement {
 
   const handleStartAnalyze = useCallback(
     async (params: Record<string, unknown>) => {
+      resetAnChunks();
       setAnError("");
       setAnMarkdown("");
       setAnStatus("Starting analysis...");
@@ -559,7 +671,7 @@ export function App(): React.ReactElement {
         setAnError(err instanceof Error ? err.message : "Failed to start analysis");
       }
     },
-    [client]
+    [client, resetAnChunks]
   );
 
   const handleCancelAnalyze = useCallback(async () => {
@@ -600,16 +712,18 @@ export function App(): React.ReactElement {
     [bridgeUrl, probeAndConnect, token]
   );
 
-  const handleDisconnect = () => {
+  const handleDisconnect = useCallback(() => {
     saveStoredToken(bridgeUrl, "");
     setToken("");
     setSnapshot(null);
     setCaptions([]);
+    resetAnChunks();
     setAnRunning(false);
     setAnStatus("");
     setAnMarkdown("");
     setAnError("");
     anJobIdRef.current = null;
+    resetRecapChunks();
     setRecapRunning(false);
     setRecapStatus("");
     setRecapMarkdown("");
@@ -617,7 +731,38 @@ export function App(): React.ReactElement {
     recapJobIdRef.current = null;
     setConnMode("unpaired");
     notify("Disconnected from Rhythm-ASR.");
-  };
+  }, [bridgeUrl, notify, resetAnChunks, resetRecapChunks]);
+
+  const handlePatchConfigVoid = useCallback(
+    (patch: Partial<OverlayConfig>) => {
+      void handlePatchConfig(patch);
+    },
+    [handlePatchConfig]
+  );
+
+  const handleToggleLogging = useCallback(() => {
+    void handleAction("toggle_logging");
+  }, [handleAction]);
+
+  const handleSaveTranscript = useCallback(
+    (fn: string) => {
+      void handleAction("save_transcript", { filename: fn });
+    },
+    [handleAction]
+  );
+
+  const handleClearTranscript = useCallback(() => {
+    void handleAction("clear_transcript");
+  }, [handleAction]);
+
+  const handleOpenWizard = useCallback(() => {
+    setShowWizard(true);
+  }, []);
+
+  const handleCloseWizard = useCallback(() => {
+    markWizardDone();
+    setShowWizard(false);
+  }, []);
 
   const handleCopyObsUrl = useCallback(async () => {
     const url = buildObsBrowserSourceUrl(bridgeUrl, token);
@@ -636,6 +781,7 @@ export function App(): React.ReactElement {
           ? overrideMin
           : Number(snapshot?.config.recap_window_min) || 5;
       const winMin = Math.max(1, Math.min(30, Math.round(rawMin) || 5));
+      resetRecapChunks();
       setRecapRunning(true);
       setRecapError("");
       setRecapMarkdown("");
@@ -660,7 +806,7 @@ export function App(): React.ReactElement {
         setRecapError(msg);
       }
     },
-    [client, snapshot?.config.recap_window_min]
+    [client, resetRecapChunks, snapshot?.config.recap_window_min]
   );
 
   const handleRecapWindowSelect = useCallback(
@@ -777,17 +923,19 @@ export function App(): React.ReactElement {
       activeDeviceLabel: "",
       metaSuffix: "",
     };
-  }, [snapshot]);
+  }, [snapshot?.running, snapshot?.status]);
 
+  const snapDevices = snapshot?.devices;
+  const snapCurDevice = snapshot?.config.device;
   const topbarDevices = useMemo(() => {
-    if (!snapshot) return [];
-    const list = [...snapshot.devices];
-    const cur = snapshot.config.device || "";
+    if (!snapDevices) return [];
+    const list = [...snapDevices];
+    const cur = snapCurDevice || "";
     if (cur && !list.includes(cur)) {
       list.unshift(cur);
     }
     return list;
-  }, [snapshot]);
+  }, [snapCurDevice, snapDevices]);
 
   return (
     <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
@@ -1169,9 +1317,9 @@ export function App(): React.ReactElement {
                 boundFilename={snapshot.bound_filename}
                 hasUnsaved={snapshot.has_unsaved}
                 speakers={snapshot.speakers}
-                onToggleLogging={() => void handleAction("toggle_logging")}
-                onSaveTranscript={(fn) => void handleAction("save_transcript", { filename: fn })}
-                onClearTranscript={() => void handleAction("clear_transcript")}
+                onToggleLogging={handleToggleLogging}
+                onSaveTranscript={handleSaveTranscript}
+                onClearTranscript={handleClearTranscript}
                 onAction={handleAction}
                 onNotify={notify}
               />
@@ -1180,74 +1328,97 @@ export function App(): React.ReactElement {
 
           {activeTab === "speakers" ? (
             <div id="panel-speakers" role="tabpanel" aria-labelledby="tab-speakers">
-              <SpeakersTab
-                speakers={snapshot.speakers}
-                savedVoiceprints={snapshot.saved_voiceprints}
-                savedVoiceprintsMeta={snapshot.saved_voiceprints_meta}
-                config={snapshot.config}
-                onAction={handleAction}
-                onPatchConfig={(p) => void handlePatchConfig(p)}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="panel" style={{ color: "var(--text-muted)" }}>
+                    Loading speakers...
+                  </div>
+                }
+              >
+                <LazySpeakersTab
+                  speakers={snapshot.speakers}
+                  savedVoiceprints={snapshot.saved_voiceprints}
+                  savedVoiceprintsMeta={snapshot.saved_voiceprints_meta}
+                  config={snapshot.config}
+                  onAction={handleAction}
+                  onPatchConfig={handlePatchConfigVoid}
+                />
+              </React.Suspense>
             </div>
           ) : null}
 
           {activeTab === "analyzer" ? (
             <div id="panel-analyzer" role="tabpanel" aria-labelledby="tab-analyzer">
-              <AnalyzerTab
-                client={client}
-                config={snapshot.config}
-                modulesMeta={snapshot.analysis_modules || []}
-                speakers={snapshot.speakers}
-                transcriptCount={snapshot.transcript_count}
-                running={anRunning}
-                statusText={anStatus}
-                markdown={anMarkdown}
-                errorText={anError}
-                speakerFocusId={anSpeakerFocusId}
-                onSpeakerFocusIdChange={setAnSpeakerFocusId}
-                isolateSpeaker={anIsolateSpeaker}
-                onIsolateSpeakerChange={setAnIsolateSpeaker}
-                customPrompt={anCustomPrompt}
-                onCustomPromptChange={setAnCustomPrompt}
-                onPatchConfig={(p) => void handlePatchConfig(p)}
-                onStartAnalyze={handleStartAnalyze}
-                onCancelAnalyze={handleCancelAnalyze}
-                onNotify={notify}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="panel" style={{ color: "var(--text-muted)" }}>
+                    Loading analyzer...
+                  </div>
+                }
+              >
+                <LazyAnalyzerTab
+                  client={client}
+                  config={snapshot.config}
+                  modulesMeta={snapshot.analysis_modules || []}
+                  speakers={snapshot.speakers}
+                  transcriptCount={snapshot.transcript_count}
+                  running={anRunning}
+                  statusText={anStatus}
+                  markdown={anMarkdown}
+                  errorText={anError}
+                  speakerFocusId={anSpeakerFocusId}
+                  onSpeakerFocusIdChange={setAnSpeakerFocusId}
+                  isolateSpeaker={anIsolateSpeaker}
+                  onIsolateSpeakerChange={setAnIsolateSpeaker}
+                  customPrompt={anCustomPrompt}
+                  onCustomPromptChange={setAnCustomPrompt}
+                  onPatchConfig={handlePatchConfigVoid}
+                  onStartAnalyze={handleStartAnalyze}
+                  onCancelAnalyze={handleCancelAnalyze}
+                  onNotify={notify}
+                />
+              </React.Suspense>
             </div>
           ) : null}
 
           {activeTab === "settings" ? (
             <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
-              <SettingsTab
-                config={snapshot.config}
-                lookPresets={snapshot.look_presets || []}
-                modelPresets={snapshot.model_presets || []}
-                devices={topbarDevices}
-                vocabPacks={snapshot.vocab_packs || []}
-                bridgeUrl={bridgeUrl}
-                onPatchConfig={(p) => void handlePatchConfig(p)}
-                onAction={handleAction}
-                onCopyObsUrl={() => void handleCopyObsUrl()}
-                onOpenWizard={() => setShowWizard(true)}
-                onDisconnect={handleDisconnect}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="panel" style={{ color: "var(--text-muted)" }}>
+                    Loading settings...
+                  </div>
+                }
+              >
+                <LazySettingsTab
+                  config={snapshot.config}
+                  lookPresets={snapshot.look_presets || []}
+                  modelPresets={snapshot.model_presets || []}
+                  devices={topbarDevices}
+                  vocabPacks={snapshot.vocab_packs || []}
+                  bridgeUrl={bridgeUrl}
+                  onPatchConfig={handlePatchConfigVoid}
+                  onAction={handleAction}
+                  onCopyObsUrl={handleCopyObsUrl}
+                  onOpenWizard={handleOpenWizard}
+                  onDisconnect={handleDisconnect}
+                />
+              </React.Suspense>
             </div>
           ) : null}
 
           {showWizard ? (
-            <SetupWizard
-              client={client}
-              config={snapshot.config}
-              devices={topbarDevices}
-              modelPresets={snapshot.model_presets || []}
-              onPatchConfig={(p) => void handlePatchConfig(p)}
-              onAction={handleAction}
-              onClose={() => {
-                markWizardDone();
-                setShowWizard(false);
-              }}
-            />
+            <React.Suspense fallback={null}>
+              <LazySetupWizard
+                client={client}
+                config={snapshot.config}
+                devices={topbarDevices}
+                modelPresets={snapshot.model_presets || []}
+                onPatchConfig={handlePatchConfigVoid}
+                onAction={handleAction}
+                onClose={handleCloseWizard}
+              />
+            </React.Suspense>
           ) : null}
         </main>
       )}

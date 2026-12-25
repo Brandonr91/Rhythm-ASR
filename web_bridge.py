@@ -89,6 +89,7 @@ PATCH_FORBIDDEN_CONFIG_KEYS = frozenset(
     }
 )
 _VALID_CONFIG_KEYS = frozenset(f.name for f in fields(OverlayConfig))
+_DEFAULT_CONFIG_DICT: dict[str, Any] = asdict(OverlayConfig())
 
 _STATUS_PHRASES = {
     101: "Switching Protocols",
@@ -328,7 +329,7 @@ def sanitize_config_patch(updates: object) -> tuple[dict[str, Any], list[str]]:
         return {}, ["body must be a JSON object"]
     clean: dict[str, Any] = {}
     errors: list[str] = []
-    defaults = asdict(OverlayConfig())
+    defaults = _DEFAULT_CONFIG_DICT
     for k, v in updates.items():
         if not isinstance(k, str):
             errors.append("non-string config key")
@@ -372,24 +373,6 @@ def sanitize_config_patch(updates: object) -> tuple[dict[str, Any], list[str]]:
                 errors.append(f"{k} must be an integer")
                 continue
             clean[k] = max(lo, min(hi, v))
-        elif k == "summary_api_key_env":
-            if not isinstance(v, str):
-                errors.append("summary_api_key_env must be a string")
-                continue
-            ok_env, env_val = _validate_env_var_name(v)
-            if not ok_env:
-                errors.append(env_val)
-                continue
-            clean[k] = env_val
-        elif k == "summary_base_url":
-            if not isinstance(v, str):
-                errors.append("summary_base_url must be a string")
-                continue
-            ok_url, url_val = _validate_http_base_url(v)
-            if not ok_url:
-                errors.append(f"summary_base_url: {url_val}")
-                continue
-            clean[k] = url_val
         elif k in ("x", "y"):
             if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
                 errors.append(f"{k} must be an integer or null")
@@ -612,9 +595,21 @@ class LocalWebBridge:
         self._pair_lock = threading.Lock()
         self._pair_session: _PairSession | None = None
         self._pair_deny_cooldown_until: float = 0.0
+        self._origins_cache_key: tuple[int, str, tuple[str, ...], tuple[str, ...]] | None = None
+        self._origins_cache_set: set[str] = set()
+        self._origins_cache_hosts: set[str] = set()
 
     def _allowed_origins(self) -> set[str]:
         p = self.bound_port or self.port
+        get_orig_fn = getattr(self.adapter, "get_allowed_origins", None)
+        if callable(get_orig_fn):
+            raw_cfg_origins = tuple(get_orig_fn() or ())
+        else:
+            cfg = self.adapter.get_config()
+            raw_cfg_origins = tuple(getattr(cfg, "web_bridge_allowed_origins", ()) or ())
+        cache_key = (p, self.host, tuple(self._extra_origins), raw_cfg_origins)
+        if cache_key == self._origins_cache_key:
+            return self._origins_cache_set
         allowed = {
             f"http://127.0.0.1:{p}",
             f"http://localhost:{p}",
@@ -626,9 +621,15 @@ class LocalWebBridge:
             allowed.add(f"http://{h_fmt}:{p}")
         for orig in self._extra_origins:
             allowed.add(orig)
-        cfg = self.adapter.get_config()
-        for orig in normalize_bridge_origins(list(getattr(cfg, "web_bridge_allowed_origins", []))):
+        for orig in normalize_bridge_origins(list(raw_cfg_origins)):
             allowed.add(orig)
+        hosts = {
+            (urlsplit(o).hostname or "").strip().lower().rstrip(".")
+            for o in allowed
+        }
+        self._origins_cache_set = allowed
+        self._origins_cache_hosts = hosts
+        self._origins_cache_key = cache_key
         return allowed
 
     def _allowed_host_headers(self) -> set[str]:
@@ -677,11 +678,8 @@ class LocalWebBridge:
                     and not ip.is_unspecified
                     and not ip.is_multicast
                 )
-            allowed_hosts = {
-                (urlsplit(o).hostname or "").strip().lower().rstrip(".")
-                for o in self._allowed_origins()
-            }
-            return hn in allowed_hosts
+            self._allowed_origins()
+            return hn in self._origins_cache_hosts
         return host_hdr in self._allowed_host_headers()
 
     def _check_origin(self, headers: dict[str, str]) -> tuple[bool, str]:

@@ -236,8 +236,27 @@ export interface OllamaModelsResponse {
   error?: string;
 }
 
+export type WsEventType =
+  | "hello"
+  | "caption"
+  | "transcript_line"
+  | "speaker_update"
+  | "status"
+  | "config_updated"
+  | "analyzer_status"
+  | "analyzer_chunk"
+  | "analyzer_done"
+  | "analyzer_error"
+  | "recap_status"
+  | "recap_chunk"
+  | "recap_done"
+  | "recap_error"
+  | "keyword_alert"
+  | "pong"
+  | (string & {});
+
 export interface WsEnvelope {
-  type: string;
+  type: WsEventType;
   seq?: number;
   ts?: number;
   data?: Record<string, unknown>;

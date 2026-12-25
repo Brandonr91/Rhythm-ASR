@@ -31,7 +31,7 @@ interface AnalyzerTabProps {
   onNotify: (msg: string) => void;
 }
 
-export function AnalyzerTab({
+export const AnalyzerTab = React.memo(function AnalyzerTab({
   client,
   config,
   modulesMeta,
@@ -237,6 +237,15 @@ export function AnalyzerTab({
               Locked to Desktop Settings for local security. Active URL:{" "}
               <code>{config.summary_base_url || "(not set)"}</code> | Env var:{" "}
               <code>{config.summary_api_key_env || "(none)"}</code>
+            </span>
+          </div>
+        </div>
+      ) : config.summary_provider === "lmstudio" && config.summary_base_url ? (
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Custom LM Studio endpoint</span>
+            <span className="setting-sub">
+              Configured in Desktop Settings: <code>{config.summary_base_url}</code>
             </span>
           </div>
         </div>
@@ -466,4 +475,4 @@ export function AnalyzerTab({
       </div>
     </section>
   );
-}
+});

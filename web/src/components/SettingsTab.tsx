@@ -113,7 +113,7 @@ function NumericConfigInput({
   );
 }
 
-export function SettingsTab({
+export const SettingsTab = React.memo(function SettingsTab({
   config,
   lookPresets,
   modelPresets,
@@ -1208,4 +1208,4 @@ export function SettingsTab({
       </div>
     </section>
   );
-}
+});

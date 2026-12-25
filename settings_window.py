@@ -482,10 +482,15 @@ class CatchMeUpDialog(QDialog):
         if job_id != self._active_job_id or not tok:
             return
         self._chunks.append(tok)
-        self._body.setPlainText("".join(self._chunks))
         sb = self._body.verticalScrollBar()
-        sb.setValue(sb.maximum())
-        self._btn_copy.setEnabled(True)
+        was_near_bottom = sb.value() >= max(0, sb.maximum() - 16)
+        cur = self._body.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        cur.insertText(tok)
+        if was_near_bottom:
+            sb.setValue(sb.maximum())
+        if not self._btn_copy.isEnabled():
+            self._btn_copy.setEnabled(True)
 
     def _on_done(self, job_id: int, md: str) -> None:
         if job_id != self._active_job_id:
@@ -2558,6 +2563,24 @@ class SettingsWindow(QWidget):
             self.sync_transcript_view()
         elif self._follow_log:
             self._scroll_timer.start()
+
+    def _stop_transient_timers(self) -> None:
+        if self._log_sync_timer.isActive():
+            self._log_sync_timer.stop()
+            self._transcript_dirty = True
+        if self._scroll_timer.isActive():
+            self._scroll_timer.stop()
+        if hasattr(self, "_log_search_timer") and self._log_search_timer.isActive():
+            self._log_search_timer.stop()
+            self._transcript_dirty = True
+
+    def hideEvent(self, event) -> None:
+        self._stop_transient_timers()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._stop_transient_timers()
+        super().closeEvent(event)
 
     def _on_tab_changed(self, idx: int, _data=None) -> None:
         self.stack.setCurrentIndex(idx)

@@ -228,11 +228,15 @@ class SileroStreamVad:
 
     HOP = 512
     CONTEXT = 64
+    _EMPTY_F32 = np.zeros(0, dtype=np.float32)
 
     def __init__(self, model_path: Path = DEFAULT_VAD_MODEL, threshold: float = 0.45) -> None:
         self.model_path = Path(model_path)
         self.threshold = float(threshold)
         self._sess = None
+        self._sr_arr = np.array([SAMPLE_RATE], dtype=np.int64)
+        self._inp_buf = np.zeros((1, self.CONTEXT + self.HOP), dtype=np.float32)
+        self._out_names = ["output", "stateN"]
         self.reset()
 
     def is_available(self) -> bool:
@@ -267,31 +271,45 @@ class SileroStreamVad:
         if self._sess is None or pcm_16k.size == 0:
             return pcm_16k, 1.0
 
-        buf = np.concatenate([self._rem, pcm_16k.astype(np.float32, copy=False)])
+        chunk_f32 = pcm_16k.astype(np.float32, copy=False)
+        rem_n = self._rem.size
+        if rem_n + chunk_f32.size < self.HOP:
+            self._rem = np.concatenate([self._rem, chunk_f32]) if rem_n > 0 else chunk_f32.copy()
+            self.last_prob = 0.0
+            return self._EMPTY_F32, 0.0
+
+        buf = np.concatenate([self._rem, chunk_f32]) if rem_n > 0 else chunk_f32
         kept: list[np.ndarray] = []
         max_prob = 0.0
         pos = 0
-        sr_arr = np.array([SAMPLE_RATE], dtype=np.int64)
-        while pos + self.HOP <= buf.size:
-            chunk = buf[pos : pos + self.HOP]
-            inp = np.concatenate([self._ctx, chunk])[None, :]
+        sr_arr = self._sr_arr
+        inp_buf = self._inp_buf
+        out_names = self._out_names
+        ctx_n = self.CONTEXT
+        hop_n = self.HOP
+        while pos + hop_n <= buf.size:
+            chunk = buf[pos : pos + hop_n]
+            inp_buf[0, :ctx_n] = self._ctx
+            inp_buf[0, ctx_n:] = chunk
             out, new_state = self._sess.run(
-                ["output", "stateN"],
-                {"input": inp, "state": self._state, "sr": sr_arr},
+                out_names,
+                {"input": inp_buf, "state": self._state, "sr": sr_arr},
             )
             self._state = new_state
-            self._ctx = chunk[-self.CONTEXT :]
+            self._ctx = chunk[-ctx_n:]
             prob = float(out[0, 0])
             if prob > max_prob:
                 max_prob = prob
             if prob >= self.threshold:
                 kept.append(chunk)
-            pos += self.HOP
+            pos += hop_n
 
-        self._rem = buf[pos:]
+        self._rem = buf[pos:].copy() if pos < buf.size else self._EMPTY_F32
         self.last_prob = max_prob
         if not kept:
-            return np.zeros(0, dtype=np.float32), max_prob
+            return self._EMPTY_F32, max_prob
+        if len(kept) == 1:
+            return kept[0].copy(), max_prob
         return np.concatenate(kept), max_prob
 
 
@@ -617,22 +635,41 @@ class SpeakerProfile:
     seen_in_session: bool = True
     count: int = 1
     last_seen_t: float = 0.0
+    _ex_mat: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.exemplars:
             if len(self.qualities) != len(self.exemplars):
                 default_q = 1.0 if self.saved else 0.7
                 self.qualities = [default_q for _ in self.exemplars]
+            self._sync_ex_mat()
             if self.centroid is None:
                 self._recompute_centroid()
+
+    def _sync_ex_mat(self) -> np.ndarray | None:
+        if not self.exemplars:
+            self._ex_mat = None
+            return None
+        self._ex_mat = np.ascontiguousarray(np.stack(self.exemplars, axis=0), dtype=np.float32)
+        return self._ex_mat
+
+    def _get_ex_mat(self) -> np.ndarray | None:
+        if not self.exemplars:
+            self._ex_mat = None
+            return None
+        if self._ex_mat is None or self._ex_mat.shape[0] != len(self.exemplars):
+            return self._sync_ex_mat()
+        return self._ex_mat
 
     def _recompute_centroid(self) -> None:
         if not self.exemplars:
             self.centroid = None
             self.centroid_weight = 0.0
+            self._ex_mat = None
             return
         weights = np.array([max(0.2, float(q)) for q in self.qualities], dtype=np.float32)
-        stacked = np.stack(self.exemplars, axis=0)
+        stacked = self._sync_ex_mat()
+        assert stacked is not None
         mean_v = (stacked * weights[:, None]).sum(axis=0)
         norm = float(np.linalg.norm(mean_v))
         if norm > 1e-8:
@@ -643,11 +680,25 @@ class SpeakerProfile:
             self.centroid_weight = float(weights[0])
 
     def similarity(self, emb: np.ndarray) -> float:
-        if not self.exemplars:
+        mat = self._get_ex_mat()
+        if mat is None:
             return -1.0
-        sims = [float(np.dot(emb, ex)) for ex in self.exemplars]
-        sims.sort()
-        top_sim = 0.5 * (sims[-1] + sims[-2]) if len(sims) >= 2 else sims[-1]
+        dots = mat @ emb
+        n_ex = dots.shape[0]
+        if n_ex == 1:
+            top_sim = float(dots[0])
+        elif n_ex == 2:
+            top_sim = 0.5 * float(dots[0] + dots[1])
+        else:
+            m1 = -2.0
+            m2 = -2.0
+            for v in dots.tolist():
+                if v >= m1:
+                    m2 = m1
+                    m1 = v
+                elif v > m2:
+                    m2 = v
+            top_sim = 0.5 * (m1 + m2)
         if self.centroid is not None:
             c_sim = float(np.dot(emb, self.centroid))
             return 0.5 * c_sim + 0.5 * top_sim
@@ -680,7 +731,8 @@ class SpeakerProfile:
             self._recompute_centroid()
             return
 
-        max_sim = max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        mat = self._get_ex_mat()
+        max_sim = float(np.max(mat @ emb)) if mat is not None else max(float(np.dot(emb, ex)) for ex in self.exemplars)
         # Only add if distinct enough to capture vocal variety (not an identical frame)
         if max_sim < 0.93:
             self.exemplars.append(emb.copy())
@@ -695,6 +747,7 @@ class SpeakerProfile:
                 keep_n = max_exemplars - 1
                 self.exemplars = [anchor_emb, *rest_embs[-keep_n:]]
                 self.qualities = [anchor_q, *rest_qs[-keep_n:]]
+            self._sync_ex_mat()
 
     def absorb_manual_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.85) -> bool:
         """Explicit human-verified exemplar merge (enriches even saved voiceprints cleanly)."""
@@ -704,7 +757,8 @@ class SpeakerProfile:
             self.qualities.append(q)
             self._recompute_centroid()
             return True
-        max_sim = max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        mat = self._get_ex_mat()
+        max_sim = float(np.max(mat @ emb)) if mat is not None else max(float(np.dot(emb, ex)) for ex in self.exemplars)
         if max_sim >= 0.96:
             return False
         self.exemplars.append(emb.copy())
@@ -819,6 +873,8 @@ class SpeakerDiarizer:
 
         self._profiles: list[SpeakerProfile] = []
         self._custom_names: dict[str, str] = {}
+        self._speakers_ver: int = 0
+        self._utt_cb_sig_cache: tuple[object, bool] | None = None
         self._next_guest_num: int = 1
         self._active_id: str = ""
         self._pending_id: str = ""
@@ -1052,6 +1108,7 @@ class SpeakerDiarizer:
             if self._profiles and self._profiles_model != model_ver:
                 self._profiles.clear()
                 self._custom_names.clear()
+                self._speakers_ver += 1
                 self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
@@ -1229,17 +1286,22 @@ class SpeakerDiarizer:
                     sp_id = self.identify_utterance(utt_pcm, expected_gen=job_gen)
                     cb = self.on_utterance_speaker
                     if sp_id and cb is not None:
-                        pass_gen = False
-                        try:
-                            params = list(inspect.signature(cb).parameters.values())
-                            pos_count = sum(
-                                1
-                                for p in params
-                                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                            )
-                            pass_gen = pos_count >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-                        except (TypeError, ValueError):
+                        cached_sig = self._utt_cb_sig_cache
+                        if cached_sig is not None and cached_sig[0] is cb:
+                            pass_gen = cached_sig[1]
+                        else:
                             pass_gen = False
+                            try:
+                                params = list(inspect.signature(cb).parameters.values())
+                                pos_count = sum(
+                                    1
+                                    for p in params
+                                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                                )
+                                pass_gen = pos_count >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                            except (TypeError, ValueError):
+                                pass_gen = False
+                            self._utt_cb_sig_cache = (cb, pass_gen)
                         if pass_gen:
                             cb(entry_idx, sp_id, job_gen)  # type: ignore[call-arg]
                         else:
@@ -1316,6 +1378,7 @@ class SpeakerDiarizer:
                     if have_name and want_tok not in have_name:
                         self._profiles.clear()
                         self._custom_names.clear()
+                        self._speakers_ver += 1
                         self._next_guest_num = 1
                         self._active_id = ""
                         self._pending_id = ""
@@ -1426,6 +1489,7 @@ class SpeakerDiarizer:
         with self._vad_lock:
             with self._lock:
                 self._eval_gen += 1
+                self._speakers_ver += 1
                 self._profiles.clear()
                 self._custom_names.clear()
                 self._next_guest_num = 1
@@ -1582,6 +1646,8 @@ class SpeakerDiarizer:
                 existing_names.add(clean_name)
                 existing_ids.add(sp_id)
                 loaded += 1
+            if loaded > 0:
+                self._speakers_ver += 1
         return loaded
 
     def save_voiceprint(self, speaker_id: str) -> str:
@@ -1618,6 +1684,8 @@ class SpeakerDiarizer:
             self._profiles_model_name = cur_model
             self._profiles_model = cur_ver
             self._profiles_dim = cur_dim
+            if not prof.seen_in_session or not prof.saved:
+                self._speakers_ver += 1
             prof.saved = True
             prof.seen_in_session = True
 
@@ -1786,8 +1854,14 @@ class SpeakerDiarizer:
                         self._custom_names.pop(p.speaker_id, None)
                     else:
                         p.saved = False
+                    self._speakers_ver += 1
                     break
         return True
+
+    @property
+    def speakers_version(self) -> int:
+        """Monotonic counter incremented whenever visible speakers or display names change."""
+        return self._speakers_ver
 
     # -- speaker naming & queries ------------------------------------------------------
     def rename(self, speaker_id: str, new_name: str) -> None:
@@ -1797,6 +1871,7 @@ class SpeakerDiarizer:
                 self._custom_names[speaker_id] = clean
             else:
                 self._custom_names.pop(speaker_id, None)
+            self._speakers_ver += 1
 
     def find_speaker_by_name(self, name: str, exclude_id: str = "") -> str | None:
         """Find another active speaker whose display name matches `name` (case-insensitive)."""
@@ -1848,6 +1923,7 @@ class SpeakerDiarizer:
 
             self._profiles.pop(src_idx)
             self._custom_names.pop(source_id, None)
+            self._speakers_ver += 1
             if self._active_id == source_id:
                 self._active_id = target_id
             if self._pending_id == source_id:
@@ -1918,6 +1994,69 @@ class SpeakerDiarizer:
                 ranked.append((p.speaker_id, label, sim, is_unseen_saved))
             ranked.sort(key=lambda item: (-item[2], item[3], item[1].lower()))
             return ranked
+
+    def rank_all_merge_targets(self) -> dict[str, list[tuple[str, str, float, bool]]]:
+        """Vectorized single-lock merge-candidate ranking across all visible session speakers."""
+        with self._lock:
+            profs = self._profiles
+            n = len(profs)
+            if n == 0:
+                return {}
+            labels = [self._custom_names.get(p.speaker_id, p.speaker_id) for p in profs]
+            unseen_saved = [bool(p.saved and not p.seen_in_session) for p in profs]
+            visible_idxs = [i for i, p in enumerate(profs) if p.seen_in_session]
+            if not visible_idxs:
+                return {}
+            if n == 1:
+                return {profs[visible_idxs[0]].speaker_id: []}
+
+            # Build (n, dim) centroid matrix and compute all p_i.similarity(p_j.centroid) via batched GEMM
+            valid_c = [i for i, p in enumerate(profs) if p.centroid is not None and p.exemplars]
+            dir_sim = np.zeros((n, n), dtype=np.float32)
+            if len(valid_c) >= 2:
+                dim = profs[valid_c[0]].centroid.shape[0]  # type: ignore[union-attr]
+                same_dim = all(profs[i].centroid.shape[0] == dim for i in valid_c)  # type: ignore[union-attr]
+                if same_dim:
+                    c_mat = np.stack([profs[i].centroid for i in valid_c], axis=0).astype(np.float32, copy=False)  # type: ignore[arg-type]
+                    c_dots = c_mat @ c_mat.T
+                    for loc_a, idx_a in enumerate(valid_c):
+                        ex_mat = profs[idx_a]._get_ex_mat()
+                        if ex_mat is None:
+                            continue
+                        ex_dots = ex_mat @ c_mat.T  # (E_a, M)
+                        e_cnt = ex_dots.shape[0]
+                        if e_cnt == 1:
+                            top_row = ex_dots[0]
+                        elif e_cnt == 2:
+                            top_row = 0.5 * (ex_dots[0] + ex_dots[1])
+                        else:
+                            part = np.partition(ex_dots, -2, axis=0)
+                            top_row = 0.5 * (part[-1] + part[-2])
+                        row_scores = 0.5 * c_dots[loc_a] + 0.5 * top_row
+                        for loc_b, idx_b in enumerate(valid_c):
+                            val = float(row_scores[loc_b])
+                            dir_sim[idx_a, idx_b] = val if math.isfinite(val) else 0.0
+                else:
+                    for idx_a in valid_c:
+                        pa = profs[idx_a]
+                        for idx_b in valid_c:
+                            if idx_a == idx_b:
+                                continue
+                            val = float(pa.similarity(profs[idx_b].centroid))  # type: ignore[arg-type]
+                            dir_sim[idx_a, idx_b] = val if math.isfinite(val) else 0.0
+
+            sym_mat = np.clip(np.maximum(dir_sim, dir_sim.T), 0.0, 1.0)
+            out: dict[str, list[tuple[str, str, float, bool]]] = {}
+            for src_i in visible_idxs:
+                row = sym_mat[src_i]
+                ranked = [
+                    (profs[j].speaker_id, labels[j], float(row[j]), unseen_saved[j])
+                    for j in range(n)
+                    if j != src_i
+                ]
+                ranked.sort(key=lambda item: (-item[2], item[3], item[1].lower()))
+                out[profs[src_i].speaker_id] = ranked
+            return out
 
     @property
     def current_speaker_id(self) -> str:
@@ -2126,9 +2265,10 @@ class SpeakerDiarizer:
                 speech_chunk, _prob = self.vad.extract_speech(chunk)
                 has_speech = speech_chunk.size > 0
             else:
-                rms = float(np.sqrt(np.mean(chunk * chunk)))
+                flat_c = chunk if chunk.ndim == 1 else chunk.reshape(-1)
+                rms = math.sqrt(float(np.dot(flat_c, flat_c)) / float(flat_c.size))
                 has_speech = rms >= self.SPEECH_RMS_THRESH
-                speech_chunk = chunk if has_speech else np.zeros(0, dtype=np.float32)
+                speech_chunk = chunk if has_speech else SileroStreamVad._EMPTY_F32
 
             if not has_speech:
                 if self._last_speech_t and (now - self._last_speech_t >= self.PAUSE_RESET_S):
@@ -2286,6 +2426,7 @@ class SpeakerDiarizer:
                     old_id = drop.speaker_id
                     keep_id = keep.speaker_id
                     self._profiles.pop(drop_idx)
+                    self._speakers_ver += 1
                     if self._active_id == old_id:
                         self._active_id = keep_id
                     if self._pending_id == old_id:
@@ -2338,6 +2479,7 @@ class SpeakerDiarizer:
                     last_seen_t=now_t,
                 )
                 self._profiles.append(sp)
+                self._speakers_ver += 1
                 self._active_id = sp.speaker_id
                 self._pending_id = ""
                 self._pending_hits = 0
@@ -2422,6 +2564,8 @@ class SpeakerDiarizer:
                     (post_pause and margin >= self.SWITCH_MARGIN)
                     or (best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN)
                 ):
+                    if not best_prof.seen_in_session:
+                        self._speakers_ver += 1
                     best_prof.seen_in_session = True
                     best_prof.last_seen_t = now_t
                     self._active_id = cand_id
@@ -2445,6 +2589,8 @@ class SpeakerDiarizer:
                     self._pending_id = cand_id
                     self._pending_hits = 1
                 if self._pending_hits >= 2:
+                    if not best_prof.seen_in_session:
+                        self._speakers_ver += 1
                     best_prof.seen_in_session = True
                     best_prof.last_seen_t = now_t
                     self._active_id = cand_id
@@ -2461,6 +2607,8 @@ class SpeakerDiarizer:
             new_deadband = self.threshold - 0.05
             if best_sim >= new_deadband:
                 if not self._active_id:
+                    if not best_prof.seen_in_session:
+                        self._speakers_ver += 1
                     best_prof.seen_in_session = True
                     best_prof.last_seen_t = now_t
                     self._active_id = best_prof.speaker_id
@@ -2508,6 +2656,8 @@ class SpeakerDiarizer:
                 return self._active_id, []
 
             if not self._active_id or (best_sim - active_sim) >= self.SWITCH_MARGIN:
+                if not best_prof.seen_in_session:
+                    self._speakers_ver += 1
                 best_prof.seen_in_session = True
                 best_prof.last_seen_t = now_t
                 self._active_id = best_prof.speaker_id
@@ -2564,6 +2714,7 @@ class SpeakerDiarizer:
                 last_seen_t=now_t,
             )
         )
+        self._speakers_ver += 1
         if evicted_info is not None:
             logger.info(
                 "Recycled stale guest speaker %s (idle %.0fs, count=%d) -> %s",

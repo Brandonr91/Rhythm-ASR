@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
 import { compileKeywordWatch, matchLogLineKeywords } from "../lib/keywordWatch";
-import { downloadQuoteCardPng, formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteCard";
+import { formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteText";
 import type { SpeakerInfo, TranscriptItem, UiTheme } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
 
@@ -245,7 +245,7 @@ function renderHighlightedLine(
   return parts;
 }
 
-export function VirtualLog({
+export const VirtualLog = React.memo(function VirtualLog({
   client,
   theme,
   transcriptCount,
@@ -324,6 +324,7 @@ export function VirtualLog({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const preSearchFollowRef = useRef(true);
   const fetchSeqRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
   const activeMatchPosRef = useRef(0);
   const pendingScrollEntryRef = useRef<number | null>(null);
   const pendingAlignEntryRef = useRef<number | null>(null);
@@ -361,6 +362,14 @@ export function VirtualLog({
         window.cancelAnimationFrame(suppressRafRef.current);
         suppressRafRef.current = null;
       }
+      if (confirmClearTimerRef.current !== null) {
+        window.clearTimeout(confirmClearTimerRef.current);
+        confirmClearTimerRef.current = null;
+      }
+      if (fetchAbortRef.current !== null) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
       suppressFollowCheckRef.current = false;
     };
   }, []);
@@ -396,6 +405,12 @@ export function VirtualLog({
   const fetchWindow = useCallback(
     async (focusEntryIndex?: number) => {
       const reqId = ++fetchSeqRef.current;
+      if (fetchAbortRef.current !== null) {
+        fetchAbortRef.current.abort();
+      }
+      const abortCtrl = new AbortController();
+      fetchAbortRef.current = abortCtrl;
+      const sig = abortCtrl.signal;
       try {
         const qTrim = query.trim();
         const hasSearch = Boolean(qTrim);
@@ -405,6 +420,7 @@ export function VirtualLog({
             speaker: speakerFilter,
             offset: 0,
             limit: 2000,
+            signal: sig,
           });
           if (reqId !== fetchSeqRef.current) return;
           setSessionTotal(res.session_total);
@@ -429,6 +445,7 @@ export function VirtualLog({
               const allRes = await client.fetchTranscript({
                 offset: ctxOffset,
                 limit: 2000,
+                signal: sig,
               });
               if (reqId !== fetchSeqRef.current) return;
               contextItems = allRes.items;
@@ -440,6 +457,7 @@ export function VirtualLog({
                   speaker: speakerFilter,
                   offset: pageOffset,
                   limit: 2000,
+                  signal: sig,
                 });
                 if (reqId !== fetchSeqRef.current) return;
                 foundPage = spRes.items;
@@ -480,7 +498,7 @@ export function VirtualLog({
           }
         } else {
           const offset = Math.max(0, transcriptCount - 2000);
-          const res = await client.fetchTranscript({ offset, limit: 2000 });
+          const res = await client.fetchTranscript({ offset, limit: 2000, signal: sig });
           if (reqId !== fetchSeqRef.current) return;
           setSessionTotal(res.session_total);
           setItems(res.items);
@@ -488,7 +506,11 @@ export function VirtualLog({
           lastAutoScrollKeyRef.current = "";
         }
       } catch {
-        // Ignore transient network errors during reconnect
+        // Ignore aborted or transient network errors during reconnect
+      } finally {
+        if (fetchAbortRef.current === abortCtrl) {
+          fetchAbortRef.current = null;
+        }
       }
     },
     [client, matchesOnly, query, speakerFilter, transcriptCount]
@@ -1001,9 +1023,16 @@ export function VirtualLog({
                         type="button"
                         title="Download OLED Quote Card PNG"
                         onClick={() => {
-                          void downloadQuoteCardPng(item.line, rowColor).then((ok) =>
-                            onNotify(ok ? "Saved OLED Quote Card PNG." : "Could not export Quote Card.")
-                          );
+                          void import("../lib/quoteCard")
+                            .then(({ downloadQuoteCardPng }) =>
+                              downloadQuoteCardPng(item.line, rowColor)
+                            )
+                            .then((ok) =>
+                              onNotify(
+                                ok ? "Saved OLED Quote Card PNG." : "Could not export Quote Card."
+                              )
+                            )
+                            .catch(() => onNotify("Could not export Quote Card."));
                         }}
                       >
                         Card PNG
@@ -1048,4 +1077,4 @@ export function VirtualLog({
       </div>
     </section>
   );
-}
+});

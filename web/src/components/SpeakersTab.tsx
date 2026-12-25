@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   MergeCandidate,
   OverlayConfig,
@@ -124,7 +124,7 @@ function formatSimilarityPct(similarity: number): number {
   return Math.round(clamped * 100);
 }
 
-export function SpeakersTab({
+export const SpeakersTab = React.memo(function SpeakersTab({
   speakers,
   savedVoiceprints,
   savedVoiceprintsMeta,
@@ -144,6 +144,15 @@ export function SpeakersTab({
   const [confirmReset, setConfirmReset] = useState(false);
   const confirmResetTimerRef = useRef<number | null>(null);
   const mergingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (confirmResetTimerRef.current !== null) {
+        window.clearTimeout(confirmResetTimerRef.current);
+        confirmResetTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleResetClick = () => {
     if (!confirmReset) {
@@ -750,4 +759,4 @@ export function SpeakersTab({
       </div>
     </section>
   );
-}
+});
