@@ -1,8 +1,8 @@
 # Real-Audio X Spaces, Mixed-Mic & Bilingual A/B Benchmark Report
 
-- Generated: `2026-12-25T02:00:24`
+- Generated: `2026-12-25T02:20:00`
 - GPU: `NVIDIA GeForce RTX 5080` (`16303 MiB` total VRAM)
-- AS-Norm Cohort: `73` disjoint OpenSLR `dev-clean` + `dev-other` speaker centroids (`K = 30`, `allow_pickle=False`)
+- AS-Norm Cohort: `146` multi-condition centroids (`73` clean + `73` X Spaces codec-augmented from `73` disjoint OpenSLR `dev-clean` + `dev-other` speakers, `K = 30`, `allow_pickle=False`)
 - DER Protocol: NIST `0.25 s` boundary collar, multi-speaker crosstalk overlaps included (`20 ms` grid, exact Hungarian speaker mapping)
 
 ## 1. Multi-Speaker Diarization Error Rate (DER) & Convergence
@@ -11,11 +11,11 @@
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `xspaces_panel_15m` | 909.74 | 6 | `redimnet2_b6` (Raw/Cal) | 6 | 0 | 4 | 2.05% | 0.11% | 16.54% | **18.70%** | 0.0586 |
 | `xspaces_panel_15m` | 909.74 | 6 | `redimnet2_b6` + AS-Norm | 6 | 0 | 4 | 2.05% | 0.11% | 16.92% | **19.07%** | 0.0586 |
-| `xspaces_panel_15m` | 909.74 | 6 | `redimnet2_plus` (Raw/Cal) | 6 | 1 | 4 | 2.05% | 0.11% | 17.75% | **19.91%** | 0.0556 |
+| `xspaces_panel_15m` | 909.74 | 6 | `redimnet2_plus` (Raw/Cal) | 6 | 1 | 4 | 2.05% | 0.11% | 17.22% | **19.38%** | 0.0540 |
 | `xspaces_panel_15m` | 909.74 | 6 | `redimnet2_plus` + AS-Norm | 6 | 0 | 4 | 2.05% | 0.11% | 17.16% | **19.31%** | 0.0563 |
-| `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_b6` (Raw/Cal) | 5 | 1 | 0 | 0.65% | 0.21% | 20.85% | **21.71%** | 0.0570 |
+| `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_b6` (Raw/Cal) | 5 | 1 | 0 | 0.65% | 0.21% | 20.85% | **21.71%** | 0.0553 |
 | `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_b6` + AS-Norm | 4 | 0 | 0 | 0.65% | 0.21% | 17.66% | **18.52%** | 0.0558 |
-| `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_plus` (Raw/Cal) | 4 | 3 | 0 | 0.65% | 0.21% | 18.23% | **19.09%** | 0.0536 |
+| `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_plus` (Raw/Cal) | 4 | 3 | 0 | 0.65% | 0.21% | 17.86% | **18.72%** | 0.0519 |
 | `mixed_mic_boom_5m` | 308.39 | 4 | `redimnet2_plus` + AS-Norm | 4 | 0 | 0 | 0.65% | 0.21% | 16.43% | **17.29%** | 0.0537 |
 
 ## 2. Pass 1 Streaming vs Pass 2 Cohere-2B Q4F16 WER (`mixed_mic_boom_5m`)

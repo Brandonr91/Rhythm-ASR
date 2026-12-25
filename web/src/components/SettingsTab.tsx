@@ -1004,7 +1004,7 @@ export const SettingsTab = React.memo(function SettingsTab({
           <div className="setting-meta">
             <span className="setting-label">Enable local speaker ID</span>
             <span className="setting-sub">
-              Identifies voices locally with ReDimNet2-B6, ResNet293-LM, or CAM++
+              Identifies voices locally with ReDimNet2+, ReDimNet2-B6, ResNet293-LM, or CAM++
             </span>
           </div>
           <button
@@ -1033,7 +1033,8 @@ export const SettingsTab = React.memo(function SettingsTab({
               value={config.speaker_model}
               onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
             >
-              <option value="redimnet2_b6">ReDimNet2-B6 (GPU, best)</option>
+              <option value="redimnet2_plus">ReDimNet2+ (GPU, X Spaces default)</option>
+              <option value="redimnet2_b6">ReDimNet2-B6 (GPU, studio)</option>
               <option value="resnet293">ResNet293-LM (GPU)</option>
               <option value="campplus">CAM++ (CPU lightweight)</option>
             </select>

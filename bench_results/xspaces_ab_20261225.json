@@ -102,21 +102,21 @@
           "diarization_rtf": 0.0586
         },
         {
-          "der_pct": 19.91,
+          "der_pct": 19.38,
           "miss_pct": 2.05,
           "false_alarm_pct": 0.11,
-          "confusion_pct": 17.75,
+          "confusion_pct": 17.22,
           "scored_speech_s": 754.0,
           "ref_speakers": 6,
-          "hyp_speakers": 7,
+          "hyp_speakers": 6,
           "model_choice": "redimnet2_plus",
           "asnorm_enabled": false,
           "cohort_loaded": false,
           "session_speakers_final": 6,
           "auto_merges_fired": 1,
           "cooccur_veto_pairs": 4,
-          "wall_time_s": 50.61,
-          "diarization_rtf": 0.0556
+          "wall_time_s": 49.1,
+          "diarization_rtf": 0.054
         },
         {
           "der_pct": 19.31,
@@ -156,8 +156,8 @@
           "session_speakers_final": 5,
           "auto_merges_fired": 1,
           "cooccur_veto_pairs": 0,
-          "wall_time_s": 17.58,
-          "diarization_rtf": 0.057
+          "wall_time_s": 17.06,
+          "diarization_rtf": 0.0553
         },
         {
           "der_pct": 18.52,
@@ -177,21 +177,21 @@
           "diarization_rtf": 0.0558
         },
         {
-          "der_pct": 19.09,
+          "der_pct": 18.72,
           "miss_pct": 0.65,
           "false_alarm_pct": 0.21,
-          "confusion_pct": 18.23,
+          "confusion_pct": 17.86,
           "scored_speech_s": 243.76,
           "ref_speakers": 4,
-          "hyp_speakers": 5,
+          "hyp_speakers": 4,
           "model_choice": "redimnet2_plus",
           "asnorm_enabled": false,
           "cohort_loaded": false,
           "session_speakers_final": 4,
           "auto_merges_fired": 3,
           "cooccur_veto_pairs": 0,
-          "wall_time_s": 16.54,
-          "diarization_rtf": 0.0536
+          "wall_time_s": 16.01,
+          "diarization_rtf": 0.0519
         },
         {
           "der_pct": 17.29,

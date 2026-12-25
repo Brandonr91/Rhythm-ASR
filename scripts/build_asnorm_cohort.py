@@ -320,7 +320,7 @@ def build_for_model(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build local AS-Norm imposter cohorts for Rhythm-ASR speaker models.")
-    ap.add_argument("--models", nargs="+", default=["redimnet2_b6"], choices=["redimnet2_b6", "redimnet2_plus", "resnet293"])
+    ap.add_argument("--models", nargs="+", default=["redimnet2_plus"], choices=["redimnet2_b6", "redimnet2_plus", "resnet293"])
     ap.add_argument("--wav-dir", action="append", type=Path, default=[], help="Folder(s) containing WAV/FLAC/OGG speech clips")
     ap.add_argument("--group-by-parent", action="store_true", help="Aggregate clips per speaker parent folder into 1 centroid")
     ap.add_argument("--max-clips-per-speaker", type=int, default=3, help="Max clips aggregated per speaker folder")

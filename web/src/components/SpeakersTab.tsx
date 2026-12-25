@@ -106,7 +106,7 @@ function speakerModelLabel(choice: string): string {
   if (low === "redimnet2_b6") return "ReDimNet2-B6";
   if (low === "resnet293") return "ResNet293-LM";
   if (low === "campplus") return "CAM++ (CPU)";
-  return choice || "ReDimNet2-B6";
+  return choice || "ReDimNet2+ (LMFT)";
 }
 
 function classifyConfidence(
@@ -700,11 +700,11 @@ export const SpeakersTab = React.memo(function SpeakersTab({
                 className="select"
                 aria-label="Speaker embedding model"
                 style={{ width: 205 }}
-                value={config.speaker_model || "redimnet2_b6"}
+                value={config.speaker_model || "redimnet2_plus"}
                 onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
               >
-                <option value="redimnet2_b6">ReDimNet2-B6 (Default GPU)</option>
-                <option value="redimnet2_plus">ReDimNet2+ (LMFT Low-VRAM GPU)</option>
+                <option value="redimnet2_plus">ReDimNet2+ (Default LMFT GPU)</option>
+                <option value="redimnet2_b6">ReDimNet2-B6 (Studio GPU)</option>
                 <option value="resnet293">ResNet293-LM (GPU)</option>
                 <option value="campplus">CAM++ (CPU 0-VRAM)</option>
               </select>

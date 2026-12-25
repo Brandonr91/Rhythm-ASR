@@ -2387,7 +2387,7 @@ class SettingsWindow(QWidget):
         sp_outer_card = IOSCard()
         self.sp_detect_disc = IOSDisclosureSection(
             "Speaker Detection",
-            "ReDimNet2-B6 · Match 0.52 · Max 12",
+            "ReDimNet2+ · Match 0.52 · Max 12",
             stacked_summary=True,
         )
         sp_card = IOSCard()
@@ -2395,7 +2395,8 @@ class SettingsWindow(QWidget):
         sp_card.add_row("Enable local Speaker ID", self.sp_enable_switch)
 
         self.sp_model_combo = QComboBox()
-        self.sp_model_combo.addItem("ReDimNet2-B6 (GPU, sharpest)", "redimnet2_b6")
+        self.sp_model_combo.addItem("ReDimNet2+ (GPU, X Spaces default)", "redimnet2_plus")
+        self.sp_model_combo.addItem("ReDimNet2-B6 (GPU, studio)", "redimnet2_b6")
         self.sp_model_combo.addItem("ResNet293-LM (GPU, classic)", "resnet293")
         self.sp_model_combo.addItem("CAM++ (CPU, lightest)", "campplus")
         self.sp_model_combo.currentIndexChanged.connect(self._on_audio_changed)
@@ -3757,7 +3758,7 @@ class SettingsWindow(QWidget):
         cfg = self.ctrl.cfg
         cfg.device = str(self.device_combo.currentData() or "")
         cfg.provider = str(self.provider_combo.currentData() or "cuda")
-        cfg.speaker_model = str(self.sp_model_combo.currentData() or "redimnet2_b6")
+        cfg.speaker_model = str(self.sp_model_combo.currentData() or "redimnet2_plus")
         self.ctrl.switch_models(reason="audio/model settings changed")
 
     def _on_transcript_cfg_changed(self) -> None:

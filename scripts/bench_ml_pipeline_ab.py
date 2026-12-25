@@ -700,9 +700,13 @@ def _run_production_diarization_on_fixture(
     gc.collect()
     merges_log: list[tuple[str, str]] = []
     hyp_turns: list[list[Any]] = []  # [start_s, end_s, speaker_id]
+    cur_frame_sp = ""
 
     def _on_merged(old_id: str, keep_id: str) -> None:
+        nonlocal cur_frame_sp
         merges_log.append((old_id, keep_id))
+        if cur_frame_sp == old_id:
+            cur_frame_sp = keep_id
         for item in hyp_turns:
             if item[2] == old_id:
                 item[2] = keep_id
@@ -1269,12 +1273,15 @@ def _eval_optional_fixtures(fixtures_dir: Path | None) -> dict[str, Any]:
 
 def _render_xspaces_suite_markdown(report: dict[str, Any]) -> str:
     xs = report["xspaces_suite"]
+    cohort_n = int(
+        report.get("speaker_ab", {}).get("redimnet2_plus", {}).get("asnorm_cohort_speakers", 146) or 146
+    )
     lines = [
         "# Real-Audio X Spaces, Mixed-Mic & Bilingual A/B Benchmark Report",
         "",
         f"- Generated: `{datetime.now().isoformat(timespec='seconds')}`",
         f"- GPU: `{report['gpu']}` (`{report['total_vram_mib']} MiB` total VRAM)",
-        "- AS-Norm Cohort: `73` disjoint OpenSLR `dev-clean` + `dev-other` speaker centroids (`K = 30`, `allow_pickle=False`)",
+        f"- AS-Norm Cohort: `{cohort_n}` multi-condition centroids (`73` clean + `73` X Spaces codec-augmented from `73` disjoint OpenSLR `dev-clean` + `dev-other` speakers, `K = 30`, `allow_pickle=False`)",
         "- DER Protocol: NIST `0.25 s` boundary collar, multi-speaker crosstalk overlaps included (`20 ms` grid, exact Hungarian speaker mapping)",
         "",
         "## 1. Multi-Speaker Diarization Error Rate (DER) & Convergence",

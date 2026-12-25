@@ -1,5 +1,5 @@
 """Pro Local ONNX Speaker Identification:
-  - ReDimNet2-B6 (51 MB, 192-D, fixed 6s waveform) on RTX 5080 CUDA (default)
+  - ReDimNet2+ LMFT (51 MB, 192-D, low-VRAM X Spaces calibrated default) & ReDimNet2-B6 on CUDA
   - WeSpeaker ResNet293-LM (109 MB, 256-D) on CUDA & CAM++ (29 MB) on CPU
   - Streaming Silero VAD v5 (~2 MB ONNX) on CPU to filter out music, clicks, and silence
   - Pyannote Segmentation 3.0 (~5.7 MB ONNX) on CPU for overlap masking & instant turn slicing
@@ -34,7 +34,7 @@ REDIMNET2_B6_WIN = 96000  # 6.0 s fixed waveform input contract for ReDimNet2B6 
 REDIMNET2_PLUS_MODEL = ROOT_DIR / "models" / "speaker" / "redimnet2_plus_fp32.onnx"
 RESNET293_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_resnet293_LM.onnx"
 CAMPPLUS_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_CAM++_LM.onnx"
-DEFAULT_SPEAKER_MODEL = REDIMNET2_B6_MODEL
+DEFAULT_SPEAKER_MODEL = REDIMNET2_PLUS_MODEL
 DEFAULT_VAD_MODEL = ROOT_DIR / "models" / "vad" / "silero_vad.onnx"
 DEFAULT_SEG_MODEL = ROOT_DIR / "models" / "speaker" / "pyannote-segmentation-3.0" / "model.onnx"
 COHORTS_DIR = ROOT_DIR / "models" / "speaker" / "cohorts"
@@ -1102,7 +1102,8 @@ class SpeakerDiarizer:
             and self.active_provider == want_ep
         ):
             self._ensure_aux_models()
-            self._refresh_asnorm_cohort_locked()
+            with self._lock:
+                self._refresh_asnorm_cohort_locked()
             return 0.0
 
         configure_cuda_dlls()

@@ -1454,9 +1454,9 @@ namespace RhythmAsr.WebSetup
                 Location = new Point(26, 109),
                 Size = new Size(568, 28)
             };
-            _tierBox.Items.Add(new ChoiceItem("best", "Best - Cohere 2B + ReDimNet2-B6 (12+ GB NVIDIA VRAM)"));
-            _tierBox.Items.Add(new ChoiceItem("fast", "Fast - Cohere Nano + ReDimNet2-B6 (8+ GB NVIDIA VRAM)"));
-            _tierBox.Items.Add(new ChoiceItem("balanced", "Balanced - Parakeet TDT v3 INT8 + ReDimNet2-B6 (8+ GB NVIDIA VRAM)"));
+            _tierBox.Items.Add(new ChoiceItem("best", "Best - Cohere 2B + ReDimNet2+ (12+ GB NVIDIA VRAM)"));
+            _tierBox.Items.Add(new ChoiceItem("fast", "Fast - Cohere Nano + ReDimNet2+ (8+ GB NVIDIA VRAM)"));
+            _tierBox.Items.Add(new ChoiceItem("balanced", "Balanced - Parakeet TDT v3 INT8 + ReDimNet2+ (8+ GB NVIDIA VRAM)"));
             _tierBox.Items.Add(new ChoiceItem("eco", "Eco - Live Streaming + CAM++ Speaker ID (4-6 GB NVIDIA VRAM)"));
             _tierBox.Items.Add(new ChoiceItem("cpu", "CPU Only - Any Windows 10/11 Laptop or PC (0 VRAM)"));
             SelectComboValue(_tierBox, string.Equals(_opts.Tier, "auto", StringComparison.OrdinalIgnoreCase) ? _hw.RecommendedTier : _opts.Tier);

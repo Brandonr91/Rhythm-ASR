@@ -3119,9 +3119,70 @@ def _test_speaker_confidence_automerge_v2() -> None:
     r_auto_en._model = _FakeLidWrap(3)  # <|en|> = 3 -> skips redundant en->en AST row
     r_auto_en.active_model = "canary-1b"
     r_auto_en.active_provider = "CPUExecutionProvider"
-    asr_en, ast_skip, lg_skip = r_auto_en._refine_and_optional_canary_ast(np.zeros(16000, dtype=np.float32), want_ast=True)
-    assert asr_en == "Hello world" and ast_skip == "" and lg_skip == ""
+    same_flag: list[bool] = []
+    asr_en, ast_skip, lg_skip = r_auto_en._refine_and_optional_canary_ast(
+        np.zeros(16000, dtype=np.float32),
+        want_ast=True,
+        same_lang_out=same_flag,
+    )
+    assert asr_en == "Hello world" and ast_skip == "" and lg_skip == "" and same_flag == [True]
     assert r_auto_en._model.asr._decoder.decode_batch_sizes == [1]
+    # translate_audio_batch_offline must also skip same-language rows as ("", "") under source_language="auto"
+    batch_same = r_auto_en.translate_audio_batch_offline([np.zeros(16000, dtype=np.float32)], max_batch_size=4)
+    assert batch_same == [("", "")], f"Expected same-language auto row skipped, got {batch_same}"
+
+    # Full worker _loop() regression: same-language turn under dual_translator='auto' must run 1 encode and 0 LLM calls
+    class _CountingLidInner(_FakeLidInner):
+        def __init__(self, det_tok: int) -> None:
+            super().__init__(det_tok)
+            self.encode_calls = 0
+
+        def _encode(self, f, fl):
+            self.encode_calls += 1
+            return super()._encode(f, fl)
+
+    class _CountingWrap:
+        def __init__(self, det_tok: int) -> None:
+            self.asr = _CountingLidInner(det_tok)
+
+    llm_invocations: list[tuple] = []
+    refined_out: list[str] = []
+    r_loop_en = ref_lid.TranscriptRefiner(
+        provider="cpu",
+        model_kind="canary-1b",
+        source_language="auto",
+        dual_subtitles_enabled=True,
+        target_language="en",
+        dual_translator="auto",
+        on_refined=lambda _idx, txt: refined_out.append(txt),
+        on_translated=lambda _idx, _tr, _lg: llm_invocations.append(("emit", _tr, _lg)),
+        llm_translate_fn=lambda txt, s, t: (llm_invocations.append((txt, s, t)) or "LLM"),
+    )
+    cnt_wrap = _CountingWrap(3)  # detected 'en' == target 'en'
+    r_loop_en._model = cnt_wrap
+    r_loop_en.active_model = "canary-1b"
+    r_loop_en.active_provider = "CPUExecutionProvider"
+    try:
+        assert r_loop_en.submit(0, np.ones(16000, dtype=np.float32) * 0.05, pass1_text="Hello world") is True
+        t_wait = time.perf_counter() + 3.0
+        while not refined_out and time.perf_counter() < t_wait:
+            time.sleep(0.02)
+        time.sleep(0.05)
+        assert refined_out == ["Hello world"]
+        assert cnt_wrap.asr.encode_calls == 1, f"Expected 1 Canary encode on same-lang auto turn, got {cnt_wrap.asr.encode_calls}"
+        assert llm_invocations == [], f"Expected 0 LLM/translation calls on same-lang auto turn, got {llm_invocations}"
+    finally:
+        r_loop_en.unload()
+
+    # Cross-surface UI parity guard: Native Qt, Web SettingsTab, SpeakersTab, and WebSetup expose redimnet2_plus
+    sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    st_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+    spk_src = (REPO_ROOT / "web" / "src" / "components" / "SpeakersTab.tsx").read_text(encoding="utf-8")
+    ws_src = (REPO_ROOT / "installer" / "WebSetup" / "Program.cs").read_text(encoding="utf-8")
+    assert '"redimnet2_plus"' in sw_src and 'or "redimnet2_plus"' in sw_src
+    assert 'value="redimnet2_plus"' in st_src
+    assert 'value="redimnet2_plus"' in spk_src and '|| "redimnet2_plus"' in spk_src
+    assert 'cfg["speaker_model"] = "redimnet2_plus";' in ws_src
 
     # NIST DER (0.25 s collar, overlap included) and chrF++ mathematical sanity checks
     der_exact = bml.compute_nist_der(

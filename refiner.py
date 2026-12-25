@@ -775,6 +775,7 @@ class TranscriptRefiner:
         pcm_16k: np.ndarray,
         *,
         want_ast: bool,
+        same_lang_out: list[bool] | None = None,
     ) -> tuple[str, str, str]:
         """Single-encode Canary-1B-v2 ASR (+ optional simultaneous B=2 AST translation)."""
         audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
@@ -804,6 +805,8 @@ class TranscriptRefiner:
                         if src == "auto"
                         else c_src
                     )
+                    if want_ast and eff_src == tgt and same_lang_out is not None:
+                        same_lang_out.append(True)
                     run_ast = bool(
                         want_ast
                         and eff_src != tgt
@@ -901,12 +904,21 @@ class TranscriptRefiner:
                         row_srcs = self._detect_canary_langs_locked(enc_emb, enc_mask)
                     else:
                         row_srcs = [c_src] * len(chunk)
-                    outs = self._decode_canary_encoded_locked(
-                        enc_emb,
-                        enc_mask,
-                        [(rs, tgt) for rs in row_srcs],
-                        max_toks,
-                    )
+                    active_rows = [
+                        r_idx
+                        for r_idx, rs in enumerate(row_srcs)
+                        if rs != tgt and self._canary_supports_ast_pair(rs, tgt)
+                    ]
+                    outs = [""] * len(chunk)
+                    if active_rows:
+                        sub_outs = self._decode_canary_encoded_locked(
+                            enc_emb[active_rows],
+                            enc_mask[active_rows],
+                            [(row_srcs[r_idx], tgt) for r_idx in active_rows],
+                            max_toks,
+                        )
+                        for r_idx, sub_tr in zip(active_rows, sub_outs):
+                            outs[r_idx] = sub_tr
                 else:
                     raw_outs = model.recognize(  # type: ignore[union-attr]
                         [w for _, w in chunk],
@@ -956,7 +968,13 @@ class TranscriptRefiner:
         tgt = (self.target_language or "en").strip().lower()
         return self._canary_supports_ast_pair(src, tgt, hint_text=hint_text)
 
-    def _run_canary_ast(self, pcm_16k: np.ndarray, polished_text: str) -> tuple[str, str]:
+    def _run_canary_ast(
+        self,
+        pcm_16k: np.ndarray,
+        polished_text: str,
+        *,
+        same_lang_out: list[bool] | None = None,
+    ) -> tuple[str, str]:
         src = (self.source_language or "en").strip().lower()
         tgt = (self.target_language or "en").strip().lower()
         c_src = "unklang" if src == "auto" else src
@@ -980,7 +998,11 @@ class TranscriptRefiner:
                         if src == "auto"
                         else c_src
                     )
-                    if eff_src == tgt or not self._canary_supports_ast_pair(eff_src, tgt):
+                    if eff_src == tgt:
+                        if same_lang_out is not None:
+                            same_lang_out.append(True)
+                        return "", ""
+                    if not self._canary_supports_ast_pair(eff_src, tgt):
                         return "", ""
                     outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, [(eff_src, tgt)], max_toks)
                     ast_raw = outs[0] if outs else ""
@@ -1411,6 +1433,7 @@ class TranscriptRefiner:
                 polished = ""
                 precomputed_ast = ""
                 precomputed_tgt = ""
+                joint_same_lang: list[bool] = []
                 timed_out = False
                 want_joint_canary_ast = (
                     self.active_model == "canary-1b"
@@ -1423,6 +1446,7 @@ class TranscriptRefiner:
                         polished, precomputed_ast, precomputed_tgt = self._refine_and_optional_canary_ast(
                             pcm_16k,
                             want_ast=True,
+                            same_lang_out=joint_same_lang,
                         )
                     else:
                         polished = self.refine_audio(pcm_16k)
@@ -1513,7 +1537,9 @@ class TranscriptRefiner:
                 tr_source_text = polished or pass1_text
                 if tr_source_text and self.dual_subtitles_enabled and self.on_translated is not None:
                     mode = (self.dual_translator or "auto").strip().lower()
-                    handled_ast = False
+                    handled_ast = bool(joint_same_lang and not timed_out)
+                    if handled_ast:
+                        self._record_tr_context(tr_source_text)
                     if precomputed_ast and precomputed_tgt:
                         if (
                             not self._stop_evt.is_set()
@@ -1542,14 +1568,22 @@ class TranscriptRefiner:
                                     pass
                             self._emit_translated(entry_idx, precomputed_ast, precomputed_tgt, job_epoch)
                             handled_ast = True
-                    elif mode in ("auto", "canary_ast") and self._can_try_canary_ast(
+                    elif not handled_ast and mode in ("auto", "canary_ast") and self._can_try_canary_ast(
                         pcm_16k, hint_text=tr_source_text
                     ):
                         try:
                             t_ast0 = time.perf_counter()
-                            ast_out, tgt_code = self._run_canary_ast(pcm_16k, tr_source_text)
+                            ast_same_lang: list[bool] = []
+                            ast_out, tgt_code = self._run_canary_ast(
+                                pcm_16k,
+                                tr_source_text,
+                                same_lang_out=ast_same_lang,
+                            )
                             ast_ms = (time.perf_counter() - t_ast0) * 1000.0
-                            if (
+                            if ast_same_lang:
+                                self._record_tr_context(tr_source_text)
+                                handled_ast = True
+                            elif (
                                 ast_out
                                 and tgt_code
                                 and not self._stop_evt.is_set()
