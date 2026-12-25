@@ -182,9 +182,24 @@ export class BridgeApiError extends Error {
   }
 }
 
+interface LocalNetworkRequestInit extends RequestInit {
+  targetAddressSpace?: "loopback" | "local" | "public";
+}
+
+function isCrossOriginLoopbackTarget(baseUrl: string): boolean {
+  try {
+    const target = new URL(baseUrl);
+    if (!isLocalLoopbackHost(target.hostname)) return false;
+    return target.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 export class BridgeClient {
   private baseUrl: string;
   private token: string;
+  private inFlightTranscript = new Map<string, Promise<TranscriptPage>>();
 
   constructor(baseUrl: string, token: string) {
     this.baseUrl = normalizeBridgeUrl(baseUrl);
@@ -233,13 +248,38 @@ export class BridgeClient {
     }
     const timer = window.setTimeout(() => ctrl.abort(), options.timeoutMs ?? 6000);
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
+      const init: LocalNetworkRequestInit = {
         method,
         headers,
         body: bodyStr,
         signal: ctrl.signal,
         cache: "no-store",
-      });
+      };
+      const useLoopbackAddressSpace = isCrossOriginLoopbackTarget(this.baseUrl);
+      if (useLoopbackAddressSpace) {
+        init.targetAddressSpace = "loopback";
+      }
+      let res: Response;
+      try {
+        res = await fetch(`${this.baseUrl}${path}`, init);
+      } catch (fetchErr) {
+        if (
+          useLoopbackAddressSpace &&
+          fetchErr instanceof TypeError &&
+          /targetAddressSpace|IPAddressSpace/i.test(fetchErr.message || "")
+        ) {
+          const fallbackInit: RequestInit = {
+            method,
+            headers,
+            body: bodyStr,
+            signal: ctrl.signal,
+            cache: "no-store",
+          };
+          res = await fetch(`${this.baseUrl}${path}`, fallbackInit);
+        } else {
+          throw fetchErr;
+        }
+      }
       const text = await res.text();
       let parsed: Record<string, unknown> = {};
       if (text) {
@@ -311,14 +351,40 @@ export class BridgeClient {
     limit?: number;
     signal?: AbortSignal;
   }): Promise<TranscriptPage> {
+    const extSignal = params.signal;
+    if (extSignal?.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
     const q = new URLSearchParams();
     if (params.query) q.set("query", params.query);
     if (params.speaker) q.set("speaker", params.speaker);
     if (params.offset !== undefined) q.set("offset", String(params.offset));
     if (params.limit !== undefined) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return this.request<TranscriptPage>(`/api/transcript${qs ? `?${qs}` : ""}`, {
-      signal: params.signal,
+    const path = `/api/transcript${qs ? `?${qs}` : ""}`;
+    let shared = this.inFlightTranscript.get(path);
+    if (!shared) {
+      shared = this.request<TranscriptPage>(path).finally(() => {
+        if (this.inFlightTranscript.get(path) === shared) {
+          this.inFlightTranscript.delete(path);
+        }
+      });
+      this.inFlightTranscript.set(path, shared);
+    }
+    if (!extSignal) return shared;
+    return new Promise<TranscriptPage>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      extSignal.addEventListener("abort", onAbort, { once: true });
+      shared.then(
+        (val) => {
+          extSignal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        (err) => {
+          extSignal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
     });
   }
 

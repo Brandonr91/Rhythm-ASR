@@ -128,7 +128,10 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
 
   return (
     <section className="panel" aria-label="Transcript analyzer">
-      <h2 className="panel-heading">Transcript analyzer (local proxy)</h2>
+      <h2 className="panel-heading">Transcript analyzer</h2>
+      <p className="setting-sub" style={{ marginTop: -8, marginBottom: 12 }}>
+        Runs privately through your paired local Rhythm-ASR desktop bridge (never calls Ollama directly from the browser).
+      </p>
 
       <details className="an-backend-details">
         <summary className="an-backend-summary">

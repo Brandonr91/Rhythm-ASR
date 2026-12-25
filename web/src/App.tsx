@@ -48,6 +48,25 @@ import type {
 type ConnectionMode = "probing" | "offline" | "unpaired" | "connected";
 type WorkspaceTab = "transcript" | "speakers" | "analyzer" | "settings";
 
+const VALID_WORKSPACE_TABS = new Set<WorkspaceTab>([
+  "transcript",
+  "speakers",
+  "analyzer",
+  "settings",
+]);
+
+function parseWorkspaceTabFromLocation(): WorkspaceTab {
+  const hash = (window.location.hash || "").replace(/^#/, "").trim().toLowerCase();
+  if (hash && !hash.includes("pair=") && VALID_WORKSPACE_TABS.has(hash as WorkspaceTab)) {
+    return hash as WorkspaceTab;
+  }
+  const seg = (window.location.pathname || "").replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (seg && VALID_WORKSPACE_TABS.has(seg as WorkspaceTab)) {
+    return seg as WorkspaceTab;
+  }
+  return "transcript";
+}
+
 const RECAP_PRESET_MINUTES = [5, 10, 15, 20, 30] as const;
 const CAPTION_SENTENCE_END_RE = /[.!?]['")\]]*$/;
 
@@ -127,7 +146,10 @@ export function App(): React.ReactElement {
   const [transcriptDelta, setTranscriptDelta] = useState<TranscriptDelta | null>(null);
   const [transcriptRev, setTranscriptRev] = useState(0);
   const deltaSeqRef = useRef(0);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("transcript");
+  const wsHelloSeenRef = useRef(false);
+  const lastFetchedCountRef = useRef<number | null>(null);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => parseWorkspaceTabFromLocation());
+  const [obsRouteDismissed, setObsRouteDismissed] = useState(false);
   const [localTheme, setLocalTheme] = useState<UiTheme>("Dark");
   const [showWizard, setShowWizard] = useState(false);
   const [toast, setToast] = useState("");
@@ -279,6 +301,9 @@ export function App(): React.ReactElement {
         setConnError("");
         const st = await probeClient.fetchState();
         if (seq !== probeSeqRef.current) return;
+        lastFetchedCountRef.current =
+          typeof st.transcript_count === "number" ? st.transcript_count : null;
+        wsHelloSeenRef.current = false;
         setSnapshot(st);
         setPendingTranscriptLine(
           typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
@@ -298,13 +323,51 @@ export function App(): React.ReactElement {
         } else {
           setConnMode("offline");
           if (!opts?.silent) {
-            setConnError("");
+            let isLoopbackTarget = false;
+            try {
+              isLoopbackTarget = isLocalLoopbackHost(new URL(normUrl).hostname);
+            } catch {
+              isLoopbackTarget = false;
+            }
+            if (isHostedOrigin && isLoopbackTarget && err instanceof TypeError) {
+              setConnError(
+                "Could not reach Rhythm-ASR on this PC. If it is already running, check Chrome's address bar for a blocked Local Network Access prompt and click Allow, or open http://127.0.0.1:8765 directly."
+              );
+            } else {
+              setConnError("");
+            }
           }
         }
       }
     },
-    []
+    [isHostedOrigin]
   );
+
+  const navigateTab = useCallback((nextTab: WorkspaceTab) => {
+    setActiveTab(nextTab);
+    const desiredHash = `#${nextTab}`;
+    if (window.location.hash !== desiredHash) {
+      try {
+        window.history.pushState(null, "", `${window.location.pathname}${window.location.search}${desiredHash}`);
+      } catch {
+        // Ignore restricted history API contexts
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const syncTabFromUrl = () => {
+      const hash = window.location.hash || "";
+      if (hash.includes("pair=")) return;
+      setActiveTab(parseWorkspaceTabFromLocation());
+    };
+    window.addEventListener("popstate", syncTabFromUrl);
+    window.addEventListener("hashchange", syncTabFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncTabFromUrl);
+      window.removeEventListener("hashchange", syncTabFromUrl);
+    };
+  }, []);
 
   useEffect(() => {
     void probeAndConnect(bridgeUrl, token);
@@ -385,8 +448,23 @@ export function App(): React.ReactElement {
             if (Array.isArray(data.captions)) {
               setCaptions(data.captions as CaptionLine[]);
             }
-            setTranscriptDelta(null);
-            setTranscriptRev((r) => r + 1);
+            const helloCount =
+              data.state && typeof (data.state as StateSnapshot).transcript_count === "number"
+                ? (data.state as StateSnapshot).transcript_count
+                : null;
+            const isReconnect = wsHelloSeenRef.current;
+            wsHelloSeenRef.current = true;
+            const countChanged =
+              helloCount !== null &&
+              lastFetchedCountRef.current !== null &&
+              helloCount !== lastFetchedCountRef.current;
+            if (helloCount !== null) {
+              lastFetchedCountRef.current = helloCount;
+            }
+            if (isReconnect || countChanged) {
+              setTranscriptDelta(null);
+              setTranscriptRev((r) => r + 1);
+            }
             break;
           }
           case "caption": {
@@ -1016,13 +1094,24 @@ export function App(): React.ReactElement {
     return list;
   }, [snapCurDevice, snapDevices]);
 
+  const isHostedObsRoute =
+    isHostedOrigin && !obsRouteDismissed && /^\/obs\/?$/i.test(window.location.pathname || "");
+
   return (
-    <div className={isTranscriptFit ? "app-shell app-shell-fit" : "app-shell"}>
+    <div className={isTranscriptFit && !isHostedObsRoute ? "app-shell app-shell-fit" : "app-shell"}>
       <div className="top-chrome">
         <header className="topbar">
           <div className="brand-group">
             <BrandMark />
             <p className="brand-title">Rhythm-ASR</p>
+            {isHostedOrigin && connMode === "connected" ? (
+              <span
+                className="paired-pc-badge"
+                title={`Controlling Rhythm-ASR running locally on ${bridgeUrl}`}
+              >
+                Paired PC
+              </span>
+            ) : null}
             {connMode === "connected" && snapshot ? (
               <div className="status-inline">
                 <span
@@ -1098,7 +1187,7 @@ export function App(): React.ReactElement {
           </div>
         </header>
 
-        {connMode === "connected" && snapshot ? (
+        {connMode === "connected" && snapshot && !isHostedObsRoute ? (
           <nav className="workspace-nav" aria-label="Workspace views">
             <div className="workspace-tabs" role="tablist">
               {(
@@ -1116,7 +1205,7 @@ export function App(): React.ReactElement {
                   role="tab"
                   aria-selected={activeTab === tabId}
                   aria-controls={`panel-${tabId}`}
-                  onClick={() => setActiveTab(tabId)}
+                  onClick={() => navigateTab(tabId)}
                 >
                   {label}
                 </button>
@@ -1162,7 +1251,41 @@ export function App(): React.ReactElement {
         ) : null}
       </div>
 
-      {connMode !== "connected" || !snapshot ? (
+      {isHostedObsRoute ? (
+        <main className="landing-wrap">
+          <h1 className="landing-title">OBS Browser Source runs locally</h1>
+          <p className="landing-copy">
+            The transparent OBS Browser Source overlay is served directly by Rhythm-ASR on your PC
+            at <code>{bridgeUrl}/obs</code> (recommended size: 1200 x 240) so OBS never depends on
+            the internet.
+          </p>
+          <div className="landing-primary-row">
+            {token ? (
+              <button
+                className="btn btn-primary btn-lg"
+                type="button"
+                onClick={() => void handleCopyObsUrl()}
+              >
+                Copy Local OBS URL
+              </button>
+            ) : null}
+            <button
+              className="btn btn-lg"
+              type="button"
+              onClick={() => {
+                setObsRouteDismissed(true);
+                try {
+                  window.history.replaceState(null, "", "/");
+                } catch {
+                  // Ignore
+                }
+              }}
+            >
+              Open Dashboard
+            </button>
+          </div>
+        </main>
+      ) : connMode !== "connected" || !snapshot ? (
         <LandingPairView
           mode={connMode === "connected" ? "probing" : connMode}
           isHostedOrigin={isHostedOrigin}

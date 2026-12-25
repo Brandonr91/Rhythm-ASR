@@ -1,11 +1,19 @@
-const CACHE_NAME = "rhythm-asr-shell-v2.2.0";
+const CACHE_NAME = "rhythm-asr-shell-v2.3.0";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then((cache) =>
+        Promise.all(
+          SHELL_ASSETS.map((asset) =>
+            fetch(new Request(asset, { cache: "no-store" }))
+              .then((res) => (res.ok ? cache.put(asset, res) : undefined))
+              .catch(() => undefined)
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -18,6 +26,12 @@ self.addEventListener("activate", (event) => {
         Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
       )
       .then(() => self.clients.claim())
+      .then(() => self.clients.matchAll({ type: "window", includeUncontrolled: true }))
+      .then((clients) => {
+        for (const client of clients) {
+          client.postMessage({ type: "SW_UPDATED", cache: CACHE_NAME });
+        }
+      })
   );
 });
 
@@ -36,8 +50,14 @@ self.addEventListener("fetch", (event) => {
   ) {
     return;
   }
+  const isShellDoc =
+    req.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html";
   event.respondWith(
-    fetch(req)
+    fetch(
+      isShellDoc
+        ? new Request(req.url, { cache: "no-store", credentials: "same-origin" })
+        : req
+    )
       .then((res) => {
         if (res.ok && res.type === "basic") {
           const copy = res.clone();

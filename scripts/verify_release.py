@@ -1509,6 +1509,12 @@ def _test_pwa_static_bundle() -> None:
         and '"/obs"' in sw_txt
         and '"/install.ps1"' in sw_txt
     ), "sw.js must never cache /api/, /ws, /obs, or /install.ps1"
+    assert "SW_UPDATED" in sw_txt and "rhythm-asr-shell-v2.3.0" in sw_txt, "sw.js must broadcast SW_UPDATED on v2.3.0"
+    bridge_js_hits = [
+        p.read_text(encoding="utf-8")
+        for p in (dist_dir / "assets").glob("*.js")
+    ]
+    assert any("targetAddressSpace" in txt for txt in bridge_js_hits), "PWA bundle must include targetAddressSpace for Chrome LNA"
 
     total_raw = 0
     total_gz = 0
@@ -1550,6 +1556,14 @@ def _test_pwa_static_bundle() -> None:
                 assert r.status == 200 and "application/manifest+json" in (r.headers.get("Content-Type") or "")
             with urllib.request.urlopen(f"{base}/sw.js", timeout=3.0) as r:
                 assert r.status == 200 and b"rhythm-asr-shell" in r.read()
+                assert "no-cache" in (r.headers.get("Cache-Control") or "").lower()
+            try:
+                urllib.request.urlopen(f"{base}/assets/nonexistent-stale-bundle.css", timeout=3.0)
+                raise AssertionError("Expected 404 for missing hashed asset")
+            except urllib.error.HTTPError as he:
+                assert he.code == 404
+                ct = (he.headers.get("Content-Type") or "").lower()
+                assert "text/plain" in ct and "application/json" not in ct, f"Expected text/plain 404 for missing asset, got {ct}"
             with urllib.request.urlopen(f"{base}/settings", timeout=3.0) as r:
                 assert r.status == 200 and "<title>Rhythm-ASR</title>" in r.read().decode("utf-8")
             for obs_route in ("/obs", "/obs/"):

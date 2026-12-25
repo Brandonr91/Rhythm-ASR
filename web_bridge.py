@@ -947,13 +947,17 @@ class LocalWebBridge:
         allow_frame: bool = False,
     ) -> None:
         phrase = _STATUS_PHRASES.get(status, "OK")
+        has_custom_cc = bool(
+            extra_headers and any(k.lower() == "cache-control" for k in extra_headers)
+        )
         lines = [
             f"HTTP/1.1 {status} {phrase}",
             f"Content-Length: {len(body)}",
             "Connection: close",
-            "Cache-Control: no-store",
-            "X-Content-Type-Options: nosniff",
         ]
+        if not has_custom_cc:
+            lines.append("Cache-Control: no-store")
+        lines.append("X-Content-Type-Options: nosniff")
         if content_type.startswith("text/html") and not allow_frame:
             lines.append("X-Frame-Options: DENY")
             lines.append("Content-Security-Policy: frame-ancestors 'none'")
@@ -1486,10 +1490,24 @@ class LocalWebBridge:
                 if spa_resolved.is_file():
                     candidate = spa_resolved
                 else:
-                    await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+                    await self._send_http(
+                        writer,
+                        404,
+                        b"Not Found\n",
+                        content_type="text/plain; charset=utf-8",
+                        origin=origin,
+                    )
                     return
             else:
-                await self._send_json(writer, 404, {"error": "not_found"}, origin=origin)
+                # Return text/plain (never application/json) for missing static assets so
+                # stale hashed CSS/JS links do not trigger strict MIME-type console errors.
+                await self._send_http(
+                    writer,
+                    404,
+                    b"Not Found\n",
+                    content_type="text/plain; charset=utf-8",
+                    origin=origin,
+                )
                 return
         await self._send_static_file(writer, candidate, root_resolved, origin=origin)
 
@@ -1513,8 +1531,25 @@ class LocalWebBridge:
             ctype = "application/octet-stream"
         elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype = f"{ctype}; charset=utf-8"
+        extra_headers: dict[str, str] = {}
+        try:
+            rel_posix = safe_path.relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel_posix = safe_path.name
+        if rel_posix in ("sw.js", "index.html", "obs.html", "manifest.webmanifest"):
+            extra_headers["Cache-Control"] = "no-cache"
+        elif rel_posix.startswith("assets/"):
+            extra_headers["Cache-Control"] = "public, max-age=31536000, immutable"
         data = await asyncio.to_thread(safe_path.read_bytes)
-        await self._send_http(writer, 200, data, content_type=ctype, origin=origin, allow_frame=allow_frame)
+        await self._send_http(
+            writer,
+            200,
+            data,
+            content_type=ctype,
+            origin=origin,
+            allow_frame=allow_frame,
+            extra_headers=extra_headers or None,
+        )
 
     async def _handle_pair_request(
         self,
