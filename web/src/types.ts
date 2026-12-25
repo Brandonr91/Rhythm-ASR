@@ -92,6 +92,8 @@ export interface OverlayConfig {
   speaker_max_count: number;
   speaker_model: string;
   speaker_use_vad: boolean;
+  speaker_collar_ms: number;
+  speaker_min_turn_s: number;
   speaker_asnorm_enabled: boolean;
   speaker_strict_cuda: boolean;
   model_preset: string;

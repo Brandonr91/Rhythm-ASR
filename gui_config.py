@@ -149,6 +149,8 @@ class OverlayConfig:
     speaker_max_count: int = 8        # 2..50
     speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | redimnet2_plus (GPU) | resnet293 (GPU) | campplus (CPU)
     speaker_use_vad: bool = True
+    speaker_collar_ms: int = 120      # 0..400 ms temporal collar smoothing for segmentation masks
+    speaker_min_turn_s: float = 0.45  # 0.20..2.00 s min contiguous speech to establish a turn switch
     speaker_asnorm_enabled: bool = False  # opt-in top-K adaptive score normalization when cohort is available
     speaker_strict_cuda: bool = True  # fail-closed against silent CPU fallback when provider == "cuda"
 
@@ -503,6 +505,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("replay_buffer_seconds", 15, 120, 60),
             ("recap_window_min", 1, 30, 5),
             ("keyword_watch_cooldown_s", 5, 300, 30),
+            ("speaker_collar_ms", 0, 400, 120),
         ):
             if key in filtered:
                 val = filtered[key]
@@ -522,6 +525,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         for fkey, flo, fhi, fdef in (
             ("speaker_ambiguity_margin", 0.0, 0.25, 0.035),
             ("speaker_enroll_min_quality", 0.20, 0.95, 0.52),
+            ("speaker_min_turn_s", 0.20, 2.00, 0.45),
         ):
             if fkey in filtered:
                 fval = filtered[fkey]

@@ -494,6 +494,7 @@ class CaptionBuffer:
 
     def __init__(self) -> None:
         self.items: list[tuple[int, str, str]] = []  # (seq_id, speaker_id, word)
+        self._item_times: list[float] = []
         self._next_seq: int = 1
         self.pending_speaker: str = ""
         self.pending: str = ""
@@ -514,6 +515,7 @@ class CaptionBuffer:
 
     def clear(self) -> None:
         self.items.clear()
+        self._item_times.clear()
         self._translations.clear()
         self.pending_speaker = ""
         self.pending = ""
@@ -559,6 +561,7 @@ class CaptionBuffer:
             if cleaned is None:
                 continue
             self.items.append((self._next_seq, sp, cleaned))
+            self._item_times.append(float(now))
             self._next_seq += 1
             accepted.append(cleaned)
             changed = True
@@ -585,6 +588,7 @@ class CaptionBuffer:
         trimmed = len(self.items) > 240
         if trimmed:
             self.items = self.items[-140:]
+            self._item_times = self._item_times[-140:]
             if self._translations and self.items:
                 min_sid = self.items[0][0]
                 self._translations = {
@@ -635,7 +639,15 @@ class CaptionBuffer:
             return False
         # Reuse monotonic sentinel seq_ids anchored at start_seq so ordering stays intact
         replacement = [(start_seq, sp, w) for w in new_words]
+        span_t = self._item_times[first_i] if first_i < len(self._item_times) else self.last_activity
+        if len(self._item_times) != len(self.items):
+            self._item_times = [self.last_activity] * len(self.items)
         self.items = [*self.items[:first_i], *replacement, *self.items[last_i + 1 :]]
+        self._item_times = [
+            *self._item_times[:first_i],
+            *([span_t] * len(new_words)),
+            *self._item_times[last_i + 1 :],
+        ]
         self._items_ver += 1
         return True
 
@@ -686,6 +698,35 @@ class CaptionBuffer:
                 updated.append((sid, cur_sp, word))
         if changed:
             self.items = updated
+            self._items_ver += 1
+        return changed
+
+    def relabel_tail_since(
+        self,
+        old_speaker_id: str,
+        new_speaker_id: str,
+        since_t: float,
+        cfg: OverlayConfig,
+    ) -> bool:
+        """Retroactively relabel trailing words emitted on/after `since_t` when a turn switch settles."""
+        if not cfg.speaker_id_enabled or not old_speaker_id or not new_speaker_id or old_speaker_id == new_speaker_id:
+            return False
+        changed = False
+        if self.pending_speaker == old_speaker_id:
+            self.pending_speaker = new_speaker_id
+            changed = True
+        if self.items and len(self._item_times) == len(self.items):
+            cutoff = float(since_t)
+            for idx in range(len(self.items) - 1, -1, -1):
+                sid, cur_sp, word = self.items[idx]
+                if self._item_times[idx] < cutoff:
+                    break
+                if cur_sp == old_speaker_id:
+                    self.items[idx] = (sid, new_speaker_id, word)
+                    changed = True
+                elif cur_sp != new_speaker_id:
+                    break
+        if changed:
             self._items_ver += 1
         return changed
 
@@ -956,6 +997,7 @@ class TranscriptLogger:
     GROUP_MAX_WORDS = 65
     GROUP_MAX_GAP_S = 10.0
     DISK_COALESCE_S = 0.25
+    _GROUP_CHECKPOINT_STRIDE = 64
     _BAD_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
     _RESERVED_WIN_STEMS = frozenset(
         {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -965,6 +1007,7 @@ class TranscriptLogger:
         self.default_dir = Path(default_dir)
         self._records: list[TranscriptEntry] = []
         self._cur_words: list[str] = []
+        self._cur_word_times: list[float] = []
         self._cur_stamp: str = ""
         self._cur_speaker: str = ""
         self._last_word_t: float = 0.0
@@ -976,10 +1019,13 @@ class TranscriptLogger:
         self._vocab_key: tuple[tuple[str, ...], str, int] | None = None
         self._vocab_epoch: int = 0
         self._vocab_rules: CustomVocabRules = _EMPTY_CUSTOM_VOCAB
-        # O(1) incremental grouped-paragraph cache
+        # O(1) incremental + 64-record block-checkpointed grouped-paragraph cache
         self._grouped_cache: list[str] | None = None
         self._grouped_cache_len: int = -1
         self._g_tail_state: tuple[str, str, list[str], int, float] | None = None
+        self._group_checkpoints: list[
+            tuple[int, int, tuple[str, str, tuple[str, ...], int, float] | None]
+        ] = []
         # Coalesced non-blocking atomic disk writer (monotonic seq prevents stale overwrites)
         self._disk_lock = threading.Lock()
         self._disk_cond = threading.Condition(self._disk_lock)
@@ -1071,60 +1117,63 @@ class TranscriptLogger:
         self._grouped_cache = None
         self._grouped_cache_len = -1
         self._g_tail_state = None
+        self._group_checkpoints.clear()
 
-    def _get_grouped(self) -> list[str]:
-        n = len(self._records)
-        if self._grouped_cache is not None and self._grouped_cache_len == n:
-            return self._grouped_cache
-        out: list[str] = []
-        g_stamp = ""
-        g_speaker = ""
-        g_texts: list[str] = []
-        g_words = 0
-        g_last_t = 0.0
-
-        def emit() -> None:
-            if not g_texts:
-                return
-            prefix = f"{g_speaker}: " if g_speaker else ""
-            out.append(f"[{g_stamp}] {prefix}{' '.join(g_texts)}")
-
-        for r in self._records:
-            w_cnt = len(r.text.split())
-            within_gap = (
-                r.created_t <= 0.0
-                or g_last_t <= 0.0
-                or (r.created_t - g_last_t) <= self.GROUP_MAX_GAP_S
-            )
-            can_merge = (
-                bool(g_texts)
-                and r.speaker == g_speaker
-                and within_gap
-                and (g_words + w_cnt <= self.GROUP_MAX_WORDS)
-            )
-            if can_merge:
-                g_texts.append(r.body_with_translation())
-                g_words += w_cnt
-                if r.created_t > 0.0:
-                    g_last_t = r.created_t
-            else:
-                emit()
-                g_stamp = r.stamp
-                g_speaker = r.speaker
-                g_texts = [r.body_with_translation()]
-                g_words = w_cnt
-                g_last_t = r.created_t
-        emit()
-        self._grouped_cache = out
-        self._grouped_cache_len = n
-        self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t) if g_texts else None
-        return out
-
-    def _append_grouped_cache(self, r: TranscriptEntry) -> None:
-        """Maintain _grouped_cache in O(1) when a single record is appended via _flush_current."""
-        if self._grouped_cache is None or self._grouped_cache_len != len(self._records) - 1:
+    def _invalidate_grouped_from(self, record_index: int = 0) -> None:
+        """Rewind _grouped_cache only to the latest 64-record checkpoint <= record_index (O(1) multi-hour updates)."""
+        if record_index <= 0 or self._grouped_cache is None or not self._group_checkpoints:
             self._invalidate_grouped_cache()
             return
+        chosen_cp: tuple[int, int, tuple[str, str, tuple[str, ...], int, float] | None] | None = None
+        keep_n = 0
+        for idx_cp, cp in enumerate(self._group_checkpoints):
+            if cp[0] <= record_index:
+                chosen_cp = cp
+                keep_n = idx_cp + 1
+            else:
+                break
+        if chosen_cp is None:
+            self._invalidate_grouped_cache()
+            return
+        cp_rec_idx, cp_completed_len, cp_tail = chosen_cp
+        del self._group_checkpoints[keep_n:]
+        del self._grouped_cache[cp_completed_len:]
+        if cp_tail is not None:
+            g_stamp, g_speaker, g_texts_tup, g_words, g_last_t = cp_tail
+            g_texts = list(g_texts_tup)
+            prefix = f"{g_speaker}: " if g_speaker else ""
+            self._grouped_cache.append(f"[{g_stamp}] {prefix}{' '.join(g_texts)}")
+            self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
+        else:
+            self._g_tail_state = None
+        self._grouped_cache_len = cp_rec_idx
+
+    def _maybe_save_group_checkpoint(self, next_rec_count: int) -> None:
+        if (
+            self._grouped_cache is None
+            or next_rec_count <= 0
+            or (next_rec_count % self._GROUP_CHECKPOINT_STRIDE) != 0
+        ):
+            return
+        if self._group_checkpoints and self._group_checkpoints[-1][0] >= next_rec_count:
+            return
+        if self._g_tail_state is not None:
+            g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
+            completed_len = max(0, len(self._grouped_cache) - 1)
+            snap_tail: tuple[str, str, tuple[str, ...], int, float] | None = (
+                g_stamp,
+                g_speaker,
+                tuple(g_texts),
+                g_words,
+                g_last_t,
+            )
+        else:
+            completed_len = len(self._grouped_cache)
+            snap_tail = None
+        self._group_checkpoints.append((next_rec_count, completed_len, snap_tail))
+
+    def _step_grouped_record(self, r: TranscriptEntry, rec_count_after: int) -> None:
+        assert self._grouped_cache is not None
         w_cnt = len(r.text.split())
         if self._g_tail_state is not None:
             g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
@@ -1141,13 +1190,41 @@ class TranscriptLogger:
                 prefix = f"{g_speaker}: " if g_speaker else ""
                 self._grouped_cache[-1] = f"[{g_stamp}] {prefix}{' '.join(g_texts)}"
                 self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
-                self._grouped_cache_len = len(self._records)
+                self._grouped_cache_len = rec_count_after
+                self._maybe_save_group_checkpoint(rec_count_after)
                 return
         body_str = r.body_with_translation()
         prefix = f"{r.speaker}: " if r.speaker else ""
         self._grouped_cache.append(f"[{r.stamp}] {prefix}{body_str}")
         self._g_tail_state = (r.stamp, r.speaker, [body_str], w_cnt, r.created_t)
-        self._grouped_cache_len = len(self._records)
+        self._grouped_cache_len = rec_count_after
+        self._maybe_save_group_checkpoint(rec_count_after)
+
+    def _get_grouped(self) -> list[str]:
+        n = len(self._records)
+        if self._grouped_cache is not None and self._grouped_cache_len == n:
+            return self._grouped_cache
+        if self._grouped_cache is None or self._grouped_cache_len < 0 or self._grouped_cache_len > n:
+            self._grouped_cache = []
+            self._grouped_cache_len = 0
+            self._g_tail_state = None
+            self._group_checkpoints.clear()
+        start_idx = self._grouped_cache_len
+        for idx in range(start_idx, n):
+            self._step_grouped_record(self._records[idx], idx + 1)
+        return self._grouped_cache
+
+    def _append_grouped_cache(self, r: TranscriptEntry) -> None:
+        """Maintain _grouped_cache in O(1) when a single record is appended via _flush_current."""
+        if self._grouped_cache is None and len(self._records) == 1:
+            self._grouped_cache = []
+            self._grouped_cache_len = 0
+            self._g_tail_state = None
+            self._group_checkpoints.clear()
+        elif self._grouped_cache is None or self._grouped_cache_len != len(self._records) - 1:
+            self._invalidate_grouped_cache()
+            return
+        self._step_grouped_record(r, len(self._records))
 
     @property
     def record_count(self) -> int:
@@ -1208,6 +1285,7 @@ class TranscriptLogger:
         self._records.clear()
         self._invalidate_grouped_cache()
         self._cur_words.clear()
+        self._cur_word_times.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
         self.session_file = None
@@ -1247,6 +1325,7 @@ class TranscriptLogger:
                 self._cur_stamp = datetime.now().strftime("%H:%M:%S")
                 self._cur_speaker = sp
             self._cur_words.append(w)
+            self._cur_word_times.append(float(now))
             self._last_word_t = now
             n_cur = len(self._cur_words)
             should_flush = (
@@ -1269,6 +1348,44 @@ class TranscriptLogger:
         if self._cur_words and self._last_word_t and (now - self._last_word_t >= self.PARAGRAPH_GAP_S):
             return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
         return None
+
+    def split_pending_at_speaker_change(
+        self,
+        old_speaker_label: str,
+        new_speaker_label: str,
+        since_t: float,
+        cfg: OverlayConfig,
+        logging_enabled: bool = True,
+    ) -> tuple[int, str] | None:
+        """Split or re-attribute pending unfinalized words straddling a detected speaker switch."""
+        if not cfg.speaker_id_enabled or not self._cur_words:
+            return None
+        old_sp = old_speaker_label.strip()
+        new_sp = new_speaker_label.strip()
+        if not old_sp or not new_sp or old_sp == new_sp or self._cur_speaker != old_sp:
+            return None
+        if len(self._cur_word_times) != len(self._cur_words):
+            return None
+        cutoff = float(since_t)
+        split_i = next((i for i, wt in enumerate(self._cur_word_times) if wt >= cutoff), -1)
+        if split_i < 0:
+            return None
+        if split_i == 0:
+            # Every pending word was spoken after the switch; relabel in-place without micro-splitting
+            self._cur_speaker = new_sp
+            return None
+        tail_words = self._cur_words[split_i:]
+        tail_times = self._cur_word_times[split_i:]
+        prefix_end_t = self._cur_word_times[split_i - 1]
+        self._cur_words = self._cur_words[:split_i]
+        self._cur_word_times = self._cur_word_times[:split_i]
+        flushed = self._flush_current(cfg, logging_enabled=logging_enabled, now=prefix_end_t)
+        self._cur_stamp = datetime.now().strftime("%H:%M:%S")
+        self._cur_speaker = new_sp
+        self._cur_words = tail_words
+        self._cur_word_times = tail_times
+        self._last_word_t = tail_times[-1]
+        return flushed
 
     def force_flush(self, cfg: OverlayConfig, logging_enabled: bool = True) -> tuple[int, str] | None:
         if self._cur_words:
@@ -1341,7 +1458,7 @@ class TranscriptLogger:
                 )
         rec.text = cleaned
         rec.polished = True
-        self._invalidate_grouped_cache()
+        self._invalidate_grouped_from(entry_index)
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
         return rec.format_line()
@@ -1365,7 +1482,7 @@ class TranscriptLogger:
             return None
         rec.translation = tr
         rec.translation_lang = lg
-        self._invalidate_grouped_cache()
+        self._invalidate_grouped_from(entry_index)
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
         return rec.format_line()
@@ -1379,7 +1496,7 @@ class TranscriptLogger:
         if rec.speaker == sp:
             return None
         rec.speaker = sp
-        self._invalidate_grouped_cache()
+        self._invalidate_grouped_from(entry_index)
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
         return rec.format_line()
@@ -1389,15 +1506,19 @@ class TranscriptLogger:
         if not old_label or old_label == new_label:
             return False
         changed = False
+        first_changed_idx: int | None = None
         if self._cur_speaker == old_label:
-            self._cur_speaker = new_label
+            self._cur_speaker = new_sp = new_label
+            _ = new_sp
             changed = True
-        for rec in self._records:
+        for idx_r, rec in enumerate(self._records):
             if rec.speaker == old_label:
                 rec.speaker = new_label
+                if first_changed_idx is None:
+                    first_changed_idx = idx_r
                 changed = True
-        if changed:
-            self._invalidate_grouped_cache()
+        if changed and first_changed_idx is not None:
+            self._invalidate_grouped_from(first_changed_idx)
         if changed and self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite()
         return changed
@@ -1422,6 +1543,7 @@ class TranscriptLogger:
             return None
         if not logging_enabled:
             self._cur_words.clear()
+            self._cur_word_times.clear()
             self._cur_stamp = ""
             self._cur_speaker = ""
             idx = self._ephemeral_seq
@@ -1436,6 +1558,7 @@ class TranscriptLogger:
             created_t=float(now),
         )
         self._cur_words.clear()
+        self._cur_word_times.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
         idx = len(self._records)

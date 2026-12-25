@@ -531,6 +531,7 @@ def stage_4_unit_regressions() -> None:
     _test_keyword_watch_v2_1()
     _test_dual_subtitles_v2_1()
     _test_ml_opt_batch1_embeddings()
+    _test_ml_opt_batch2_diarization()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2294,6 +2295,108 @@ def _test_ml_opt_batch1_embeddings() -> None:
     w_tone = (0.08 * np.sin(2 * np.pi * 300.0 * (np.arange(24000, dtype=np.float32) / 16000.0))).astype(np.float32)
     res_b = d_bat.extract_embeddings_batch([w_tone, w_tone * 0.9, w_tone * 1.1])
     assert len(res_b) == 3 and fake_s.batch_sizes == [3], f"Expected single batch=3 run, got {fake_s.batch_sizes}"
+
+
+def _test_ml_opt_batch2_diarization() -> None:
+    import gui_config
+    import text_format
+
+    # 1. Word-to-speaker straddle realignment on CaptionBuffer and TranscriptLogger
+    cfg = gui_config.OverlayConfig(speaker_id_enabled=True, speaker_show_on_overlay=True)
+    buf = text_format.CaptionBuffer()
+    buf.add(["Speaker", "A", "finished."], "", cfg, now=10.0, speaker_id="Speaker 1")
+    # Next 3 words of Speaker 2 arrived at t=10.6..10.9 before async diarizer flipped from Speaker 1 -> Speaker 2
+    buf.add(["Actually", "I"], "", cfg, now=10.6, speaker_id="Speaker 1")
+    buf.add(["agree"], "completely", cfg, now=10.9, speaker_id="Speaker 1")
+    assert buf.relabel_tail_since("Speaker 1", "Speaker 2", since_t=10.5, cfg=cfg) is True
+    assert [sp for _sid, sp, _w in buf.items] == [
+        "Speaker 1",
+        "Speaker 1",
+        "Speaker 1",
+        "Speaker 2",
+        "Speaker 2",
+        "Speaker 2",
+    ]
+    assert buf.pending_speaker == "Speaker 2"
+
+    with tempfile.TemporaryDirectory() as td:
+        tl = text_format.TranscriptLogger(Path(td))
+        # Words without terminal punctuation straddle Speaker 1 (t=20.0) -> Speaker 2 (t=20.8)
+        tl.add_words(["That", "makes", "total", "sense"], now=20.0, cfg=cfg, speaker_label="Alice")
+        tl.add_words(["well", "let", "me", "jump", "in"], now=20.8, cfg=cfg, speaker_label="Alice")
+        flushed = tl.split_pending_at_speaker_change("Alice", "Bob", since_t=20.5, cfg=cfg, logging_enabled=True)
+        assert flushed is not None
+        f_idx, f_line = flushed
+        assert f_idx == 0 and "Alice: That makes total sense" in f_line
+        assert tl._cur_speaker == "Bob" and tl._cur_words == ["well", "let", "me", "jump", "in"]
+        fl2 = tl.force_flush(cfg, logging_enabled=True)
+        assert fl2 is not None and "Bob: well let me jump in" in fl2[1]
+
+        # When ALL pending words belong to the new speaker, relabel in-place with zero micro-split
+        tl.add_words(["Quick", "reply"], now=30.2, cfg=cfg, speaker_label="Alice")
+        assert tl.split_pending_at_speaker_change("Alice", "Bob", since_t=30.0, cfg=cfg, logging_enabled=True) is None
+        assert tl._cur_speaker == "Bob" and tl._cur_words == ["Quick", "reply"]
+        tl.force_flush(cfg, logging_enabled=True)
+
+        # 2. Multi-hour 64-record block-checkpointed _get_grouped() cache parity & O(1) rewind
+        tl_big = text_format.TranscriptLogger(Path(td))
+        for i in range(320):
+            sp_lbl = "Host" if (i % 5) < 3 else "Guest"
+            tl_big.add_words(
+                [f"Turn{i}", "alpha", "beta", "gamma", "delta."],
+                now=100.0 + i * 2.0,
+                cfg=cfg,
+                speaker_label=sp_lbl,
+                logging_enabled=True,
+            )
+        assert len(tl_big._records) == 320
+        assert len(tl_big._group_checkpoints) >= 4
+        assert tl_big.entries == text_format.TranscriptLogger._group_records(tl_big._records)
+
+        # Tail Pass 2 polish at index 318 rewinds only to checkpoint 256 (<= 64 records, never 0)
+        tl_big._invalidate_grouped_from(318)
+        assert tl_big._grouped_cache_len == 256, f"Expected O(1) checkpoint rewind to 256, got {tl_big._grouped_cache_len}"
+        tl_big.replace_entry_text(318, "Turn318 polished alpha beta gamma delta.", cfg)
+        assert tl_big.entries == text_format.TranscriptLogger._group_records(tl_big._records)
+        tl_big.set_entry_translation(319, "Translated tail", "es", cfg)
+        assert tl_big.entries == text_format.TranscriptLogger._group_records(tl_big._records)
+        tl_big.replace_entry_speaker(140, "CoHost", cfg)
+        assert tl_big.entries == text_format.TranscriptLogger._group_records(tl_big._records)
+        tl.close()
+        tl_big.close()
+
+    if importlib.util.find_spec("numpy") is None:
+        return
+    import numpy as np
+    import speaker_id as sp_mod
+
+    # 3. PyannoteSegmenter collar smoothing, micro-spike de-flicker, change_age_s & straddle guard
+    # 1..2(2f spike)..1 -> smoothed to 1; 1..0(5f silence collar)..1 -> bridged to 1; 1..0(5f)..2 -> NOT bridged; 1..4(ov)..1 -> NOT bridged
+    raw_cls = np.array([1, 1, 1, 2, 2, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 2, 2, 2, 1, 4, 4, 1], dtype=np.int64)
+    sm = sp_mod.PyannoteSegmenter.smooth_classes_and_collar(raw_cls, collar_frames=6, spike_frames=2)
+    assert np.all(sm[:14] == 1), f"Expected spike + same-speaker silence collar bridged to 1, got {sm[:14]}"
+    assert sm[14] == 0 and sm[15] == 0, "Silence between distinct speakers 1 and 2 must never be bridged"
+    assert sm[20] == 4 and sm[21] == 4, "Overlap frames (4..6) must never be smoothed away"
+
+    seg = sp_mod.PyannoteSegmenter(collar_ms=120, min_turn_s=0.45)
+    seg._sess = object()  # mark active for mocked _classify
+    # Simulate 3.0s (~178 frames): first 90 frames speaker 1 (~1.52s), 4 frames silence, last 84 frames speaker 2 (~1.42s)
+    cls_seq = np.concatenate([
+        np.ones(90, dtype=np.int64),
+        np.zeros(4, dtype=np.int64),
+        np.full(84, 2, dtype=np.int64),
+    ])
+    probs_seq = np.full(cls_seq.size, 0.92, dtype=np.float32)
+    wav_3s = np.ones(3 * sp_mod.SAMPLE_RATE, dtype=np.float32) * 0.08
+    with unittest.mock.patch.object(seg, "_classify", return_value=(cls_seq, probs_seq)):
+        clean_tail, ov_r, changed, age_s = seg.analyze_tail_with_boundary(wav_3s, tail_s=2.6)
+        assert changed is True and ov_r == 0.0 and clean_tail.size > sp_mod.SAMPLE_RATE
+        exp_age = 84 * seg.RF_SHIFT / float(sp_mod.SAMPLE_RATE)
+        assert abs(age_s - exp_age) < 0.05, f"Expected change_age_s ~ {exp_age:.3f}, got {age_s:.3f}"
+
+        # Straddled 50/50 2-speaker utterance reports dominant_share < 0.68 so Pass 2 refuses to clobber
+        _cp, _ovr, dom_share = seg.extract_dominant_utterance_with_share(wav_3s)
+        assert 0.45 <= dom_share <= 0.55 < sp_mod.SpeakerDiarizer.PASS2_DOMINANT_SHARE_MIN
 
 
 def stage_5_audit_stamps() -> None:

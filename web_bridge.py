@@ -247,6 +247,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "recap_window_min": (1, 30),
     "keyword_watch_cooldown_s": (5, 300),
     "speaker_max_count": (2, 50),
+    "speaker_collar_ms": (0, 400),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
     "step_chunks": frozenset({1, 2, 3}),
@@ -262,6 +263,7 @@ _FLOAT_BOUNDS_CONFIG: dict[str, tuple[float, float]] = {
     "speaker_threshold": (0.20, 0.95),
     "speaker_ambiguity_margin": (0.0, 0.25),
     "speaker_enroll_min_quality": (0.20, 0.95),
+    "speaker_min_turn_s": (0.20, 2.00),
 }
 
 

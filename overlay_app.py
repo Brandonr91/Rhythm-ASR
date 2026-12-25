@@ -729,6 +729,8 @@ class CaptureWorker(QObject):
                 model_choice=self.cfg.speaker_model,
                 provider=self.cfg.provider,
                 use_vad=self.cfg.speaker_use_vad,
+                collar_ms=self.cfg.speaker_collar_ms,
+                min_turn_s=self.cfg.speaker_min_turn_s,
                 ambiguity_margin=self.cfg.speaker_ambiguity_margin,
                 enroll_min_quality=self.cfg.speaker_enroll_min_quality,
                 asnorm_enabled=self.cfg.speaker_asnorm_enabled,
@@ -1832,6 +1834,8 @@ class QtBridgeAdapter(QObject):
                     "speaker_threshold",
                     "speaker_max_count",
                     "speaker_use_vad",
+                    "speaker_collar_ms",
+                    "speaker_min_turn_s",
                     "speaker_ambiguity_margin",
                     "speaker_enroll_min_quality",
                     "speaker_asnorm_enabled",
@@ -1848,6 +1852,8 @@ class QtBridgeAdapter(QObject):
                     model_choice=cfg.speaker_model,
                     provider=cfg.provider,
                     use_vad=cfg.speaker_use_vad,
+                    collar_ms=cfg.speaker_collar_ms,
+                    min_turn_s=cfg.speaker_min_turn_s,
                     ambiguity_margin=cfg.speaker_ambiguity_margin,
                     enroll_min_quality=cfg.speaker_enroll_min_quality,
                     asnorm_enabled=cfg.speaker_asnorm_enabled,
@@ -1997,6 +2003,7 @@ class OverlayApp(QObject):
     transcript_translated = Signal(int, str, str, int)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
+    speaker_boundary = Signal(str, str, float, int)
 
     def __init__(self, qapp: QApplication) -> None:
         super().__init__()
@@ -2014,12 +2021,15 @@ class OverlayApp(QObject):
             model_choice=self.cfg.speaker_model,
             provider=self.cfg.provider,
             use_vad=self.cfg.speaker_use_vad,
+            collar_ms=self.cfg.speaker_collar_ms,
+            min_turn_s=self.cfg.speaker_min_turn_s,
             ambiguity_margin=self.cfg.speaker_ambiguity_margin,
             enroll_min_quality=self.cfg.speaker_enroll_min_quality,
             asnorm_enabled=self.cfg.speaker_asnorm_enabled,
             strict_cuda=self.cfg.speaker_strict_cuda,
             on_utterance_speaker=lambda idx, sp, gen: self.speaker_polished.emit(idx, sp, gen),
             on_speaker_merged=self.speaker_merged.emit,
+            on_turn_boundary=self.speaker_boundary.emit,
         )
         self.refiner = TranscriptRefiner(
             DEFAULT_REFINER_DIR,
@@ -2080,6 +2090,7 @@ class OverlayApp(QObject):
         self.transcript_translated.connect(self._on_transcript_translated)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
+        self.speaker_boundary.connect(self._on_speaker_boundary)
 
         self._icons = {s: _make_tray_icon(s) for s in STATE_COLORS}
         self.qapp.setWindowIcon(self._icons["live"])
@@ -3042,6 +3053,8 @@ class OverlayApp(QObject):
             model_choice=cfg.speaker_model,
             provider=cfg.provider,
             use_vad=cfg.speaker_use_vad,
+            collar_ms=cfg.speaker_collar_ms,
+            min_turn_s=cfg.speaker_min_turn_s,
             ambiguity_margin=cfg.speaker_ambiguity_margin,
             enroll_min_quality=cfg.speaker_enroll_min_quality,
             asnorm_enabled=cfg.speaker_asnorm_enabled,
@@ -3436,6 +3449,37 @@ class OverlayApp(QObject):
             self.settings_win.refresh_speakers()
         if updated:
             self._publish_transcript_event("update")
+        self._publish_speakers()
+
+    def _on_speaker_boundary(
+        self,
+        old_id: str,
+        new_id: str,
+        boundary_t: float,
+        job_gen: int,
+    ) -> None:
+        if job_gen != self.diarizer.eval_gen or not self.cfg.speaker_id_enabled:
+            return
+        if not old_id or not new_id or old_id == new_id:
+            return
+        if self.buffer.relabel_tail_since(old_id, new_id, boundary_t, self.cfg):
+            self._render_buffer()
+        old_lbl = self.diarizer.display_name(old_id)
+        new_lbl = self.diarizer.display_name(new_id)
+        flushed = self.transcript.split_pending_at_speaker_change(
+            old_lbl,
+            new_lbl,
+            boundary_t,
+            self.cfg,
+            logging_enabled=bool(self.cfg.transcript_logging_enabled),
+        )
+        if flushed is not None:
+            f_idx, f_line = flushed
+            if f_idx >= 0 and f_line:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event("append")
+                self._check_keyword_watch_turn(f_idx, f_line, body_only=True)
         self._publish_speakers()
 
     def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:

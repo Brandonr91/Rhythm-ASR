@@ -16,7 +16,7 @@ import math
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -308,13 +308,85 @@ class PyannoteSegmenter:
     MAX_WIN_SAMPLES = 10 * SAMPLE_RATE
     MIN_SINGLE_CONF = 0.70
     MIN_GATED_FRAMES = 60  # ~1.01 s minimum before falling back to ungated argmax
+    DEFAULT_COLLAR_MS = 120
+    DEFAULT_MIN_TURN_S = 0.45
 
-    def __init__(self, model_path: Path = DEFAULT_SEG_MODEL, min_confidence: float = MIN_SINGLE_CONF) -> None:
+    def __init__(
+        self,
+        model_path: Path = DEFAULT_SEG_MODEL,
+        min_confidence: float = MIN_SINGLE_CONF,
+        collar_ms: int = DEFAULT_COLLAR_MS,
+        min_turn_s: float = DEFAULT_MIN_TURN_S,
+    ) -> None:
         self.model_path = Path(model_path)
         self.min_confidence = float(min_confidence)
+        self.collar_ms = max(0, min(400, int(collar_ms)))
+        self.min_turn_s = max(0.20, min(2.00, float(min_turn_s)))
         self._sess = None
         self._in_name = "x"
         self._out_name = "y"
+
+    def configure(
+        self,
+        *,
+        collar_ms: int | None = None,
+        min_turn_s: float | None = None,
+    ) -> None:
+        if collar_ms is not None:
+            self.collar_ms = max(0, min(400, int(collar_ms)))
+        if min_turn_s is not None:
+            self.min_turn_s = max(0.20, min(2.00, float(min_turn_s)))
+
+    @classmethod
+    def smooth_classes_and_collar(
+        cls,
+        classes: np.ndarray,
+        collar_frames: int = 7,
+        spike_frames: int = 3,
+    ) -> np.ndarray:
+        """Suppress <=50ms micro-flicker spikes and bridge same-speaker intra-turn silence collars.
+
+        Never bridges across overlap classes (4..6) or distinct single-speaker classes (1..3).
+        """
+        n = int(classes.size)
+        if n <= 2 or (collar_frames <= 0 and spike_frames <= 0):
+            return classes
+        out = classes.copy()
+
+        # Pass 1: absorb isolated micro-spikes (<= spike_frames) flanked by identical classes
+        if spike_frames > 0:
+            i = 0
+            while i < n:
+                j = i + 1
+                c_cur = int(out[i])
+                while j < n and int(out[j]) == c_cur:
+                    j += 1
+                run_len = j - i
+                if run_len <= spike_frames and c_cur <= 3 and i > 0 and j < n:
+                    c_left = int(out[i - 1])
+                    c_right = int(out[j])
+                    if c_left == c_right and c_left <= 3:
+                        out[i:j] = c_left
+                i = j
+
+        # Pass 2: bridge brief silence collars (class == 0) flanked by the SAME single speaker (1..3)
+        if collar_frames > 0:
+            i = 0
+            while i < n:
+                if int(out[i]) != 0:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < n and int(out[j]) == 0:
+                    j += 1
+                gap_len = j - i
+                if gap_len <= collar_frames and i > 0 and j < n:
+                    c_left = int(out[i - 1])
+                    c_right = int(out[j])
+                    if 1 <= c_left <= 3 and c_left == c_right:
+                        out[i:j] = c_left
+                i = j
+        return out
 
     def is_available(self) -> bool:
         return self.model_path.is_file()
@@ -388,29 +460,38 @@ class PyannoteSegmenter:
             return np.zeros(0, dtype=np.float32)
         return np.concatenate(pieces)
 
-    def analyze_tail(
+    def analyze_tail_with_boundary(
         self,
         pcm_16k: np.ndarray,
         tail_s: float = 2.6,
-    ) -> tuple[np.ndarray, float, bool]:
-        """Analyze rolling speech window; returns (clean_active_pcm, overlap_ratio, speaker_changed).
+        *,
+        collar_ms: int | None = None,
+        min_turn_s: float | None = None,
+    ) -> tuple[np.ndarray, float, bool, float]:
+        """Analyze rolling speech window; returns (clean_active_pcm, overlap_ratio, speaker_changed, change_age_s).
 
         - `clean_active_pcm`: frames from the tail belonging solely to the current active speaker.
         - `overlap_ratio`: fraction of tail speech frames classified as multi-speaker overlap (classes 4..6).
         - `speaker_changed`: True if a different single-speaker class was clearly active earlier in the window.
+        - `change_age_s`: seconds elapsed from the detected single-speaker switch boundary to the window end.
         """
         wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if self._sess is None or wav.size < SAMPLE_RATE:
-            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False, 0.0
         if wav.size > self.MAX_WIN_SAMPLES:
             wav = wav[-self.MAX_WIN_SAMPLES :]
 
         classified = self._classify(wav)
         if classified is None:
-            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
-        classes, top_probs = classified
-        if classes.size == 0:
-            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False, 0.0
+        raw_classes, top_probs = classified
+        if raw_classes.size == 0:
+            return wav[-int(tail_s * SAMPLE_RATE) :], 0.0, False, 0.0
+
+        eff_collar_ms = self.collar_ms if collar_ms is None else max(0, min(400, int(collar_ms)))
+        eff_min_turn_s = self.min_turn_s if min_turn_s is None else max(0.20, min(2.00, float(min_turn_s)))
+        collar_frames = int(round((eff_collar_ms / 1000.0) * SAMPLE_RATE / self.RF_SHIFT))
+        classes = self.smooth_classes_and_collar(raw_classes, collar_frames=collar_frames, spike_frames=3)
 
         tail_frames = max(1, int(round(tail_s * SAMPLE_RATE / self.RF_SHIFT)))
         tail_start_f = max(0, classes.size - tail_frames)
@@ -419,7 +500,7 @@ class PyannoteSegmenter:
 
         speech_frames = int(np.sum(tail_cls >= 1))
         if speech_frames == 0:
-            return np.zeros(0, dtype=np.float32), 0.0, False
+            return np.zeros(0, dtype=np.float32), 0.0, False, 0.0
         ov_frames = int(np.sum(tail_cls >= 4))
         ov_ratio = float(ov_frames) / float(speech_frames)
 
@@ -428,9 +509,9 @@ class PyannoteSegmenter:
         recent_cls = tail_cls[-recent_frames:]
         recent_single = recent_cls[(recent_cls >= 1) & (recent_cls <= 3)]
         if recent_single.size == 0:
-            return np.zeros(0, dtype=np.float32), ov_ratio, False
+            return np.zeros(0, dtype=np.float32), ov_ratio, False, 0.0
 
-        # Prefer the latest contiguous single-speaker run if >= 0.45 s (~27 frames), else recent mode
+        min_turn_frames = max(12, int(round(eff_min_turn_s * SAMPLE_RATE / self.RF_SHIFT)))
         dom_cls = int(np.bincount(recent_single).argmax())
         nz_single = np.flatnonzero((recent_cls >= 1) & (recent_cls <= 3))
         if nz_single.size > 0:
@@ -444,14 +525,22 @@ class PyannoteSegmenter:
                     continue
                 else:
                     break
-            if run_len >= 27:
+            if run_len >= min_turn_frames:
                 dom_cls = last_cls
 
-        # Detect whether a different single speaker had >= 0.40 s (~24 frames) earlier in the full window
-        other_single_frames = int(
-            np.sum((classes >= 1) & (classes <= 3) & (classes != dom_cls))
-        )
-        speaker_changed = other_single_frames >= 24
+        # Detect whether a different single speaker had >= ~85% of min_turn_s earlier in the full window
+        min_other_frames = max(12, int(round(max(0.28, eff_min_turn_s * 0.88) * SAMPLE_RATE / self.RF_SHIFT)))
+        other_mask = (classes >= 1) & (classes <= 3) & (classes != dom_cls)
+        other_single_frames = int(np.sum(other_mask))
+        speaker_changed = other_single_frames >= min_other_frames
+
+        change_age_s = 0.0
+        if speaker_changed:
+            other_idxs = np.flatnonzero(other_mask)
+            dom_after = np.flatnonzero((classes == dom_cls) & (np.arange(classes.size) > int(other_idxs[-1])))
+            if dom_after.size > 0:
+                switch_f = int(dom_after[0])
+                change_age_s = max(0.0, float(classes.size - switch_f) * self.RF_SHIFT / float(SAMPLE_RATE))
 
         # Extract ONLY high-confidence frames of dom_cls inside the tail slice
         tail_sample_offset = tail_start_f * self.RF_SHIFT
@@ -463,33 +552,46 @@ class PyannoteSegmenter:
             top_probs=tail_probs,
             min_conf=self.min_confidence,
         )
+        return clean_pcm, ov_ratio, speaker_changed, change_age_s
+
+    def analyze_tail(
+        self,
+        pcm_16k: np.ndarray,
+        tail_s: float = 2.6,
+    ) -> tuple[np.ndarray, float, bool]:
+        clean_pcm, ov_ratio, speaker_changed, _age = self.analyze_tail_with_boundary(pcm_16k, tail_s=tail_s)
         return clean_pcm, ov_ratio, speaker_changed
 
-    def extract_dominant_utterance(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, float]:
-        """Filter a finalized utterance to its dominant clean non-overlapping speaker."""
+    def extract_dominant_utterance_with_share(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, float, float]:
+        """Filter a finalized utterance to its dominant clean speaker; returns (clean_pcm, ov_ratio, dominant_share)."""
         wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if self._sess is None or wav.size < SAMPLE_RATE:
-            return wav, 0.0
+            return wav, 0.0, 1.0
         if wav.size > self.MAX_WIN_SAMPLES:
             wav = wav[-self.MAX_WIN_SAMPLES :]
 
         classified = self._classify(wav)
         if classified is None:
-            return wav, 0.0
-        classes, top_probs = classified
-        if classes.size == 0:
-            return wav, 0.0
+            return wav, 0.0, 1.0
+        raw_classes, top_probs = classified
+        if raw_classes.size == 0:
+            return wav, 0.0, 1.0
+
+        collar_frames = int(round((self.collar_ms / 1000.0) * SAMPLE_RATE / self.RF_SHIFT))
+        classes = self.smooth_classes_and_collar(raw_classes, collar_frames=collar_frames, spike_frames=3)
 
         speech_frames = int(np.sum(classes >= 1))
         if speech_frames == 0:
-            return np.zeros(0, dtype=np.float32), 0.0
+            return np.zeros(0, dtype=np.float32), 0.0, 0.0
         ov_frames = int(np.sum(classes >= 4))
         ov_ratio = float(ov_frames) / float(speech_frames)
 
         single = classes[(classes >= 1) & (classes <= 3)]
         if single.size == 0:
-            return np.zeros(0, dtype=np.float32), ov_ratio
-        dom_cls = int(np.bincount(single).argmax())
+            return np.zeros(0, dtype=np.float32), ov_ratio, 0.0
+        counts = np.bincount(single)
+        dom_cls = int(counts.argmax())
+        dom_share = float(counts[dom_cls]) / float(single.size)
         clean_pcm = self._extract_class_audio(
             wav,
             classes,
@@ -497,6 +599,10 @@ class PyannoteSegmenter:
             top_probs=top_probs,
             min_conf=self.min_confidence,
         )
+        return clean_pcm, ov_ratio, dom_share
+
+    def extract_dominant_utterance(self, pcm_16k: np.ndarray) -> tuple[np.ndarray, float]:
+        clean_pcm, ov_ratio, _share = self.extract_dominant_utterance_with_share(pcm_16k)
         return clean_pcm, ov_ratio
 
 
@@ -642,6 +748,8 @@ class SpeakerDiarizer:
     LRU_EVICT_BRIEF_COUNT = 2       # 1-2 turn phantom/brief guest slots recycle faster
     LRU_EVICT_BRIEF_IDLE_S = 900.0  # recycle brief 1-2 turn unnamed guests idle > 15 min
     LRU_EVICT_IDLE_S = 3600.0       # retain established 3+ turn unnamed guests for 60 min
+    PASS2_DOMINANT_SHARE_MIN = 0.68 # prevent clobbering 2-speaker straddled utterances in Pass 2
+    MAX_ASNORM_CACHE = 128          # flat O(1) memory cap on cached profile AS-Norm cohort stats
 
     def __init__(
         self,
@@ -652,6 +760,8 @@ class SpeakerDiarizer:
         provider: str = "cuda",
         use_vad: bool = True,
         use_segmentation: bool = True,
+        collar_ms: int = 120,
+        min_turn_s: float = 0.45,
         ambiguity_margin: float = 0.035,
         enroll_min_quality: float = 0.52,
         asnorm_enabled: bool = False,
@@ -660,11 +770,14 @@ class SpeakerDiarizer:
         voiceprints_path: Path = VOICEPRINTS_FILE,
         on_utterance_speaker: Callable[[int, str], None] | None = None,
         on_speaker_merged: Callable[[str, str], None] | None = None,
+        on_turn_boundary: Callable[[str, str, float, int], None] | None = None,
     ) -> None:
         self.model_choice = model_choice
         self.requested_provider = provider
         self.use_vad = bool(use_vad)
         self.use_segmentation = bool(use_segmentation)
+        self.collar_ms = max(0, min(400, int(collar_ms)))
+        self.min_turn_s = max(0.20, min(2.00, float(min_turn_s)))
         self.ambiguity_margin = max(0.0, min(0.25, float(ambiguity_margin)))
         self.enroll_min_quality = max(0.20, min(0.95, float(enroll_min_quality)))
         self.asnorm_enabled = bool(asnorm_enabled)
@@ -676,6 +789,7 @@ class SpeakerDiarizer:
         self.max_speakers = max(2, int(max_speakers))
         self.on_utterance_speaker = on_utterance_speaker
         self.on_speaker_merged = on_speaker_merged
+        self.on_turn_boundary = on_turn_boundary
 
         self._lock = threading.Lock()
         self._sess = None
@@ -686,6 +800,7 @@ class SpeakerDiarizer:
         self._input_mode = "fbank_80"
         self._supports_batch = False
         self._cohort_mat: np.ndarray | None = None
+        self._asnorm_centroid_cache: OrderedDict[bytes, tuple[float, float]] = OrderedDict()
         self._profiles_model = ""
         self._in_name = "feats"
         self._out_name = "embs"
@@ -693,7 +808,11 @@ class SpeakerDiarizer:
         self.vad = SileroStreamVad(DEFAULT_VAD_MODEL)
         self._vad_ready = False
 
-        self.segmenter = PyannoteSegmenter(DEFAULT_SEG_MODEL)
+        self.segmenter = PyannoteSegmenter(
+            DEFAULT_SEG_MODEL,
+            collar_ms=self.collar_ms,
+            min_turn_s=self.min_turn_s,
+        )
         self._seg_ready = False
 
         self._profiles: list[SpeakerProfile] = []
@@ -720,7 +839,7 @@ class SpeakerDiarizer:
         self._eval_lock = threading.Lock()
         self._eval_evt = threading.Event()
         self._eval_stop = threading.Event()
-        self._eval_pending: tuple[np.ndarray, np.ndarray, bool, int] | None = None
+        self._eval_pending: tuple[np.ndarray, np.ndarray, bool, int, float] | None = None
         self._utt_q: deque[tuple[int, np.ndarray, int]] = deque(maxlen=8)
         self._eval_gen: int = 0
         self._load_gen: int = 0
@@ -971,32 +1090,47 @@ class SpeakerDiarizer:
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
 
-    def _run_live_eval(self, speech_buf: np.ndarray, seg_buf: np.ndarray, was_post_pause: bool, job_gen: int) -> str:
+    def _run_live_eval(
+        self,
+        speech_buf: np.ndarray,
+        seg_buf: np.ndarray,
+        was_post_pause: bool,
+        job_gen: int,
+        eval_t: float = 0.0,
+    ) -> str:
         eval_pcm = speech_buf
         ov_ratio = 0.0
         post_pause = was_post_pause
+        seg_changed = False
+        change_age_s = 0.0
+        prev_active = self.current_speaker_id
 
         if self._seg_ready and self.use_vad and seg_buf.size >= SAMPLE_RATE:
-            clean_pcm, ov_ratio, seg_changed = self.segmenter.analyze_tail(seg_buf, tail_s=self.MAX_BUF_S)
+            clean_pcm, ov_ratio, seg_changed, change_age_s = self.segmenter.analyze_tail_with_boundary(
+                seg_buf,
+                tail_s=self.MAX_BUF_S,
+                collar_ms=self.collar_ms,
+                min_turn_s=self.min_turn_s,
+            )
             if ov_ratio > self.OVERLAP_SKIP_RATIO:
-                return self.current_speaker_id
+                return prev_active
             if clean_pcm.size >= int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE):
                 rms = float(np.sqrt(np.mean(clean_pcm * clean_pcm)))
                 if rms < self.SPEECH_RMS_THRESH * 0.75:
-                    return self.current_speaker_id
+                    return prev_active
                 eval_pcm = clean_pcm
                 if seg_changed:
                     post_pause = True
             elif seg_changed:
                 # A turn switch just started (< 1.0 s accumulated); wait rather than blending old + new
-                return self.current_speaker_id
+                return prev_active
 
         dur_s = float(eval_pcm.size) / float(SAMPLE_RATE)
         t_inf = time.perf_counter()
         emb, snr_q = self.extract_embedding_with_quality(eval_pcm)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
         if emb is None:
-            return self.current_speaker_id
+            return prev_active
         quality = min(1.0, (dur_s / 3.0) * max(0.0, 1.0 - ov_ratio) * snr_q)
         telem: dict | None = {} if self.on_telemetry is not None else None
         sp_id, merges = self._assign(
@@ -1013,18 +1147,33 @@ class SpeakerDiarizer:
             telem["speech_s"] = round(dur_s, 2)
             telem["ov_ratio"] = round(ov_ratio, 3)
             telem["quality"] = round(quality, 3)
+            telem["change_age_s"] = round(change_age_s, 3)
             telem["infer_ms"] = round(infer_ms, 2)
             try:
                 self.on_telemetry("speaker_eval", telem)
             except Exception:
                 pass
         self._emit_merges(merges)
+        if (
+            self.on_turn_boundary is not None
+            and eval_t > 0.0
+            and seg_changed
+            and 0.12 <= change_age_s <= (self.MAX_BUF_S + 0.5)
+            and prev_active
+            and sp_id
+            and sp_id != prev_active
+        ):
+            boundary_t = max(0.0, float(eval_t) - float(change_age_s) - 0.08)
+            try:
+                self.on_turn_boundary(prev_active, sp_id, boundary_t, job_gen)
+            except Exception as exc:
+                logger.debug("on_turn_boundary callback failed (%s -> %s): %s", prev_active, sp_id, exc)
         return sp_id or self.current_speaker_id
 
     def _eval_loop(self) -> None:
         while not self._eval_stop.is_set():
             utt_job: tuple[int, np.ndarray, int] | None = None
-            live_job: tuple[np.ndarray, np.ndarray, bool, int] | None = None
+            live_job: tuple[np.ndarray, np.ndarray, bool, int, float] | None = None
             with self._eval_lock:
                 if self._utt_q:
                     utt_job = self._utt_q.popleft()
@@ -1066,9 +1215,9 @@ class SpeakerDiarizer:
                 continue
 
             if live_job is not None:
-                speech_buf, seg_buf, was_post_pause, job_gen = live_job
+                speech_buf, seg_buf, was_post_pause, job_gen, eval_t = live_job
                 try:
-                    self._run_live_eval(speech_buf, seg_buf, was_post_pause, job_gen)
+                    self._run_live_eval(speech_buf, seg_buf, was_post_pause, job_gen, eval_t=eval_t)
                 except Exception as exc:
                     logger.debug("Async speaker eval skipped: %s", exc)
 
@@ -1088,6 +1237,7 @@ class SpeakerDiarizer:
                     self.active_model_version = ""
                     self._supports_batch = False
                     self._cohort_mat = None
+                    self._asnorm_centroid_cache.clear()
                     self.vad._sess = None
                     self._vad_ready = False
                     self.segmenter.unload()
@@ -1107,6 +1257,8 @@ class SpeakerDiarizer:
         provider: str | None = None,
         use_vad: bool | None = None,
         use_segmentation: bool | None = None,
+        collar_ms: int | None = None,
+        min_turn_s: float | None = None,
         ambiguity_margin: float | None = None,
         enroll_min_quality: float | None = None,
         asnorm_enabled: bool | None = None,
@@ -1123,6 +1275,11 @@ class SpeakerDiarizer:
                 self.use_vad = bool(use_vad)
             if use_segmentation is not None:
                 self.use_segmentation = bool(use_segmentation)
+            if collar_ms is not None:
+                self.collar_ms = max(0, min(400, int(collar_ms)))
+            if min_turn_s is not None:
+                self.min_turn_s = max(0.20, min(2.00, float(min_turn_s)))
+            self.segmenter.configure(collar_ms=self.collar_ms, min_turn_s=self.min_turn_s)
             if ambiguity_margin is not None:
                 self.ambiguity_margin = max(0.0, min(0.25, float(ambiguity_margin)))
             if enroll_min_quality is not None:
@@ -1137,6 +1294,7 @@ class SpeakerDiarizer:
 
     def _refresh_asnorm_cohort_locked(self) -> None:
         """Load optional L2-normalized AS-Norm imposter cohort matching active_model_name."""
+        self._asnorm_centroid_cache.clear()
         if not self.asnorm_enabled or not self.active_model_name or self.emb_dim <= 0:
             self._cohort_mat = None
             return
@@ -1190,9 +1348,17 @@ class SpeakerDiarizer:
         raw_sim = prof.similarity(emb)
         if emb_stats is None or prof.centroid is None or self._cohort_mat is None:
             return raw_sim
-        p_stats = self._asnorm_stats_locked(prof.centroid)
+        ckey = prof.centroid.tobytes()
+        p_stats = self._asnorm_centroid_cache.get(ckey)
         if p_stats is None:
-            return raw_sim
+            p_stats = self._asnorm_stats_locked(prof.centroid)
+            if p_stats is None:
+                return raw_sim
+            self._asnorm_centroid_cache[ckey] = p_stats
+            while len(self._asnorm_centroid_cache) > self.MAX_ASNORM_CACHE:
+                self._asnorm_centroid_cache.popitem(last=False)
+        else:
+            self._asnorm_centroid_cache.move_to_end(ckey)
         mu_e, sd_e = emb_stats
         mu_p, sd_p = p_stats
         z = 0.5 * ((raw_sim - mu_e) / sd_e + (raw_sim - mu_p) / sd_p)
@@ -1220,6 +1386,7 @@ class SpeakerDiarizer:
                 self._last_eval_t = 0.0
                 self._after_pause = True
                 self._pending_merge_telemetry.clear()
+                self._asnorm_centroid_cache.clear()
                 self.vad.reset()
         if keep_saved:
             self.load_saved_voiceprints()
@@ -1799,8 +1966,12 @@ class SpeakerDiarizer:
         clean_pcm = wav
 
         if self._seg_ready and self.use_vad:
-            clean_pcm, ov_ratio = self.segmenter.extract_dominant_utterance(wav)
-            if ov_ratio > 0.35 or clean_pcm.size < int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE):
+            clean_pcm, ov_ratio, dom_share = self.segmenter.extract_dominant_utterance_with_share(wav)
+            if (
+                ov_ratio > 0.35
+                or dom_share < self.PASS2_DOMINANT_SHARE_MIN
+                or clean_pcm.size < int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE)
+            ):
                 return ""
         else:
             rms = float(np.sqrt(np.mean(wav * wav)))
@@ -1942,7 +2113,7 @@ class SpeakerDiarizer:
                 gen = self._eval_gen
 
         if sync:
-            return self._run_live_eval(eval_buf, seg_buf, was_post_pause, gen)
+            return self._run_live_eval(eval_buf, seg_buf, was_post_pause, gen, eval_t=float(now))
 
         # Never resurrect worker after unload(); preserve any pending post_pause=True flag
         with self._eval_lock:
@@ -1953,7 +2124,7 @@ class SpeakerDiarizer:
                 if (self._eval_pending is not None and self._eval_pending[3] == gen)
                 else False
             )
-            self._eval_pending = (eval_buf.copy(), seg_buf.copy(), was_post_pause or prev_pp, gen)
+            self._eval_pending = (eval_buf.copy(), seg_buf.copy(), was_post_pause or prev_pp, gen, float(now))
             self._eval_evt.set()
         return self.current_speaker_id
 
