@@ -879,7 +879,7 @@ class SpeakerDiarizer:
         if c == "resnet293":
             return (RESNET293_MODEL.name, 256)
         if c == "campplus":
-            return (CAMPPLUS_MODEL.name, 192)
+            return (CAMPPLUS_MODEL.name, 512)
         return (REDIMNET2_B6_MODEL.name, 192)
 
     @staticmethod
@@ -1275,6 +1275,7 @@ class SpeakerDiarizer:
                     self.active_provider = ""
                     self.active_model_name = ""
                     self.active_model_version = ""
+                    self.emb_dim = 0
                     self._supports_batch = False
                     self._cohort_mat = None
                     self._asnorm_centroid_cache.clear()
@@ -1592,8 +1593,9 @@ class SpeakerDiarizer:
             kept_pairs = list(zip(prof.exemplars[: self.MAX_EXEMPLARS], prof.qualities[: self.MAX_EXEMPLARS]))
             vecs = [[round(float(x), 6) for x in ex] for ex, _ in kept_pairs]
             quals = [round(max(0.2, min(1.0, float(q))), 4) for _, q in kept_pairs]
+            vec_dim = len(vecs[0]) if vecs else 0
             cur_model = (self.active_model_name or self._profiles_model_name).strip()
-            cur_dim = int(self.emb_dim or self._profiles_dim or (len(vecs[0]) if vecs else 0))
+            cur_dim = int(self.emb_dim or self._profiles_dim or vec_dim)
             if not cur_model and self.model_choice:
                 spec_model, spec_dim = self.canonical_choice_spec(self.model_choice)
                 if cur_dim == spec_dim:
@@ -1603,7 +1605,13 @@ class SpeakerDiarizer:
                 or self._profiles_model
                 or (canonical_speaker_model_version(cur_model, cur_dim) if cur_model and cur_dim > 0 else "")
             )
-            if not cur_model or cur_dim <= 0 or not cur_ver or cur_ver.startswith("unknown:"):
+            if (
+                not cur_model
+                or cur_dim <= 0
+                or cur_dim != vec_dim
+                or not cur_ver
+                or cur_ver.startswith("unknown:")
+            ):
                 raise RuntimeError(
                     f"Cannot save voiceprint for {speaker_id!r}: embedding model provenance is unknown."
                 )

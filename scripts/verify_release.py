@@ -2186,6 +2186,8 @@ def _test_ml_opt_batch1_embeddings() -> None:
     assert sp.SpeakerDiarizer.short_model_tag("redimnet2_plus_fp32.onnx") == "ReDimNet2+"
     assert sp.SpeakerDiarizer.expected_model_token("redimnet2_b6") == "redimnet2b6"
     assert sp.SpeakerDiarizer.expected_model_token("redimnet2_plus") == "redimnet2_plus"
+    assert sp.SpeakerDiarizer.canonical_choice_spec("campplus") == ("wespeaker_en_voxceleb_CAM++_LM.onnx", 512)
+    assert sp.SpeakerDiarizer.canonical_choice_spec("resnet293") == ("wespeaker_en_voxceleb_resnet293_LM.onnx", 256)
     v_b6 = sp.canonical_speaker_model_version("ReDimNet2B6.onnx", 192)
     v_plus = sp.canonical_speaker_model_version("redimnet2_plus_fp32.onnx", 192)
     assert v_b6 != v_plus, "192-D B6 and ReDimNet2+ must have distinct canonical version tags"
@@ -2262,6 +2264,17 @@ def _test_ml_opt_batch1_embeddings() -> None:
         d_rollback.configure(0.52, 6, model_choice="redimnet2_plus")
         assert d_rollback._profiles == [], "Paused cross-model switch must clear incompatible session profiles"
 
+        # Unloaded 512-D CAM++ voiceprint compatibility badge check
+        vp_camp = Path(td) / "vp_camp.json"
+        d_camp = sp.SpeakerDiarizer(threshold=0.52, max_speakers=4, model_choice="campplus", use_vad=False, voiceprints_path=vp_camp)
+        vec_512 = np.zeros(512, dtype=np.float32)
+        vec_512[0] = 1.0
+        d_camp._profiles = [sp.SpeakerProfile("Bob", exemplars=[vec_512], qualities=[0.9], saved=False)]
+        assert d_camp.save_voiceprint("Bob") == "Bob"
+        d_camp.unload()
+        meta_camp = d_camp.list_saved_voiceprints_detail()
+        assert len(meta_camp) == 1 and meta_camp[0]["active_for_model"] is True
+
         # 4c. audit_voiceprints --prune-outliers and --merge preserve multi-model variants & qualities
         import audit_voiceprints as av
 
@@ -2282,9 +2295,9 @@ def _test_ml_opt_batch1_embeddings() -> None:
             "qualities": [0.89],
             "exemplars": [v0.tolist()],
             "variants": {
-                "ResNet293": {
+                "wespeaker_en_voxceleb_resnet293_LM.onnx": {
                     "model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
-                    "model_version": "resnet293:v1:256d",
+                    "model_version": "resnet293_lm:v1:256d",
                     "dim": 256,
                     "qualities": [0.93],
                     "exemplars": [[1.0] + [0.0] * 255],
@@ -2302,7 +2315,7 @@ def _test_ml_opt_batch1_embeddings() -> None:
         assert len(after_av["Alice"]["exemplars"]) == 2
         assert after_av["Alice"]["qualities"] == [0.91, 0.87]
         assert "redimnet2_plus_fp32.onnx" in after_av["Alice"].get("variants", {}), "Prune/merge must preserve ReDimNet2+ variant bank"
-        assert "ResNet293" in after_av["Alice"].get("variants", {}), "Merge must preserve source non-active variant banks"
+        assert "wespeaker_en_voxceleb_resnet293_LM.onnx" in after_av["Alice"].get("variants", {}), "Merge must preserve source non-active variant banks"
 
     # 5. Top-1 vs Top-2 ambiguity margin rejection & quality-gated centroid poisoning prevention
     d_amb = sp.SpeakerDiarizer(

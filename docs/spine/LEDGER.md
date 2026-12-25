@@ -1,6 +1,6 @@
 # Rhythm-ASR Master Schema Ledger
 
-**Canonical Stamp:** `doc_id=LEDGER | version=v1.13 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=LEDGER | version=v1.14 | updated=2026-12-25 | authority=git-main-canonical`
 
 **Canonical Source-of-Truth Policy (Git-Native Canonical Spine + GitHub Issues):**
 `docs/spine/` on `main` (`LEDGER.md`, `INV-CORE.md`, `CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json`) is the sole active write layer for enforceable engineering rules, baselines, performance ceilings, and interface contracts. GitHub Issues on `Brandonr91/Rhythm-ASR` is the sole task and roadmap tracker (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2; never use Linear `RHY` for Rhythm-ASR). Self-hosted Hindsight (`laptop_hindsight`, bank `rhythm-asr-memory`) serves strictly as optional, non-blocking derived memory for 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas; on any conflict, Git `docs/spine/` and live repo code always win.
@@ -16,9 +16,9 @@
 
 | ID | Document / Schema | Path | Scope Tag | Version | Last Updated | Status |
 |---|---|---|---|---|---|---|
-| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.13` | `2026-12-24` | Active |
+| `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.14` | `2026-12-25` | Active |
 | `INV-CORE` | Operating Invariants & Issue/Closeout Templates | `docs/spine/INV-CORE.md` | `[GLOBAL]` + Scoped | `v1.1` | `2026-12-24` | Active |
-| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.11` | `2026-12-24` | Active |
+| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.12` | `2026-12-25` | Active |
 | `SCH-STAMP` | Append-Only Audit Stamp JSON Schema | `docs/schemas/audit-stamp.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-REL` | Append-Only Release Ledger JSON Schema | `docs/schemas/release-ledger.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-MODEL` | ONNX Model Manifest JSON Schema | `docs/schemas/model-manifest.schema.json` | `[AUDIO-ASR]` | `v1.0` | `2026-12-23` | Active |
