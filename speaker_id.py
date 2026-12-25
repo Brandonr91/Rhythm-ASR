@@ -1298,6 +1298,8 @@ class SpeakerDiarizer:
                 # A turn switch just started (< 1.0 s accumulated); wait rather than blending old + new
                 return prev_active
 
+        in_win_sw = bool(seg_changed and 0.12 <= change_age_s <= (self.MAX_BUF_S + 0.5))
+        co_ov = bool(ov_ratio >= 0.14)
         dur_s = float(eval_pcm.size) / float(SAMPLE_RATE)
         t_inf = time.perf_counter()
         emb, snr_q = self.extract_embedding_with_quality(eval_pcm)
@@ -1314,6 +1316,8 @@ class SpeakerDiarizer:
             expected_gen=job_gen,
             telemetry_out=telem,
             speech_s=dur_s,
+            in_window_switch=in_win_sw,
+            cooccur_overlap=co_ov,
         )
         if telem and self.on_telemetry is not None:
             telem["source"] = "live"
@@ -1327,25 +1331,25 @@ class SpeakerDiarizer:
             except Exception:
                 pass
         self._emit_merges(merges)
+        eff_prev = prev_active
+        for old_m, keep_m in merges:
+            if eff_prev == old_m:
+                eff_prev = keep_m
+            if sp_id == old_m:
+                sp_id = keep_m
         if (
             self.on_turn_boundary is not None
             and eval_t > 0.0
-            and seg_changed
-            and 0.12 <= change_age_s <= (self.MAX_BUF_S + 0.5)
-            and prev_active
+            and in_win_sw
+            and eff_prev
             and sp_id
-            and sp_id != prev_active
+            and sp_id != eff_prev
         ):
-            with self._lock:
-                self._record_cooccurrence_locked(prev_active, sp_id, with_overlap=(ov_ratio >= 0.14))
             boundary_t = max(0.0, float(eval_t) - float(change_age_s) - 0.08)
             try:
-                self.on_turn_boundary(prev_active, sp_id, boundary_t, job_gen)
+                self.on_turn_boundary(eff_prev, sp_id, boundary_t, job_gen)
             except Exception as exc:
-                logger.debug("on_turn_boundary callback failed (%s -> %s): %s", prev_active, sp_id, exc)
-        elif seg_changed and 0.15 <= change_age_s <= 4.0 and prev_active and sp_id and sp_id != prev_active:
-            with self._lock:
-                self._record_cooccurrence_locked(prev_active, sp_id, with_overlap=(ov_ratio >= 0.14))
+                logger.debug("on_turn_boundary callback failed (%s -> %s): %s", eff_prev, sp_id, exc)
         return sp_id or self.current_speaker_id
 
     def _eval_loop(self) -> None:
@@ -2351,6 +2355,9 @@ class SpeakerDiarizer:
             )
             if run_sweep:
                 merges = self._maybe_merge_duplicates_locked()
+        for old_m, keep_m in merges:
+            if sp_id == old_m:
+                sp_id = keep_m
         self._emit_merges(merges)
         return sp_id
 
@@ -2817,6 +2824,8 @@ class SpeakerDiarizer:
         expected_gen: int | None = None,
         telemetry_out: dict | None = None,
         speech_s: float = 2.0,
+        in_window_switch: bool = False,
+        cooccur_overlap: bool = False,
     ) -> tuple[str, list[tuple[str, str]]]:
         with self._lock:
             if expected_gen is not None and expected_gen != self._eval_gen:
@@ -2959,6 +2968,8 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    if in_window_switch and prev_active_id and prev_active_id != cand_id:
+                        self._record_cooccurrence_locked(prev_active_id, cand_id, with_overlap=cooccur_overlap)
                     if best_sim >= self.threshold + 0.04 and quality >= max(0.55, min_q):
                         if not best_prof.saved:
                             best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
@@ -2988,6 +2999,8 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    if in_window_switch and prev_active_id and prev_active_id != cand_id:
+                        self._record_cooccurrence_locked(prev_active_id, cand_id, with_overlap=cooccur_overlap)
                     merges_2h = (
                         self._maybe_merge_duplicates_locked()
                         if (best_prof.saved and len(self._profiles) >= 2 and quality >= min_q)
@@ -3037,6 +3050,8 @@ class SpeakerDiarizer:
                     self._active_id = new_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    if in_window_switch and prev_active_id and prev_active_id != new_id:
+                        self._record_cooccurrence_locked(prev_active_id, new_id, with_overlap=cooccur_overlap)
                     _record("new", "new_speaker_instant", enrolled=True)
                     return self._active_id, []
 
@@ -3047,6 +3062,8 @@ class SpeakerDiarizer:
                         self._active_id = new_id
                         self._pending_id = ""
                         self._pending_hits = 0
+                        if in_window_switch and prev_active_id and prev_active_id != new_id:
+                            self._record_cooccurrence_locked(prev_active_id, new_id, with_overlap=cooccur_overlap)
                         _record("new", "new_speaker_2hit", enrolled=True)
                     else:
                         _record("hold", "pending_new_1of2")
@@ -3062,6 +3079,8 @@ class SpeakerDiarizer:
                 best_prof.seen_in_session = True
                 best_prof.last_seen_t = now_t
                 self._active_id = best_prof.speaker_id
+                if in_window_switch and prev_active_id and prev_active_id != self._active_id:
+                    self._record_cooccurrence_locked(prev_active_id, self._active_id, with_overlap=cooccur_overlap)
                 _record("match", "cap_fallback_switch")
             else:
                 _record("hold", "cap_fallback_hold")

@@ -2846,6 +2846,9 @@ def _test_ml_opt_batch5_pass2_cohere() -> None:
 def _test_speaker_confidence_automerge_v2() -> None:
     if importlib.util.find_spec("numpy") is None:
         return
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import numpy as np
     import speaker_id as sp
     import build_asnorm_cohort as bac
@@ -2930,6 +2933,41 @@ def _test_speaker_confidence_automerge_v2() -> None:
     merged_ok = d_ok._maybe_merge_duplicates_locked()
     assert merged_ok == [("Speaker 2", "Speaker 1")], f"Expected 4-turn split to auto-merge, got {merged_ok}"
     assert d_ok._is_pair_vetoed_locked("Speaker 1", "Speaker 3") is True
+
+    # 4b. Pre-merge co-occurrence strike ordering inside _assign(): overlap switch vetoes BEFORE _maybe_merge_duplicates_locked()
+    d_race = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False)
+    d_race._profiles = [
+        sp.SpeakerProfile("Speaker 1", exemplars=[v_base, _unit([0.92, 0.39, 0.0, 0.0])], qualities=[0.9, 0.88], count=8),
+        sp.SpeakerProfile("Speaker 2", exemplars=[v_close1, v_close2], qualities=[0.85, 0.86], count=4),
+    ]
+    d_race._active_id = "Speaker 2"
+    sw_id, sw_merges = d_race._assign(
+        v_base,
+        post_pause=True,
+        quality=0.88,
+        in_window_switch=True,
+        cooccur_overlap=True,
+    )
+    assert sw_id == "Speaker 1" and sw_merges == [], f"Overlap switch must veto auto-merge before merging: {sw_merges}"
+    assert d_race._is_pair_vetoed_locked("Speaker 1", "Speaker 2") is True
+
+    # Single clean non-overlap in-window switch (1 strike < 2) from cold-start split into saved Host still merges with 0 dead veto keys
+    d_single = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False)
+    d_single._profiles = [
+        sp.SpeakerProfile("Host", exemplars=[_unit([1.0, 0.0, 0.0, 0.0])], qualities=[0.95], saved=True, seen_in_session=False),
+        sp.SpeakerProfile("Speaker 1", exemplars=[_unit([0.68, 0.73, 0.0, 0.0])], qualities=[0.65], saved=False, seen_in_session=True, count=1),
+    ]
+    d_single._custom_names["Host"] = "Host"
+    d_single._active_id = "Speaker 1"
+    s_id, s_merges = d_single._assign(
+        _unit([0.66, 0.75, 0.0, 0.0]),
+        post_pause=True,
+        quality=0.86,
+        in_window_switch=True,
+        cooccur_overlap=False,
+    )
+    assert s_id == "Host" and ("Speaker 1", "Host") in s_merges
+    assert d_single._cooccur_veto == {}, f"Expected zero dead veto keys after merge, got {d_single._cooccur_veto}"
 
     # 5. Local $0 AS-Norm cohort builder (diversity dedupe, allow_pickle=False, calibrated diarizer integration)
     with tempfile.TemporaryDirectory() as td:
