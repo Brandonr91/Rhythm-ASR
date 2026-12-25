@@ -24,6 +24,7 @@ import numpy as np
 
 from cohere_refiner import CohereTranscribeOnnx
 from cuda_env import configure_cuda_dlls, cuda_ort_providers
+from text_format import passes_refiner_diff_guard
 from transcript_analyzer import sanitize_subtitle_translation
 
 logger = logging.getLogger("parakeet_refiner")
@@ -62,6 +63,7 @@ class TranscriptRefiner:
         dual_translator: str = "auto",
         dual_context_lines: int = 2,
         refine_timeout_s: float = 6.0,
+        min_word_retention: float = 0.40,
         on_refined: Callable[[int, str], None] | None = None,
         on_translated: Callable[[int, str, str], None] | None = None,
         llm_translate_fn: Callable[..., str] | None = None,
@@ -80,6 +82,7 @@ class TranscriptRefiner:
         self.dual_translator = (dual_translator or "auto").strip().lower()
         self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
         self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
+        self.min_word_retention = max(0.0, min(0.85, float(min_word_retention)))
         self.on_refined = on_refined
         self.on_translated = on_translated
         self.llm_translate_fn = llm_translate_fn
@@ -155,6 +158,7 @@ class TranscriptRefiner:
         dual_translator: str | None = None,
         dual_context_lines: int | None = None,
         refine_timeout_s: float | None = None,
+        min_word_retention: float | None = None,
     ) -> None:
         changed = False
         if provider is not None and provider != self.requested_provider:
@@ -185,6 +189,8 @@ class TranscriptRefiner:
                     self._tr_context.clear()
         if refine_timeout_s is not None:
             self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
+        if min_word_retention is not None:
+            self.min_word_retention = max(0.0, min(0.85, float(min_word_retention)))
         if dual_disabled_now:
             self._stop_tr_worker()
         if changed:
@@ -812,11 +818,12 @@ class TranscriptRefiner:
                         results[orig_i] = (clean_tr, tgt)
         return results
 
-    def refine_audio(self, pcm_16k: np.ndarray) -> str:
+    def refine_audio(self, pcm_16k: np.ndarray, *, deadline: float | None = None) -> str:
         if self._model is None:
             self.load()
         audio = pcm_16k.astype(np.float32, copy=False)
         src = (self.source_language or "en").strip().lower()
+        eff_deadline = (time.perf_counter() + self.refine_timeout_s) if deadline is None else deadline
         if self.active_model == "canary-1b":
             asr_txt, _ast, _tgt = self._refine_and_optional_canary_ast(audio, want_ast=False)
             return asr_txt
@@ -826,7 +833,10 @@ class TranscriptRefiner:
             if model is None:
                 return ""
             if active_m in ("cohere-2b", "cohere-nano"):
-                text = model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
+                if isinstance(model, CohereTranscribeOnnx):
+                    text = model.recognize(audio, sample_rate=16000, language=src, deadline=eff_deadline)
+                else:
+                    text = model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
             else:
                 text = model.recognize(audio, sample_rate=16000)  # type: ignore[union-attr]
         return str(text).strip()
@@ -1298,6 +1308,18 @@ class TranscriptRefiner:
                             entry_idx,
                             p1_words,
                             p2_words,
+                        )
+                        polished = ""
+                    elif not passes_refiner_diff_guard(
+                        pass1_text,
+                        polished,
+                        min_retention=self.min_word_retention,
+                        source_language=self.source_language,
+                    ):
+                        logger.warning(
+                            "Rejected Pass 2 over-rewrite for entry %d (below min_word_retention=%.2f); keeping Pass 1",
+                            entry_idx,
+                            self.min_word_retention,
                         )
                         polished = ""
                 if polished and self.on_refined:

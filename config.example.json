@@ -89,6 +89,7 @@
   "refiner_model": "cohere-2b",
   "refiner_precision": "q4f16",
   "refiner_timeout_s": 6.0,
+  "refiner_min_word_retention": 0.40,
   "overlay_polish_enabled": true,
   "source_language": "en",
   "dual_subtitles_enabled": false,

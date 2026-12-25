@@ -2042,6 +2042,7 @@ class OverlayApp(QObject):
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=self.cfg.dual_context_lines,
             refine_timeout_s=self.cfg.refiner_timeout_s,
+            min_word_retention=self.cfg.refiner_min_word_retention,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
             on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             llm_translate_fn=self._translate_via_llm,
@@ -3042,6 +3043,7 @@ class OverlayApp(QObject):
             dual_translator=cfg.dual_translator,
             dual_context_lines=cfg.dual_context_lines,
             refine_timeout_s=cfg.refiner_timeout_s,
+            min_word_retention=cfg.refiner_min_word_retention,
         )
 
         # Unload speaker model if disabled, model changed, or provider changed
@@ -3153,6 +3155,7 @@ class OverlayApp(QObject):
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=int(self.cfg.dual_context_lines),
             refine_timeout_s=float(self.cfg.refiner_timeout_s),
+            min_word_retention=float(self.cfg.refiner_min_word_retention),
         )
         self._sync_keyword_watch()
         self.overlay.apply_config()

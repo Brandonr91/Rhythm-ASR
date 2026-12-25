@@ -85,6 +85,98 @@ def _within_one_edit(a: str, b: str) -> bool:
     return True
 
 
+def _levenshtein_similarity(a: str, b: str) -> float:
+    """Return normalized [0.0, 1.0] character similarity using O(min(len(a), len(b))) space."""
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if len(a) < len(b):
+        short_s, long_s = a, b
+    else:
+        short_s, long_s = b, a
+    m = len(short_s)
+    n = len(long_s)
+    prev = list(range(m + 1))
+    cur = [0] * (m + 1)
+    for i in range(1, n + 1):
+        ci = long_s[i - 1]
+        cur[0] = i
+        for j in range(1, m + 1):
+            cost = 0 if ci == short_s[j - 1] else 1
+            ins = cur[j - 1] + 1
+            dele = prev[j] + 1
+            sub = prev[j - 1] + cost
+            cur[j] = ins if ins < dele else (dele if dele < sub else sub)
+        prev, cur = cur, prev
+    dist = prev[m]
+    return max(0.0, 1.0 - (float(dist) / float(max(m, n))))
+
+
+def compute_refiner_diff_metrics(
+    pass1_text: str,
+    pass2_text: str,
+    rules: CustomVocabRules | None = None,
+) -> tuple[float, float]:
+    """Return (word_retention, char_similarity) comparing Pass 1 and Pass 2 normalized text."""
+    p1 = rules.apply(pass1_text) if (rules is not None and bool(rules)) else pass1_text
+    p2 = rules.apply(pass2_text) if (rules is not None and bool(rules)) else pass2_text
+
+    p1_toks = [
+        _norm_key(w).replace("'", "")
+        for w in p1.split()
+        if not is_filler(w)
+    ]
+    p1_toks = [t for t in p1_toks if len(t) >= 2]
+    p2_toks = [
+        _norm_key(w).replace("'", "")
+        for w in p2.split()
+        if not is_filler(w)
+    ]
+    p2_toks = [t for t in p2_toks if t]
+    p2_set = set(p2_toks)
+    p2_stems = {t[:4] for t in p2_toks if len(t) >= 4}
+
+    if not p1_toks:
+        word_ret = 1.0
+    else:
+        kept = 0
+        for t1 in p1_toks:
+            if t1 in p2_set or (len(t1) >= 4 and t1[:4] in p2_stems):
+                kept += 1
+            elif len(t1) >= 4 and any(_within_one_edit(t1, t2) for t2 in p2_set if abs(len(t2) - len(t1)) <= 1):
+                kept += 1
+        word_ret = float(kept) / float(len(p1_toks))
+
+    c1 = _ALNUM_ONLY_RE.sub("", p1.lower())[:320]
+    c2 = _ALNUM_ONLY_RE.sub("", p2.lower())[:320]
+    char_sim = _levenshtein_similarity(c1, c2) if (c1 and c2) else 0.0
+    return word_ret, char_sim
+
+
+def passes_refiner_diff_guard(
+    pass1_text: str,
+    pass2_text: str,
+    *,
+    min_retention: float = 0.40,
+    source_language: str = "en",
+    rules: CustomVocabRules | None = None,
+) -> bool:
+    """Reject destructive Pass 2 paraphrasing/misalignment while allowing homophone & vocab polish."""
+    if not pass1_text or not pass2_text:
+        return True
+    floor = float(min_retention)
+    if floor <= 0.0:
+        return True
+    if (source_language or "en").strip().lower() != "en":
+        return True
+    p1_content = [w for w in pass1_text.split() if not is_filler(w)]
+    if len(p1_content) < 4:
+        return True
+    word_ret, char_sim = compute_refiner_diff_metrics(pass1_text, pass2_text, rules=rules)
+    return max(word_ret, char_sim) >= floor
+
+
 def _norm_key(word: str) -> str:
     return _CLEAN_KEY.sub("", word.lower())
 
@@ -798,6 +890,14 @@ class CaptionBuffer:
             smart_formatting=cfg.smart_formatting,
         )
         new_words = locked_body.split() if locked_body else new_words
+        if not passes_refiner_diff_guard(
+            orig_span_norm,
+            " ".join(new_words),
+            min_retention=float(getattr(cfg, "refiner_min_word_retention", 0.40)),
+            source_language=str(getattr(cfg, "source_language", "en")),
+            rules=rules,
+        ):
+            return False
         if prev_tail_words:
             deduped = dedupe_boundary_overlap(" ".join(prev_tail_words), " ".join(new_words))
             new_words = deduped.split() if deduped else new_words
@@ -1708,6 +1808,16 @@ class TranscriptLogger:
             return None
         if is_en and old_words >= 4 and new_words < 2:
             return None
+        if not passes_refiner_diff_guard(
+            rec.text,
+            cleaned,
+            min_retention=float(getattr(cfg, "refiner_min_word_retention", 0.40)),
+            source_language=str(getattr(cfg, "source_language", "en")),
+            rules=rules,
+        ):
+            return None
+        orig_stamp = rec.stamp
+        orig_speaker = rec.speaker
         if entry_index > 0:
             prev_rec = self._records[entry_index - 1]
             within_turn = (
@@ -1723,6 +1833,8 @@ class TranscriptLogger:
                 )
         if rec.polished and rec.text == cleaned:
             return None
+        rec.stamp = orig_stamp
+        rec.speaker = orig_speaker
         rec.text = cleaned
         rec.polished = True
         self._invalidate_grouped_from(entry_index)

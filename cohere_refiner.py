@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -77,11 +78,9 @@ def _build_slaney_mel_filters(
     hz_pts = _mel_to_hz_slaney(mel_pts)
     fdiff = np.diff(hz_pts)
 
-    fb = np.zeros((n_bins, n_mels), dtype=np.float64)
-    for m in range(n_mels):
-        lower = (fft_freqs - hz_pts[m]) / max(fdiff[m], 1e-12)
-        upper = (hz_pts[m + 2] - fft_freqs) / max(fdiff[m + 1], 1e-12)
-        fb[:, m] = np.maximum(0.0, np.minimum(lower, upper))
+    lower = (fft_freqs[:, None] - hz_pts[None, :n_mels]) / np.maximum(fdiff[None, :n_mels], 1e-12)
+    upper = (hz_pts[None, 2 : n_mels + 2] - fft_freqs[:, None]) / np.maximum(fdiff[None, 1 : n_mels + 1], 1e-12)
+    fb = np.maximum(0.0, np.minimum(lower, upper))
 
     enorm = 2.0 / np.maximum(hz_pts[2 : n_mels + 2] - hz_pts[:n_mels], 1e-12)
     fb *= enorm[None, :]
@@ -155,18 +154,51 @@ def _split_long_audio(pcm_16k: np.ndarray) -> list[np.ndarray]:
             break
         search_start = max(idx, idx + chunk_size - search_ctx)
         search_end = min(idx + chunk_size, total)
-        best = search_start
-        best_e = float("inf")
-        for pos in range(search_start, max(search_start + 1, search_end - MIN_ENERGY_WIN), MIN_ENERGY_WIN):
-            seg = pcm_16k[pos : pos + MIN_ENERGY_WIN]
-            e = float(np.sqrt(np.mean(seg * seg)))
-            if e < best_e:
-                best_e = e
-                best = pos
+        span_end = max(search_start + MIN_ENERGY_WIN, search_end)
+        n_wins = max(1, (span_end - search_start) // MIN_ENERGY_WIN)
+        if n_wins > 1:
+            win_slice = pcm_16k[search_start : search_start + n_wins * MIN_ENERGY_WIN].reshape(
+                n_wins, MIN_ENERGY_WIN
+            )
+            energies = np.einsum("ij,ij->i", win_slice, win_slice)
+            best = search_start + int(np.argmin(energies)) * MIN_ENERGY_WIN
+        else:
+            best = search_start
         split_pt = max(idx + 1, min(best, total))
         chunks.append(pcm_16k[idx:split_pt])
         idx = split_pt
     return [c for c in chunks if c.size > 0]
+
+
+_CHUNK_WORD_KEY_RE = re.compile(r"[^a-z0-9']+")
+
+
+def _join_chunk_transcripts(parts: list[str], max_overlap_words: int = 5) -> str:
+    """Join multi-chunk >30 s transcripts while stripping repeated boundary words."""
+    if not parts:
+        return ""
+    merged = parts[0].strip()
+    for nxt in parts[1:]:
+        nxt_s = nxt.strip()
+        if not nxt_s:
+            continue
+        if not merged:
+            merged = nxt_s
+            continue
+        p_words = merged.split()
+        n_words = nxt_s.split()
+        p_keys = [_CHUNK_WORD_KEY_RE.sub("", w.lower()) for w in p_words]
+        n_keys = [_CHUNK_WORD_KEY_RE.sub("", w.lower()) for w in n_words]
+        max_k = min(max_overlap_words, len(p_keys), len(n_keys) - 1)
+        strip_k = 0
+        for k in range(max_k, 1, -1):
+            if all(p_keys[-k:]) and p_keys[-k:] == n_keys[:k]:
+                strip_k = k
+                break
+        tail = " ".join(n_words[strip_k:]) if strip_k > 0 else nxt_s
+        if tail:
+            merged = f"{merged} {tail}"
+    return merged.strip()
 
 
 DEFAULT_COHERE_TRAINED_LANGS: frozenset[str] = frozenset(
@@ -305,6 +337,13 @@ class CohereTranscribeOnnx:
         self._kv_specs: list[tuple[str, str, int, int, Any]] = []  # (in_name, out_name, heads, head_dim, np_dtype)
         self._dec_kv_specs: list[tuple[str, str, int, int, Any]] = []
         self._enc_kv_specs: list[tuple[str, str, int, int, Any]] = []
+        self._empty_kv_ovs: list[tuple[str, Any]] = []
+        self._empty_kv_cpu: dict[str, np.ndarray] = {}
+        self._prompt_arr_cache: dict[str, np.ndarray] = {}
+        self._token_bufs: tuple[np.ndarray, np.ndarray] = (
+            np.empty((1, 1), dtype=np.int64),
+            np.empty((1, 1), dtype=np.int64),
+        )
         self._enc_out_dtype: Any = np.float32
         self._dec_enc_dtype: Any = np.float16
         self._enc_out_name: str = "last_hidden_state"
@@ -411,17 +450,33 @@ class CohereTranscribeOnnx:
                 enc_ep,
                 dec_ep,
             )
+        empty_kv_cpu = {
+            in_name: np.zeros((1, heads, 0, hdim), dtype=dt)
+            for in_name, _out_name, heads, hdim, dt in kv_specs
+        }
+        empty_kv_ovs: list[tuple[str, Any]] = []
+        if both_cuda:
+            for in_name, _out_name, heads, hdim, dt in (*dec_kv_specs, *enc_kv_specs):
+                empty_kv_ovs.append(
+                    (in_name, ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0))
+                )
+        base_lang_key = (self.language or "en").strip().lower()
         with self._infer_lock:
             self._enc = enc_sess
             self._dec = dec_sess
             self._tok = tok
             self._prompt_ids = prompt_ids
+            self._prompt_arr_cache = {
+                base_lang_key: np.ascontiguousarray(np.array([prompt_ids], dtype=np.int64))
+            }
             self._enc_out_name = enc_out_name
             self._enc_out_dtype = enc_out_dtype
             self._dec_enc_dtype = dec_enc_dtype
             self._kv_specs = kv_specs
             self._dec_kv_specs = dec_kv_specs
             self._enc_kv_specs = enc_kv_specs
+            self._empty_kv_cpu = empty_kv_cpu
+            self._empty_kv_ovs = empty_kv_ovs
             self._ort = ort
             self._shrink_run_opts = shrink_opts if both_cuda else None
             self._call_count = 0
@@ -438,6 +493,9 @@ class CohereTranscribeOnnx:
             self._kv_specs = []
             self._dec_kv_specs = []
             self._enc_kv_specs = []
+            self._empty_kv_ovs = []
+            self._empty_kv_cpu = {}
+            self._prompt_arr_cache = {}
             self._ort = None
             self._shrink_run_opts = None
             self._call_count = 0
@@ -445,8 +503,12 @@ class CohereTranscribeOnnx:
             self.active_provider = ""
 
     @staticmethod
-    def _has_repetition_loop(generated: list[int], min_repeats: int = 4, max_period: int = 4) -> bool:
-        """Detect degenerate greedy decode loops (e.g. AAAA or ABABABAB) to abort hallucinations."""
+    def _repetition_loop_trim_len(
+        generated: list[int],
+        min_repeats: int = 4,
+        max_period: int = 8,
+    ) -> int:
+        """Return total token count of a trailing >=4x decode loop (period 1..8), or 0 if clean."""
         n = len(generated)
         for period in range(1, max_period + 1):
             need = period * min_repeats
@@ -454,8 +516,30 @@ class CohereTranscribeOnnx:
                 continue
             unit = generated[n - period :]
             if all(generated[n - (k + 1) * period : n - k * period] == unit for k in range(1, min_repeats)):
-                return True
-        return False
+                return need
+        return 0
+
+    @classmethod
+    def _has_repetition_loop(
+        cls,
+        generated: list[int],
+        min_repeats: int = 4,
+        max_period: int = 8,
+    ) -> bool:
+        """Detect degenerate greedy decode loops (e.g. AAAA or multi-token phrase loops)."""
+        return cls._repetition_loop_trim_len(generated, min_repeats=min_repeats, max_period=max_period) > 0
+
+    def _resolve_prompt_array(self, language: str | None = None) -> np.ndarray:
+        assert self._tok is not None
+        key = (language if language is not None else (self.language or "en")).strip().lower()
+        cached = self._prompt_arr_cache.get(key)
+        if cached is not None:
+            return cached
+        pids = self._resolve_prompt_ids(language)
+        arr = np.ascontiguousarray(np.array([pids], dtype=np.int64))
+        if len(self._prompt_arr_cache) < 32:
+            self._prompt_arr_cache[key] = arr
+        return arr
 
     def _resolve_prompt_ids(self, language: str | None = None) -> list[int]:
         assert self._tok is not None
@@ -471,25 +555,34 @@ class CohereTranscribeOnnx:
         feats: np.ndarray,
         max_new_tokens: int,
         prompt_ids: list[int] | None = None,
+        deadline: float | None = None,
     ) -> str:
         assert self._enc is not None and self._dec is not None and self._tok is not None
         enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats})[0]
+        if deadline is not None and time.perf_counter() > deadline:
+            raise TimeoutError("Cohere CPU encode exceeded refine_timeout_s")
         if enc_hidden.dtype != self._dec_enc_dtype:
             enc_hidden = enc_hidden.astype(self._dec_enc_dtype, copy=False)
 
         dec_out_names = ["logits", *[spec[1] for spec in self._kv_specs]]
-        kv_state: dict[str, np.ndarray] = {
-            in_name: np.zeros((1, heads, 0, hdim), dtype=dt)
-            for in_name, _out_name, heads, hdim, dt in self._kv_specs
-        }
+        if self._empty_kv_cpu and len(self._empty_kv_cpu) == len(self._kv_specs):
+            kv_state: dict[str, np.ndarray] = dict(self._empty_kv_cpu)
+        else:
+            kv_state = {
+                in_name: np.zeros((1, heads, 0, hdim), dtype=dt)
+                for in_name, _out_name, heads, hdim, dt in self._kv_specs
+            }
 
         generated: list[int] = []
         pids = prompt_ids if prompt_ids is not None else self._prompt_ids
         input_ids = np.array([pids], dtype=np.int64)
         eos_id = self._tok.eos_id
         nospeech_id = self._tok.nospeech_id
+        step_buf = np.empty((1, 1), dtype=np.int64)
 
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
+            if deadline is not None and (step & 3) == 0 and time.perf_counter() > deadline:
+                raise TimeoutError("Cohere CPU decode exceeded refine_timeout_s")
             feeds: dict[str, Any] = {
                 "input_ids": input_ids,
                 "encoder_hidden_states": enc_hidden,
@@ -501,12 +594,19 @@ class CohereTranscribeOnnx:
             if next_id == eos_id or next_id == nospeech_id:
                 break
             generated.append(next_id)
-            if self._has_repetition_loop(generated):
-                logger.warning("Aborted Cohere CPU decode repetition loop (%d tokens)", len(generated))
-                return ""
+            loop_trim = self._repetition_loop_trim_len(generated)
+            if loop_trim > 0:
+                keep_n = len(generated) - loop_trim
+                logger.warning(
+                    "Aborted Cohere CPU decode repetition loop (%d tokens, salvaged=%d)",
+                    len(generated),
+                    max(0, keep_n),
+                )
+                return self._tok.decode(generated[:keep_n]) if keep_n >= 4 else ""
             for idx, (in_name, _out_name, _h, _d, _dt) in enumerate(self._kv_specs, start=1):
                 kv_state[in_name] = outputs[idx]
-            input_ids = np.array([[next_id]], dtype=np.int64)
+            step_buf[0, 0] = next_id
+            input_ids = step_buf
 
         return self._tok.decode(generated)
 
@@ -515,6 +615,8 @@ class CohereTranscribeOnnx:
         feats: np.ndarray,
         max_new_tokens: int,
         prompt_ids: list[int] | None = None,
+        prompt_arr: np.ndarray | None = None,
+        deadline: float | None = None,
     ) -> str:
         """Keep encoder_hidden_states and KV caches GPU-resident across all decode tokens.
 
@@ -561,18 +663,25 @@ class CohereTranscribeOnnx:
                 enc_hidden = np.ascontiguousarray(enc_hidden.astype(self._dec_enc_dtype, copy=False))
                 enc_hidden_ov = ort.OrtValue.ortvalue_from_numpy(enc_hidden, "cuda", 0)
 
+            if deadline is not None and time.perf_counter() > deadline:
+                raise TimeoutError("Cohere CUDA encode exceeded refine_timeout_s")
+
             # 2. Step 0 (prefill): compute initial logits + decoder KV + constant encoder KV on CUDA
             io_prefill = self._dec.io_binding()
-            pids = prompt_ids if prompt_ids is not None else self._prompt_ids
-            prompt_arr = np.ascontiguousarray(np.array([pids], dtype=np.int64))
+            if prompt_arr is None:
+                pids = prompt_ids if prompt_ids is not None else self._prompt_ids
+                prompt_arr = np.ascontiguousarray(np.array([pids], dtype=np.int64))
             io_prefill.bind_cpu_input("input_ids", prompt_arr)
             io_prefill.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
 
-            empty_kv_ovs = []
-            for in_name, _out_name, heads, hdim, dt in (*dec_specs, *enc_specs):
-                ov_z = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0)
-                empty_kv_ovs.append(ov_z)
-                io_prefill.bind_ortvalue_input(in_name, ov_z)
+            expected_kv_len = n_dec + len(enc_specs)
+            if len(self._empty_kv_ovs) == expected_kv_len:
+                for in_name, ov_z in self._empty_kv_ovs:
+                    io_prefill.bind_ortvalue_input(in_name, ov_z)
+            else:
+                for in_name, _out_name, heads, hdim, dt in (*dec_specs, *enc_specs):
+                    ov_z = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0)
+                    io_prefill.bind_ortvalue_input(in_name, ov_z)
 
             io_prefill.bind_output("logits", "cpu")
             for _in_name, out_name, _h, _d, _dt in (*dec_specs, *enc_specs):
@@ -601,8 +710,10 @@ class CohereTranscribeOnnx:
                     io_b.bind_ortvalue_input(in_name, enc_kv_ovs[k])
 
             # 4. Decode steps 1..N: ping-pong GPU decoder KV caches, copying only 1-token ID & logits
-            token_bufs = (np.empty((1, 1), dtype=np.int64), np.empty((1, 1), dtype=np.int64))
+            token_bufs = self._token_bufs
             for step in range(max_new_tokens - 1):
+                if deadline is not None and (step & 3) == 0 and time.perf_counter() > deadline:
+                    raise TimeoutError("Cohere CUDA decode exceeded refine_timeout_s")
                 slot = step & 1
                 io_cur = io_ping if slot == 0 else io_pong
                 tok_buf = token_bufs[slot]
@@ -624,9 +735,15 @@ class CohereTranscribeOnnx:
                 if next_id == eos_id or next_id == nospeech_id:
                     break
                 generated.append(next_id)
-                if self._has_repetition_loop(generated):
-                    logger.warning("Aborted Cohere CUDA decode repetition loop (%d tokens)", len(generated))
-                    return ""
+                loop_trim = self._repetition_loop_trim_len(generated)
+                if loop_trim > 0:
+                    keep_n = len(generated) - loop_trim
+                    logger.warning(
+                        "Aborted Cohere CUDA decode repetition loop (%d tokens, salvaged=%d)",
+                        len(generated),
+                        max(0, keep_n),
+                    )
+                    return self._tok.decode(generated[:keep_n]) if keep_n >= 4 else ""
                 dec_kv_ovs = list(step_outs[1:])
         finally:
             for io_b in (io_pong, io_ping, io_prefill, enc_io):
@@ -640,18 +757,30 @@ class CohereTranscribeOnnx:
 
         return self._tok.decode(generated)
 
-    def _recognize_chunk(self, pcm_16k: np.ndarray, prompt_ids: list[int] | None = None) -> str:
+    def _recognize_chunk(
+        self,
+        pcm_16k: np.ndarray,
+        prompt_ids: list[int] | None = None,
+        prompt_arr: np.ndarray | None = None,
+        deadline: float | None = None,
+    ) -> str:
         assert self._enc is not None and self._dec is not None and self._tok is not None
         feats = extract_cohere_features(pcm_16k)
         if feats.shape[1] == 0:
             return ""
 
         dur_s = pcm_16k.size / float(SAMPLE_RATE)
-        max_new_tokens = min(448, max(64, int(dur_s * 12) + 32))
+        max_new_tokens = min(384, max(28, int(dur_s * 9.5) + 20))
 
         if self.active_provider == "CUDAExecutionProvider" and self._ort is not None:
-            return self._recognize_chunk_cuda_iobinding(feats, max_new_tokens, prompt_ids=prompt_ids)
-        return self._recognize_chunk_cpu(feats, max_new_tokens, prompt_ids=prompt_ids)
+            return self._recognize_chunk_cuda_iobinding(
+                feats,
+                max_new_tokens,
+                prompt_ids=prompt_ids,
+                prompt_arr=prompt_arr,
+                deadline=deadline,
+            )
+        return self._recognize_chunk_cpu(feats, max_new_tokens, prompt_ids=prompt_ids, deadline=deadline)
 
     def recognize(
         self,
@@ -659,6 +788,7 @@ class CohereTranscribeOnnx:
         sample_rate: int = SAMPLE_RATE,
         *,
         language: str | None = None,
+        deadline: float | None = None,
     ) -> str:
         audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if audio.size == 0:
@@ -670,9 +800,12 @@ class CohereTranscribeOnnx:
             if self._enc is None or self._dec is None or self._tok is None:
                 return ""
             pids = self._resolve_prompt_ids(language)
+            parr = self._resolve_prompt_array(language)
             parts: list[str] = []
             for ch in chunks:
-                txt = self._recognize_chunk(ch, prompt_ids=pids).strip()
+                if deadline is not None and time.perf_counter() > deadline:
+                    raise TimeoutError("Cohere chunk loop exceeded refine_timeout_s")
+                txt = self._recognize_chunk(ch, prompt_ids=pids, prompt_arr=parr, deadline=deadline).strip()
                 if txt:
                     parts.append(txt)
-            return " ".join(parts).strip()
+            return _join_chunk_transcripts(parts)

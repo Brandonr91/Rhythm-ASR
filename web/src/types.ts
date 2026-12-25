@@ -107,6 +107,7 @@ export interface OverlayConfig {
   refiner_model: string;
   refiner_precision: string;
   refiner_timeout_s: number;
+  refiner_min_word_retention: number;
   overlay_polish_enabled: boolean;
   source_language: string;
   dual_subtitles_enabled: boolean;

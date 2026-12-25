@@ -534,6 +534,7 @@ def stage_4_unit_regressions() -> None:
     _test_ml_opt_batch2_diarization()
     _test_ml_opt_batch3_translator()
     _test_ml_opt_batch4_pass1_cleanup()
+    _test_ml_opt_batch5_pass2_cohere()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2655,6 +2656,116 @@ def _test_ml_opt_batch4_pass1_cleanup() -> None:
         assert got_ref == [], "Timed-out Pass 2 job must never overwrite Pass 1"
         assert got_tr == [(0, "ES:Hello from Pass 1.", "es")], f"Expected fallback translation of Pass 1, got {got_tr}"
         r_to.stop()
+
+
+def _test_ml_opt_batch5_pass2_cohere() -> None:
+    import ast
+    import gui_config
+    import text_format
+
+    # 1. Config clamping for refiner_min_word_retention (0.0..0.85, default 0.40)
+    with tempfile.TemporaryDirectory() as td:
+        p_ok = Path(td) / "cfg_b5.json"
+        p_ok.write_text(json.dumps({"refiner_min_word_retention": 0.55}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_ok).refiner_min_word_retention - 0.55) < 1e-6
+        p_bad = Path(td) / "cfg_b5_bad.json"
+        p_bad.write_text(json.dumps({"refiner_min_word_retention": True}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_bad).refiner_min_word_retention - 0.40) < 1e-6
+        p_hi = Path(td) / "cfg_b5_hi.json"
+        p_hi.write_text(json.dumps({"refiner_min_word_retention": 1.5}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_hi).refiner_min_word_retention - 0.85) < 1e-6
+
+    # 2. Zero hidden external API / network imports in core ASR, speaker, formatting, and Pass 2 refiner modules
+    banned_net_roots = {
+        "urllib", "http", "requests", "httpx", "aiohttp", "socket", "ssl", "websocket", "websockets",
+        "cohere", "openai", "anthropic", "google",
+    }
+    for mod_rel in ("cohere_refiner.py", "refiner.py", "engine.py", "speaker_id.py", "text_format.py"):
+        tree = ast.parse((REPO_ROOT / mod_rel).read_text(encoding="utf-8"), filename=mod_rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_pkg = alias.name.split(".", 1)[0]
+                    assert root_pkg not in banned_net_roots, f"Forbidden network import {alias.name!r} in {mod_rel}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root_pkg = node.module.split(".", 1)[0]
+                assert root_pkg not in banned_net_roots, f"Forbidden network import from {node.module!r} in {mod_rel}"
+
+    # 3. Diff guard (edit distance + content-word retention), idempotency, and verbatim speaker/timestamp lock
+    rules = text_format.parse_custom_vocab("redimnet too => ReDimNet2\nex spaces => X Spaces")
+    # Homophone + compound vocab polish retains high char/word similarity and MUST pass
+    assert text_format.passes_refiner_diff_guard(
+        "their going two ship redimnet too on ex spaces",
+        "They're going to ship ReDimNet2 on X Spaces.",
+        min_retention=0.40,
+        source_language="en",
+        rules=rules,
+    ) is True
+    # Paraphrased / misaligned rewrite drops >70% of content and MUST be rejected
+    assert text_format.passes_refiner_diff_guard(
+        "We should wait until tomorrow morning to deploy the patch.",
+        "Thanks everyone for joining the space tonight see you next week.",
+        min_retention=0.40,
+        source_language="en",
+        rules=rules,
+    ) is False
+    # Multilingual Pass 2 (source_language != "en") replaces English-only Pass 1 phonetics unrestricted
+    assert text_format.passes_refiner_diff_guard(
+        "bone swore two lay mond",
+        "Bonsoir tout le monde.",
+        min_retention=0.65,
+        source_language="fr",
+        rules=rules,
+    ) is True
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = gui_config.OverlayConfig(
+            custom_vocab="redimnet too => ReDimNet2\nex spaces => X Spaces",
+            refiner_min_word_retention=0.40,
+            source_language="en",
+            speaker_id_enabled=True,
+        )
+        tl = text_format.TranscriptLogger(Path(td))
+        tl.add_words(
+            ["their", "going", "two", "ship", "redimnet", "too", "on", "ex", "spaces."],
+            now=50.0,
+            cfg=cfg,
+            speaker_label="Host",
+            logging_enabled=True,
+        )
+        orig_stamp = tl._records[0].stamp
+        orig_sp = tl._records[0].speaker
+        # Reject misaligned rewrite; keep Pass 1 verbatim
+        assert tl.replace_entry_text(0, "Completely unrelated hallucinated sentence from another turn.", cfg) is None
+        # Accept faithful Pass 2 polish; verify verbatim [HH:MM:SS] + speaker and idempotency on repeat call
+        polished_line = tl.replace_entry_text(0, "They're going to ship ReDimNet2 on X Spaces.", cfg)
+        assert polished_line == f"[{orig_stamp}] {orig_sp}: They're going to ship ReDimNet2 on X Spaces."
+        assert tl.replace_entry_text(0, "They're going to ship ReDimNet2 on X Spaces.", cfg) is None
+        tl.close()
+
+    # 4. Cohere vectorized valley chunking, chunk overlap dedupe, period-8 loop prefix salvage & cooperative timeout
+    if importlib.util.find_spec("numpy") is not None:
+        import numpy as np
+        import cohere_refiner as cr
+
+        # Build 40s clip (> 30s fast_limit) with loud tone everywhere except a silent valley at 32.0s..32.3s
+        wav_40s = np.full(40 * cr.SAMPLE_RATE, 0.25, dtype=np.float32)
+        valley_lo = 32 * cr.SAMPLE_RATE
+        wav_40s[valley_lo : valley_lo + 3 * cr.MIN_ENERGY_WIN] = 0.0
+        splits = cr._split_long_audio(wav_40s)
+        assert len(splits) == 2 and valley_lo <= splits[0].size <= valley_lo + 3 * cr.MIN_ENERGY_WIN
+        joined = cr._join_chunk_transcripts(
+            ["We optimized the streaming audio pipeline", "audio pipeline for live spaces."]
+        )
+        assert joined == "We optimized the streaming audio pipeline for live spaces."
+
+        # 6-token phrase loop (period=6 > old max_period=4): pure loop -> trimmed; clean prefix >= 4 -> salvaged
+        clean_prefix = [10, 11, 12, 13, 14, 15]
+        loop_unit = [21, 22, 23, 24, 25, 26]
+        seq_with_prefix = clean_prefix + (loop_unit * 4)
+        trim_n = cr.CohereTranscribeOnnx._repetition_loop_trim_len(seq_with_prefix)
+        assert trim_n == 24 and (len(seq_with_prefix) - trim_n) == 6
+        assert cr.CohereTranscribeOnnx._has_repetition_loop(loop_unit * 4) is True
 
 
 def stage_5_audit_stamps() -> None:
