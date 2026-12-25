@@ -18,7 +18,7 @@
 |---|---|---|---|---|---|---|
 | `LEDGER` | Master Schema Ledger | `docs/spine/LEDGER.md` | `[GLOBAL]` | `v1.15` | `2026-12-25` | Active |
 | `INV-CORE` | Operating Invariants & Issue/Closeout Templates | `docs/spine/INV-CORE.md` | `[GLOBAL]` + Scoped | `v1.1` | `2026-12-24` | Active |
-| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.12` | `2026-12-25` | Active |
+| `CONTRACTS` | Config, Voiceprint, Telemetry, Models & v2 API Contracts | `docs/spine/CONTRACTS.md` | `[GLOBAL]` + `[UI-PARITY]` | `v1.13` | `2026-12-25` | Active |
 | `SCH-STAMP` | Append-Only Audit Stamp JSON Schema | `docs/schemas/audit-stamp.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-REL` | Append-Only Release Ledger JSON Schema | `docs/schemas/release-ledger.schema.json` | `[RELEASE]` | `v1.0` | `2026-12-23` | Active |
 | `SCH-MODEL` | ONNX Model Manifest JSON Schema | `docs/schemas/model-manifest.schema.json` | `[AUDIO-ASR]` | `v1.0` | `2026-12-23` | Active |

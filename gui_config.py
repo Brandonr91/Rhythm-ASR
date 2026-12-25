@@ -194,6 +194,8 @@ class OverlayConfig:
     web_bridge_port: int = 8765                 # 1024..65535 bounded port
     web_bridge_allowed_origins: list[str] = field(default_factory=list)  # explicit HTTPS origins (never '*')
     telemetry_enabled: bool = False   # opt-in JSONL diagnostic telemetry in telemetry/
+    debug_attribution_trace: bool = False  # opt-in speaker/translation/caption attribution trace
+    debug_soak_metrics: bool = False  # opt-in 1h+ soak queue/WS/LRU watermarks & 50 MB JSONL rotation
 
 
 LOOK_PRESETS: dict[str, dict] = {

@@ -20,7 +20,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger("parakeet_telemetry")
 
@@ -103,17 +103,31 @@ class TelemetryLogger:
     """Non-blocking background JSONL diagnostic logger with optional 30 s resource sampling."""
 
     RESOURCE_INTERVAL_S = 30.0
+    SOAK_DIGEST_INTERVAL_S = 300.0
+    ROTATE_MAX_BYTES = 50 * 1024 * 1024
     MAX_QUEUE = 512
 
-    def __init__(self, out_dir: Path, enabled: bool = False) -> None:
+    def __init__(
+        self,
+        out_dir: Path,
+        enabled: bool = False,
+        *,
+        soak_metrics: bool = False,
+    ) -> None:
         self.out_dir = Path(out_dir)
         self._lock = threading.Lock()
         self._enabled: bool = False
+        self._soak_metrics: bool = bool(soak_metrics)
+        self._soak_provider: Callable[[], dict[str, Any]] | None = None
         self._q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=self.MAX_QUEUE)
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._session_path: Path | None = None
+        self._base_stem: str = ""
+        self._part_index: int = 0
+        self._bytes_written: int = 0
         self._dropped_events: int = 0
+        self._queue_high_water: int = 0
         self._session_start_mono: float = 0.0
         self._sample_resources_active: bool = False
         if enabled:
@@ -130,6 +144,22 @@ class TelemetryLogger:
     @property
     def dropped_events(self) -> int:
         return self._dropped_events
+
+    @property
+    def queue_high_water(self) -> int:
+        return self._queue_high_water
+
+    @property
+    def soak_metrics(self) -> bool:
+        return self._soak_metrics
+
+    def set_soak_metrics(self, enabled: bool) -> None:
+        """Enable extended 1h+ soak digest emission and 50 MB JSONL rotation."""
+        self._soak_metrics = bool(enabled)
+
+    def set_soak_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
+        """Register an optional callback returning extra soak metrics (WS drops, queue depths)."""
+        self._soak_provider = provider
 
     def set_resource_sampling(self, active: bool) -> None:
         """Enable periodic 30 s RSS + GPU VRAM snapshots while captions are live."""
@@ -149,9 +179,13 @@ class TelemetryLogger:
     def _start_locked(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self._session_path = self.out_dir / f"telemetry-{stamp}.jsonl"
+        self._base_stem = f"telemetry-{stamp}"
+        self._part_index = 0
+        self._bytes_written = 0
+        self._session_path = self.out_dir / f"{self._base_stem}.jsonl"
         self._session_start_mono = time.monotonic()
         self._dropped_events = 0
+        self._queue_high_water = 0
         q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=self.MAX_QUEUE)
         stop_evt = threading.Event()
         self._q = q
@@ -197,6 +231,10 @@ class TelemetryLogger:
         rec.update(fields)
         try:
             self._q.put_nowait(rec)
+            if self._soak_metrics:
+                qs = self._q.qsize()
+                if qs > self._queue_high_water:
+                    self._queue_high_water = qs
         except queue.Full:
             self._dropped_events += 1
 
@@ -219,6 +257,26 @@ class TelemetryLogger:
             rec.update(gpu)
         return rec
 
+    def _collect_soak_digest(self) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "t_s": round(max(0.0, time.monotonic() - self._session_start_mono), 3),
+            "ev": "soak_digest",
+            "telemetry_dropped": self._dropped_events,
+            "queue_high_water": self._queue_high_water,
+            "part_index": self._part_index,
+            "bytes_written": self._bytes_written,
+        }
+        provider = self._soak_provider
+        if provider is not None:
+            try:
+                extra = provider()
+                if isinstance(extra, dict):
+                    rec.update(extra)
+            except Exception:
+                pass
+        return rec
+
     def _writer_loop(
         self,
         target_path: Path,
@@ -226,46 +284,82 @@ class TelemetryLogger:
         stop_evt: threading.Event,
     ) -> None:
         last_res_t = 0.0
+        last_soak_t = time.monotonic()
+        fp = None
         try:
-            with target_path.open("a", encoding="utf-8", newline="\n") as fp:
-                while True:
+            fp = target_path.open("a", encoding="utf-8", newline="\n")
+
+            def _write_rec(obj: dict[str, Any]) -> None:
+                nonlocal fp
+                line = json.dumps(obj, ensure_ascii=False) + "\n"
+                raw_len = len(line.encode("utf-8"))
+                if (
+                    self._soak_metrics
+                    and self.ROTATE_MAX_BYTES > 0
+                    and self._bytes_written > 0
+                    and (self._bytes_written + raw_len) > self.ROTATE_MAX_BYTES
+                ):
                     try:
-                        item = q.get(timeout=0.5)
-                    except queue.Empty:
-                        if stop_evt.is_set():
-                            break
-                        item = "__tick__"  # type: ignore[assignment]
-
-                    if item is None:
-                        while True:
-                            try:
-                                tail = q.get_nowait()
-                            except queue.Empty:
-                                break
-                            if isinstance(tail, dict):
-                                fp.write(json.dumps(tail, ensure_ascii=False) + "\n")
                         fp.flush()
-                        break
+                        fp.close()
+                    except Exception:
+                        pass
+                    self._part_index += 1
+                    next_path = self.out_dir / f"{self._base_stem}.part{self._part_index}.jsonl"
+                    self._session_path = next_path
+                    self._bytes_written = 0
+                    fp = next_path.open("a", encoding="utf-8", newline="\n")
+                fp.write(line)
+                fp.flush()
+                self._bytes_written += raw_len
 
-                    if isinstance(item, dict):
-                        fp.write(json.dumps(item, ensure_ascii=False) + "\n")
-                        fp.flush()
-
+            while True:
+                try:
+                    item = q.get(timeout=0.5)
+                except queue.Empty:
                     if stop_evt.is_set():
-                        while True:
-                            try:
-                                tail = q.get_nowait()
-                            except queue.Empty:
-                                break
-                            if isinstance(tail, dict):
-                                fp.write(json.dumps(tail, ensure_ascii=False) + "\n")
-                        fp.flush()
                         break
+                    item = "__tick__"  # type: ignore[assignment]
 
-                    now_m = time.monotonic()
-                    if self._sample_resources_active and (now_m - last_res_t) >= self.RESOURCE_INTERVAL_S:
-                        last_res_t = now_m
-                        fp.write(json.dumps(self._collect_resource_record(), ensure_ascii=False) + "\n")
-                        fp.flush()
+                if item is None:
+                    while True:
+                        try:
+                            tail = q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if isinstance(tail, dict):
+                            _write_rec(tail)
+                    break
+
+                if isinstance(item, dict):
+                    _write_rec(item)
+
+                if stop_evt.is_set():
+                    while True:
+                        try:
+                            tail = q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if isinstance(tail, dict):
+                            _write_rec(tail)
+                    break
+
+                now_m = time.monotonic()
+                if self._sample_resources_active and (now_m - last_res_t) >= self.RESOURCE_INTERVAL_S:
+                    last_res_t = now_m
+                    _write_rec(self._collect_resource_record())
+                if (
+                    self._soak_metrics
+                    and self._sample_resources_active
+                    and (now_m - last_soak_t) >= self.SOAK_DIGEST_INTERVAL_S
+                ):
+                    last_soak_t = now_m
+                    _write_rec(self._collect_soak_digest())
         except Exception as exc:
             logger.warning("Telemetry writer stopped: %s", exc)
+        finally:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass

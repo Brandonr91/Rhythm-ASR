@@ -133,6 +133,8 @@ export interface OverlayConfig {
   web_bridge_port: number;
   web_bridge_allowed_origins: string[];
   telemetry_enabled: boolean;
+  debug_attribution_trace: boolean;
+  debug_soak_metrics: boolean;
 }
 
 export interface CaptionLine {

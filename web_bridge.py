@@ -578,6 +578,7 @@ class LocalWebBridge:
         self._clients: dict[int, _WSClient] = {}
         self._active_writers: set[asyncio.StreamWriter] = set()
         self._ws_clients_count: int = 0
+        self._ws_dropped_frames: int = 0
         self._next_client_id: int = 1
         self._event_seq: int = 0
         self._seq_lock = threading.Lock()
@@ -823,6 +824,10 @@ class LocalWebBridge:
         except RuntimeError:
             pass
 
+    @property
+    def ws_dropped_frames(self) -> int:
+        return self._ws_dropped_frames
+
     def _fanout_frame(self, event_type: str, frame: bytes) -> None:
         for client in list(self._clients.values()):
             q = client.queue
@@ -831,14 +836,16 @@ class LocalWebBridge:
                 if event_type in ("caption", "transcript_line", "status"):
                     try:
                         q.get_nowait()
+                        self._ws_dropped_frames += 1
                     except asyncio.QueueEmpty:
                         pass
                 else:
+                    self._ws_dropped_frames += 1
                     continue
             try:
                 q.put_nowait(frame)
             except asyncio.QueueFull:
-                pass
+                self._ws_dropped_frames += 1
 
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()

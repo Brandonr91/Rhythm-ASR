@@ -114,5 +114,7 @@
   "web_bridge_host": "127.0.0.1",
   "web_bridge_port": 8765,
   "web_bridge_allowed_origins": [],
-  "telemetry_enabled": false
+  "telemetry_enabled": false,
+  "debug_attribution_trace": false,
+  "debug_soak_metrics": false
 }

@@ -76,22 +76,39 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _iter_session_parts(path: Path) -> list[Path]:
+    """Return `[path]` plus any rotated `stem.partN.jsonl` files in part order."""
+    parts = [path]
+    if path.suffix.lower() == ".jsonl" and ".part" not in path.stem:
+        siblings = []
+        prefix = f"{path.stem}.part"
+        for sib in path.parent.glob(f"{prefix}*.jsonl"):
+            suffix = sib.stem[len(prefix):]
+            if suffix.isdigit():
+                siblings.append((int(suffix), sib))
+        siblings.sort(key=lambda pair: pair[0])
+        parts.extend(sib for _, sib in siblings)
+    return parts
+
+
 def analyze_jsonl(path: Path) -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     bad_lines = 0
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except Exception:
-            bad_lines += 1
-            continue
-        if not isinstance(obj, dict):
-            bad_lines += 1
-            continue
-        events.append(obj)
+    part_paths = _iter_session_parts(path)
+    for part in part_paths:
+        for raw in part.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                bad_lines += 1
+                continue
+            if not isinstance(obj, dict):
+                bad_lines += 1
+                continue
+            events.append(obj)
 
     by_ev: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for ev in events:
@@ -106,6 +123,37 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     ref_jobs = by_ev["refiner_job"]
     ref_errors = by_ev["refiner_error"]
     resources = by_ev["resource_sample"]
+    turn_bounds = by_ev["turn_boundary"]
+    tr_traces = by_ev["translation_trace"]
+    cap_emits = by_ev["caption_emit"]
+    soak_digests = by_ev["soak_digest"]
+
+    # Attribution & translation layer correlation
+    tr_stages = Counter(str(e.get("stage", "unknown")) for e in tr_traces)
+    tr_latencies = [
+        v for e in tr_traces if e.get("stage") != "dropped_stale_epoch" and (v := _safe_float(e.get("latency_ms"))) is not None
+    ]
+    tr_stale_drops = tr_stages.get("dropped_stale_epoch", 0)
+    sp_flips = sum(1 for e in turn_bounds if e.get("event") == "speaker_polished" and e.get("speaker_changed"))
+    sp_boundaries = sum(1 for e in turn_bounds if e.get("event") == "speaker_boundary")
+    final_sp_by_entry: dict[int, str] = {}
+    for e in turn_bounds:
+        if e.get("event") == "speaker_polished" and e.get("speaker_id"):
+            final_sp_by_entry[_safe_int(e.get("entry_idx"), -1)] = str(e.get("speaker_id"))
+    tr_apply_mismatches = 0
+    for e in cap_emits:
+        if e.get("surface") == "translation_apply":
+            eidx = _safe_int(e.get("entry_idx"), -1)
+            sp_at = str(e.get("speaker_id") or "")
+            final_sp = final_sp_by_entry.get(eidx, "")
+            if eidx >= 0 and sp_at and final_sp and sp_at != final_sp:
+                tr_apply_mismatches += 1
+    cap_surfaces = Counter(str(e.get("surface", "unknown")) for e in cap_emits)
+
+    # Extended soak metrics
+    max_q_hw = max((_safe_int(e.get("queue_high_water", 0)) for e in soak_digests), default=0)
+    max_ws_drops = max((_safe_int(e.get("ws_dropped_frames", 0)) for e in soak_digests), default=0)
+    max_telem_drops = max((_safe_int(e.get("telemetry_dropped", 0)) for e in soak_digests), default=0)
 
     # Audio & Pass 1 latency (skip silent rollups with step_count == 0 when aggregating step latency)
     active_rollups = [r for r in rollups if _safe_int(r.get("step_count", 1), 1) > 0]
@@ -215,6 +263,25 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "gc_objects_start": gc_objs[0] if gc_objs else None,
             "gc_objects_end": gc_objs[-1] if gc_objs else None,
         },
+        "attribution": {
+            "turn_boundaries": len(turn_bounds),
+            "speaker_flips": sp_flips,
+            "boundary_splits": sp_boundaries,
+            "translation_events": len(tr_traces),
+            "translation_stages": dict(tr_stages),
+            "translation_stale_drops": tr_stale_drops,
+            "translation_p50_ms": round(_pct(tr_latencies, 0.5), 1),
+            "translation_p95_ms": round(_pct(tr_latencies, 0.95), 1),
+            "caption_emits": dict(cap_surfaces),
+            "translation_speaker_mismatches": tr_apply_mismatches,
+        },
+        "soak": {
+            "parts": len(part_paths),
+            "digests": len(soak_digests),
+            "max_queue_high_water": max_q_hw,
+            "max_ws_dropped_frames": max_ws_drops,
+            "max_telemetry_dropped": max_telem_drops,
+        },
     }
 
 
@@ -303,6 +370,30 @@ def format_scorecard(report: dict[str, Any]) -> str:
         lines.append("\n5. DATA-DRIVEN TUNING HINTS")
         for h in hints:
             lines.append(f"   - {h}")
+
+    attr = report.get("attribution") or {}
+    if attr.get("turn_boundaries") or attr.get("translation_events") or attr.get("caption_emits"):
+        lines.append("\n6. SPEAKER & TRANSLATION ATTRIBUTION AUDIT")
+        lines.append(
+            f"   Boundaries: {attr.get('boundary_splits', 0)} splits, {attr.get('speaker_flips', 0)} retroactive flips | "
+            f"Translation/speaker mismatches: {attr.get('translation_speaker_mismatches', 0)}"
+        )
+        lines.append(
+            f"   Translations: {attr.get('translation_events', 0)} {attr.get('translation_stages', {})} | "
+            f"Latency p50={attr.get('translation_p50_ms', 0.0)} ms, p95={attr.get('translation_p95_ms', 0.0)} ms | "
+            f"Stale drops={attr.get('translation_stale_drops', 0)}"
+        )
+        lines.append(f"   Caption/Transcript emits: {attr.get('caption_emits', {})}")
+
+    soak = report.get("soak") or {}
+    if soak.get("digests") or (soak.get("parts", 1) > 1):
+        lines.append("\n7. EXTENDED SOAK DIAGNOSTICS")
+        lines.append(
+            f"   Parts: {soak.get('parts', 1)} | Digests: {soak.get('digests', 0)} | "
+            f"Peak queue: {soak.get('max_queue_high_water', 0)} | "
+            f"WS drops: {soak.get('max_ws_dropped_frames', 0)} | "
+            f"Telemetry drops: {soak.get('max_telemetry_dropped', 0)}"
+        )
     return "\n".join(lines)
 
 

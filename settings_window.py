@@ -2164,6 +2164,20 @@ class SettingsWindow(QWidget):
             subtitle="Logs speaker scores, Pass 2 diffs & latency to telemetry/",
         )
 
+        self.debug_attribution_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Audit Speaker & Translation Attribution",
+            self.debug_attribution_switch,
+            subtitle="Correlates turn boundaries, speaker flips, translation layers & WS captions by entry_idx",
+        )
+
+        self.debug_soak_switch = self._new_switch(self._on_captions_changed)
+        as_card.add_row(
+            "Extended Soak Metrics (1h+ runs)",
+            self.debug_soak_switch,
+            subtitle="Adds 5-min queue/WS/speaker digests & 50 MB JSONL rotation (safe for multi-hour tests)",
+        )
+
         self.ui_mode_combo = QComboBox()
         self.ui_mode_combo.addItem("Native GUI (Local)", "native_gui")
         self.ui_mode_combo.addItem("Local Web (127.0.0.1)", "local_web")
@@ -3353,6 +3367,8 @@ class SettingsWindow(QWidget):
         self.replay_buf_s_spin.setEnabled(bool(cfg.replay_buffer_enabled))
         self.recap_window_spin.setValue(int(cfg.recap_window_min))
         self.telemetry_switch.set_checked_instant(bool(cfg.telemetry_enabled))
+        self.debug_attribution_switch.set_checked_instant(bool(cfg.debug_attribution_trace))
+        self.debug_soak_switch.set_checked_instant(bool(cfg.debug_soak_metrics))
         idx_prov = self.provider_combo.findData(cfg.provider)
         if idx_prov >= 0:
             self.provider_combo.setCurrentIndex(idx_prov)
@@ -3542,6 +3558,8 @@ class SettingsWindow(QWidget):
         self.standby_cooldown_spin.setEnabled(cfg.standby_audio_remind_enabled)
         self.replay_buf_s_spin.setEnabled(cfg.replay_buffer_enabled)
         cfg.telemetry_enabled = self.telemetry_switch.isChecked()
+        cfg.debug_attribution_trace = self.debug_attribution_switch.isChecked()
+        cfg.debug_soak_metrics = self.debug_soak_switch.isChecked()
         cfg.ui_mode = str(self.ui_mode_combo.currentData() or "native_gui")
         dev_short = (cfg.device[:18] + "...") if len(cfg.device) > 20 else (cfg.device or "Windows Default")
         prov_short = "NVIDIA CUDA" if cfg.provider == "cuda" else "CPU"

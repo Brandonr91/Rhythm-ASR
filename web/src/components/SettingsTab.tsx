@@ -20,6 +20,31 @@ interface SettingsTabProps {
   onDisconnect: () => void;
 }
 
+const SETTINGS_SUBTABS = [
+  { id: "general", label: "General & Layout" },
+  { id: "engine", label: "Audio & Engine" },
+  { id: "translation", label: "Translation" },
+  { id: "speakers", label: "Speakers" },
+  { id: "vocab", label: "Vocab & Alerts" },
+  { id: "power", label: "Power & Debug" },
+] as const;
+
+type SettingsSubTab = (typeof SETTINGS_SUBTABS)[number]["id"];
+
+const SETTINGS_SUBTAB_STORAGE_KEY = "rhythm_asr_settings_subtab_v1";
+
+function loadSavedSettingsSubTab(): SettingsSubTab {
+  try {
+    const raw = window.sessionStorage.getItem(SETTINGS_SUBTAB_STORAGE_KEY);
+    if (raw && SETTINGS_SUBTABS.some((t) => t.id === raw)) {
+      return raw as SettingsSubTab;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "general";
+}
+
 const REFINER_PRECISION_SPEC: Record<
   string,
   { allowed: ("fp32" | "q4f16" | "int8")[]; defaultPrec: "fp32" | "q4f16" | "int8" }
@@ -175,6 +200,37 @@ export const SettingsTab = React.memo(function SettingsTab({
     }
   };
 
+  const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(() => loadSavedSettingsSubTab());
+
+  const selectSubTab = (tab: SettingsSubTab) => {
+    setActiveSubTab(tab);
+    try {
+      window.sessionStorage.setItem(SETTINGS_SUBTAB_STORAGE_KEY, tab);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSubTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % SETTINGS_SUBTABS.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + SETTINGS_SUBTABS.length) % SETTINGS_SUBTABS.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = SETTINGS_SUBTABS.length - 1;
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextTab = SETTINGS_SUBTABS[nextIdx];
+      selectSubTab(nextTab.id);
+      const el = document.getElementById(`settings-subtab-${nextTab.id}`);
+      el?.focus();
+    }
+  };
+
   const toggleVocabPack = (packId: string) => {
     const cur = new Set(config.enabled_vocab_packs);
     if (cur.has(packId)) {
@@ -186,7 +242,38 @@ export const SettingsTab = React.memo(function SettingsTab({
   };
 
   return (
-    <section className="panel" aria-label="Settings">
+    <div className="settings-shell">
+      <nav className="settings-subnav" aria-label="Settings categories">
+        <div className="settings-subtabs" role="tablist" aria-label="Settings categories">
+          {SETTINGS_SUBTABS.map((tab, idx) => {
+            const selected = activeSubTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                id={`settings-subtab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`settings-panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectSubTab(tab.id)}
+                onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <section
+        className="panel"
+        role="tabpanel"
+        id={`settings-panel-${activeSubTab}`}
+        aria-labelledby={`settings-subtab-${activeSubTab}`}
+      >
+      {activeSubTab === "general" ? (
+      <>
       <div className="section-block">
         <h2 className="panel-heading">Interface mode and connection</h2>
         <div className="setting-row">
@@ -377,9 +464,12 @@ export const SettingsTab = React.memo(function SettingsTab({
           </button>
         </div>
       </div>
+      </>
+      ) : null}
 
+      {activeSubTab === "engine" ? (
       <div className="section-block">
-        <h3 className="section-title">Engine, audio and idle power</h3>
+        <h2 className="panel-heading">Audio and ASR engine</h2>
 
         <div className="setting-row">
           <div className="setting-meta">
@@ -664,7 +754,12 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+      </div>
+      ) : null}
 
+      {activeSubTab === "translation" ? (
+      <div className="section-block">
+        <h2 className="panel-heading">Languages and live dual subtitles</h2>
         <div className="setting-row">
           <div className="setting-meta">
             <label className="setting-label" htmlFor="set-source-lang">
@@ -783,7 +878,12 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+      </div>
+      ) : null}
 
+      {activeSubTab === "power" ? (
+      <div className="section-block">
+        <h2 className="panel-heading">Idle power and live capture tools</h2>
         <div className="setting-row">
           <div className="setting-meta">
             <span className="setting-label">Auto-stop after inactivity</span>
@@ -894,9 +994,11 @@ export const SettingsTab = React.memo(function SettingsTab({
           </div>
         </div>
       </div>
+      ) : null}
 
+      {activeSubTab === "speakers" ? (
       <div className="section-block">
-        <h3 className="section-title">Speaker detection tuning</h3>
+        <h2 className="panel-heading">Speaker detection tuning</h2>
 
         <div className="setting-row">
           <div className="setting-meta">
@@ -1042,9 +1144,12 @@ export const SettingsTab = React.memo(function SettingsTab({
           </button>
         </div>
       </div>
+      ) : null}
 
+      {activeSubTab === "vocab" ? (
+      <>
       <div className="section-block">
-        <h3 className="section-title">Community vocab packs and personal rules</h3>
+        <h2 className="panel-heading">Community vocab packs and personal rules</h2>
         <div className="module-grid">
           {vocabPacks.map((pk) => {
             const active = config.enabled_vocab_packs.includes(pk.pack_id);
@@ -1206,6 +1311,89 @@ export const SettingsTab = React.memo(function SettingsTab({
           </div>
         </div>
       </div>
-    </section>
+      </>
+      ) : null}
+
+      {activeSubTab === "power" ? (
+      <div className="section-block">
+        <h3 className="section-title">Diagnostics and Debug</h3>
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Diagnostic Telemetry (.jsonl)</span>
+            <span className="setting-sub">
+              Opt-in background JSONL log in telemetry/ (speaker scores, Pass 2 diffs, latency, 30 s RSS/VRAM)
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Diagnostic Telemetry"
+            aria-checked={config.telemetry_enabled}
+            className="switch-btn"
+            onClick={() =>
+              onPatchConfig({
+                telemetry_enabled: !config.telemetry_enabled,
+              })
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Audit speaker and translation attribution</span>
+            <span className="setting-sub">
+              Correlates turn boundaries, speaker flips, translation layers, live captions, and browser rows by entry_idx
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Audit speaker and translation attribution"
+            aria-checked={config.debug_attribution_trace}
+            className="switch-btn"
+            onClick={() => {
+              const next = !config.debug_attribution_trace;
+              onPatchConfig(
+                next
+                  ? { debug_attribution_trace: true, telemetry_enabled: true }
+                  : { debug_attribution_trace: false }
+              );
+            }}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Extended soak metrics (1h+ runs)</span>
+            <span className="setting-sub">
+              Emits 5-min queue, WebSocket drop, and speaker watermarks with automatic 50 MB JSONL rotation
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Extended soak metrics"
+            aria-checked={config.debug_soak_metrics}
+            className="switch-btn"
+            onClick={() => {
+              const next = !config.debug_soak_metrics;
+              onPatchConfig(
+                next
+                  ? { debug_soak_metrics: true, telemetry_enabled: true }
+                  : { debug_soak_metrics: false }
+              );
+            }}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+      </div>
+      ) : null}
+      </section>
+    </div>
   );
 });

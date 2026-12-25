@@ -132,6 +132,7 @@ class TranscriptRefiner:
         self._translated_src_norm: OrderedDict[int, str] = OrderedDict()
         self._llm_fn_sig_cache: tuple[object, int] | None = None
         self.on_telemetry: Callable[[str, dict], None] | None = None
+        self.debug_attribution_trace: bool = False
 
     def current_epoch(self) -> int:
         with self._lock:
@@ -1221,14 +1222,31 @@ class TranscriptRefiner:
                 or not self.dual_subtitles_enabled
                 or job_epoch != self.current_epoch()
             ):
+                if self.debug_attribution_trace and self.on_telemetry is not None:
+                    try:
+                        self.on_telemetry(
+                            "translation_trace",
+                            {
+                                "entry_idx": int(entry_idx),
+                                "epoch": int(job_epoch),
+                                "stage": "dropped_stale_epoch",
+                                "mode": "local_llm",
+                                "src_lang": src_lang,
+                                "tgt_lang": tgt_lang,
+                            },
+                        )
+                    except Exception:
+                        pass
                 continue
             try:
+                t_tr0 = time.perf_counter()
                 translated = self._invoke_llm_translate(
                     src_text,
                     src_lang,
                     tgt_lang,
                     cancel_evt=cancel_evt,
                 )
+                tr_ms = (time.perf_counter() - t_tr0) * 1000.0
                 if (
                     translated
                     and not self._tr_stop_evt.is_set()
@@ -1237,7 +1255,41 @@ class TranscriptRefiner:
                     and job_epoch == self.current_epoch()
                     and self.on_translated is not None
                 ):
+                    if self.debug_attribution_trace and self.on_telemetry is not None:
+                        try:
+                            self.on_telemetry(
+                                "translation_trace",
+                                {
+                                    "entry_idx": int(entry_idx),
+                                    "epoch": int(job_epoch),
+                                    "stage": "local_llm",
+                                    "mode": "local_llm",
+                                    "src_lang": src_lang,
+                                    "tgt_lang": tgt_lang,
+                                    "latency_ms": round(tr_ms, 1),
+                                    "source_text": src_text,
+                                    "translated_text": translated,
+                                },
+                            )
+                        except Exception:
+                            pass
                     self._emit_translated(entry_idx, translated, tgt_lang, job_epoch)
+                elif translated and self.debug_attribution_trace and self.on_telemetry is not None:
+                    try:
+                        self.on_telemetry(
+                            "translation_trace",
+                            {
+                                "entry_idx": int(entry_idx),
+                                "epoch": int(job_epoch),
+                                "stage": "dropped_stale_epoch",
+                                "mode": "local_llm",
+                                "src_lang": src_lang,
+                                "tgt_lang": tgt_lang,
+                                "latency_ms": round(tr_ms, 1),
+                            },
+                        )
+                    except Exception:
+                        pass
             except InterruptedError:
                 pass
             except Exception as tr_exc:
@@ -1387,13 +1439,33 @@ class TranscriptRefiner:
                         ):
                             self._mark_translated_source(entry_idx, tr_source_text)
                             self._record_tr_context(tr_source_text)
+                            if self.debug_attribution_trace and self.on_telemetry is not None:
+                                try:
+                                    self.on_telemetry(
+                                        "translation_trace",
+                                        {
+                                            "entry_idx": int(entry_idx),
+                                            "epoch": int(job_epoch),
+                                            "stage": "joint_canary_ast",
+                                            "mode": "canary_ast",
+                                            "src_lang": self.source_language,
+                                            "tgt_lang": precomputed_tgt,
+                                            "latency_ms": round(infer_ms, 1),
+                                            "source_text": tr_source_text,
+                                            "translated_text": precomputed_ast,
+                                        },
+                                    )
+                                except Exception:
+                                    pass
                             self._emit_translated(entry_idx, precomputed_ast, precomputed_tgt, job_epoch)
                             handled_ast = True
                     elif mode in ("auto", "canary_ast") and self._can_try_canary_ast(
                         pcm_16k, hint_text=tr_source_text
                     ):
                         try:
+                            t_ast0 = time.perf_counter()
                             ast_out, tgt_code = self._run_canary_ast(pcm_16k, tr_source_text)
+                            ast_ms = (time.perf_counter() - t_ast0) * 1000.0
                             if (
                                 ast_out
                                 and tgt_code
@@ -1403,6 +1475,24 @@ class TranscriptRefiner:
                             ):
                                 self._mark_translated_source(entry_idx, tr_source_text)
                                 self._record_tr_context(tr_source_text)
+                                if self.debug_attribution_trace and self.on_telemetry is not None:
+                                    try:
+                                        self.on_telemetry(
+                                            "translation_trace",
+                                            {
+                                                "entry_idx": int(entry_idx),
+                                                "epoch": int(job_epoch),
+                                                "stage": "canary_ast",
+                                                "mode": "canary_ast",
+                                                "src_lang": self.source_language,
+                                                "tgt_lang": tgt_code,
+                                                "latency_ms": round(ast_ms, 1),
+                                                "source_text": tr_source_text,
+                                                "translated_text": ast_out,
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
                                 self._emit_translated(entry_idx, ast_out, tgt_code, job_epoch)
                                 handled_ast = True
                         except Exception as tr_exc:

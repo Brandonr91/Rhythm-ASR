@@ -618,6 +618,57 @@ input[type="range"]:disabled {
   color: var(--text);
 }
 
+.settings-shell {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-subnav {
+  padding: 0 0 2px;
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.settings-subtabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  background-color: var(--surface-container);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 4px;
+  max-width: 100%;
+}
+
+.settings-subtabs button {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+
+.settings-subtabs button:hover {
+  color: var(--text);
+}
+
+.settings-subtabs button:focus-visible {
+  outline-offset: -2px;
+}
+
+.settings-subtabs button[aria-selected="true"] {
+  background-color: var(--card);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--border);
+}
+
 .workspace-quick-actions {
   display: inline-flex;
   align-items: center;
@@ -1631,6 +1682,19 @@ input[type="range"]:disabled {
   .workspace-tabs button {
     padding: 8px 4px;
     font-size: var(--text-sm);
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .settings-subtabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .settings-subtabs button {
+    padding: 7px 6px;
     text-align: center;
     overflow: hidden;
     text-overflow: ellipsis;

@@ -2032,9 +2032,19 @@ class OverlayApp(QObject):
     speaker_merged = Signal(str, str)
     speaker_boundary = Signal(str, str, float, int)
 
-    def __init__(self, qapp: QApplication) -> None:
+    def __init__(
+        self,
+        qapp: QApplication,
+        *,
+        cli_telemetry: bool = False,
+        cli_debug_attribution: bool = False,
+        cli_soak: bool = False,
+    ) -> None:
         super().__init__()
         self.qapp = qapp
+        self._cli_telemetry: bool = bool(cli_telemetry)
+        self._cli_debug_attribution: bool = bool(cli_debug_attribution)
+        self._cli_soak: bool = bool(cli_soak)
         self.cfg = load_config()
         self.buffer = CaptionBuffer()
         self.transcript = TranscriptLogger(TRANSCRIPTS_DIR)
@@ -2079,8 +2089,11 @@ class OverlayApp(QObject):
         self._logical_caption_lines: list[DisplayLine] = []
         self._last_published_pending_line: str = ""
         self._last_published_speakers_ver: int = -1
-        self.telemetry = TelemetryLogger(APP_DIR / "telemetry", enabled=bool(self.cfg.telemetry_enabled))
-        self._sync_telemetry_callbacks()
+        self.telemetry = TelemetryLogger(
+            APP_DIR / "telemetry",
+            enabled=self._effective_telemetry_enabled(),
+            soak_metrics=self._effective_soak_metrics(),
+        )
         self.overlay = CaptionOverlay(self.cfg)
         self.worker = CaptureWorker(self.cfg, self.diarizer)
         self.worker.telemetry = self.telemetry
@@ -2092,6 +2105,7 @@ class OverlayApp(QObject):
             port=self.cfg.web_bridge_port,
             allowed_origins=self.cfg.web_bridge_allowed_origins,
         )
+        self._sync_telemetry_callbacks()
         self._reminder_pending: bool = False
         self._reminder_ts: float = 0.0
         self.settings_win: SettingsWindow | None = None
@@ -2247,6 +2261,17 @@ class OverlayApp(QObject):
                 "pending_line": pend,
             },
         )
+        if self.telemetry.enabled and self._effective_attribution_trace():
+            lines_now = self._logical_caption_lines
+            self.telemetry.emit(
+                "caption_emit",
+                surface="ws_caption",
+                line_count=len(lines_now),
+                translation_lines=sum(1 for dl in lines_now if dl.is_translation),
+                speakers=[dl.speaker_id for dl in lines_now if dl.speaker_id],
+                has_pending=bool(pend),
+                ws_clients=int(self.web_bridge._ws_clients_count),
+            )
 
     def _publish_config(self) -> None:
         if self.web_bridge._ws_clients_count <= 0:
@@ -2272,6 +2297,17 @@ class OverlayApp(QObject):
                 "has_unsaved": self.transcript.has_unsaved,
             },
         )
+        if self.telemetry.enabled and self._effective_attribution_trace():
+            self.telemetry.emit(
+                "caption_emit",
+                surface="ws_transcript",
+                action=action,
+                count=int(total_cnt),
+                tail_offset=int(tail_off),
+                tail_count=len(tail_lns),
+                has_pending=bool(pend),
+                ws_clients=int(self.web_bridge._ws_clients_count),
+            )
 
     def _serialize_speakers(self) -> list[dict]:
         out: list[dict] = []
@@ -3167,10 +3203,44 @@ class OverlayApp(QObject):
         self._sync_menus()
         self._publish_config()
 
+    def _effective_attribution_trace(self) -> bool:
+        return bool(self._cli_debug_attribution or self.cfg.debug_attribution_trace)
+
+    def _effective_soak_metrics(self) -> bool:
+        return bool(self._cli_soak or self.cfg.debug_soak_metrics)
+
+    def _effective_telemetry_enabled(self) -> bool:
+        return bool(
+            self._cli_telemetry
+            or self.cfg.telemetry_enabled
+            or self._effective_attribution_trace()
+            or self._effective_soak_metrics()
+        )
+
+    def _collect_soak_metrics(self) -> dict:
+        out: dict = {
+            "ws_clients": int(self.web_bridge._ws_clients_count),
+            "ws_dropped_frames": int(self.web_bridge.ws_dropped_frames),
+            "refiner_queue_depth": int(self.refiner._q.qsize()),
+            "translator_queue_depth": int(self.refiner._tr_q.qsize()),
+            "turn_spans": len(self._turn_spans),
+        }
+        try:
+            out["speaker_count"] = len(self.diarizer.list_speakers())
+        except Exception:
+            pass
+        return out
+
     def _sync_telemetry_callbacks(self) -> None:
         cb = self._emit_telemetry if self.telemetry.enabled else None
         self.diarizer.on_telemetry = cb
         self.refiner.on_telemetry = cb
+        self.refiner.debug_attribution_trace = bool(
+            self.telemetry.enabled and self._effective_attribution_trace()
+        )
+        soak_on = bool(self.telemetry.enabled and self._effective_soak_metrics())
+        self.telemetry.set_soak_metrics(soak_on)
+        self.telemetry.set_soak_provider(self._collect_soak_metrics if soak_on else None)
 
     def _emit_telemetry(self, event_type: str, fields: dict) -> None:
         if self.telemetry.enabled:
@@ -3194,12 +3264,14 @@ class OverlayApp(QObject):
             speaker_model=self.cfg.speaker_model,
             speaker_threshold=float(self.cfg.speaker_threshold),
             speaker_max_count=int(self.cfg.speaker_max_count),
+            debug_attribution_trace=self._effective_attribution_trace(),
+            debug_soak_metrics=self._effective_soak_metrics(),
         )
 
     def apply_overlay_settings(self, *, notify_bridge: bool = True) -> None:
         save_config(self.cfg)
         was_telem = self.telemetry.enabled
-        self.telemetry.set_enabled(bool(self.cfg.telemetry_enabled))
+        self.telemetry.set_enabled(self._effective_telemetry_enabled())
         self._sync_telemetry_callbacks()
         if self.telemetry.enabled and not was_telem:
             self.telemetry.set_resource_sampling(self.last_state == "live")
@@ -3606,23 +3678,50 @@ class OverlayApp(QObject):
                     fallback_speaker=sp_lbl,
                     body_only=False,
                 )
+        overlay_updated = False
+        sp_id_at_apply = ""
         if entry_idx in self._turn_spans:
-            start_seq, end_seq, _sp_id = self._turn_spans[entry_idx]
+            start_seq, end_seq, sp_id_at_apply = self._turn_spans[entry_idx]
             if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
+                overlay_updated = True
                 self._render_buffer()
+        if self.telemetry.enabled and self._effective_attribution_trace():
+            self.telemetry.emit(
+                "caption_emit",
+                surface="translation_apply",
+                entry_idx=int(entry_idx),
+                speaker_id=sp_id_at_apply,
+                lang_code=lang_code,
+                translated_len=len(translated_text),
+                logged_to_transcript=bool(updated),
+                overlay_updated=overlay_updated,
+                ws_clients=int(self.web_bridge._ws_clients_count),
+            )
 
     def _on_speaker_polished(self, entry_idx: int, speaker_id: str, job_gen: int) -> None:
         if job_gen != self.diarizer.eval_gen:
             return
         if not self.cfg.speaker_id_enabled or not speaker_id:
             return
+        prev_sp = ""
         if entry_idx in self._turn_spans:
-            start_seq, end_seq, _prev_sp = self._turn_spans[entry_idx]
+            start_seq, end_seq, prev_sp = self._turn_spans[entry_idx]
             self._turn_spans[entry_idx] = (start_seq, end_seq, speaker_id)
             if self.buffer.relabel_span(start_seq, end_seq, speaker_id, self.cfg):
                 self._render_buffer()
         sp_label = self.diarizer.display_name(speaker_id)
         updated = self.transcript.replace_entry_speaker(entry_idx, sp_label, self.cfg)
+        if self.telemetry.enabled and self._effective_attribution_trace():
+            self.telemetry.emit(
+                "turn_boundary",
+                event="speaker_polished",
+                entry_idx=int(entry_idx),
+                prev_speaker_id=prev_sp,
+                speaker_id=speaker_id,
+                speaker_changed=bool(prev_sp and prev_sp != speaker_id),
+                speaker_label=sp_label,
+                transcript_updated=bool(updated),
+            )
         sp_ver_changed = self.diarizer.speakers_version != self._last_published_speakers_ver
         if self.settings_win and self.settings_win.isVisible():
             if updated:
@@ -3674,6 +3773,16 @@ class OverlayApp(QObject):
                 p1_split = self._get_turn_pass1_text(f_idx)
                 if p1_split:
                     self.refiner.submit_text_translation(f_idx, p1_split)
+        if self.telemetry.enabled and self._effective_attribution_trace():
+            self.telemetry.emit(
+                "turn_boundary",
+                event="speaker_boundary",
+                old_speaker_id=old_id,
+                new_speaker_id=new_id,
+                boundary_t=round(float(boundary_t), 3),
+                flushed_entry_idx=int(flushed[0]) if flushed is not None else -1,
+                interruption=True,
+            )
         self._publish_speakers()
 
     def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:
@@ -3849,6 +3958,21 @@ class OverlayApp(QObject):
 def main() -> int:
     parser = argparse.ArgumentParser(description="Rhythm-ASR OLED Overlay")
     parser.add_argument("--settings", action="store_true", help="Open Settings panel on startup.")
+    parser.add_argument(
+        "--telemetry",
+        action="store_true",
+        help="Enable session-only JSONL diagnostic telemetry without changing config.json.",
+    )
+    parser.add_argument(
+        "--debug-attribution",
+        action="store_true",
+        help="Enable session-only speaker/translation/caption attribution trace events.",
+    )
+    parser.add_argument(
+        "--soak",
+        action="store_true",
+        help="Enable session-only 1h+ soak metrics (5-min digest + 50 MB JSONL rotation).",
+    )
     args = parser.parse_args()
 
     _setup_logging()
@@ -3877,8 +4001,19 @@ def main() -> int:
     server = QLocalServer()
     server.listen(INSTANCE_KEY)
 
-    logger.info("Rhythm-ASR Overlay starting (open_settings=%s)", args.settings)
-    ctrl = OverlayApp(qapp)
+    logger.info(
+        "Rhythm-ASR Overlay starting (open_settings=%s, telemetry=%s, debug_attribution=%s, soak=%s)",
+        args.settings,
+        args.telemetry,
+        args.debug_attribution,
+        args.soak,
+    )
+    ctrl = OverlayApp(
+        qapp,
+        cli_telemetry=bool(args.telemetry),
+        cli_debug_attribution=bool(args.debug_attribution),
+        cli_soak=bool(args.soak),
+    )
     server.newConnection.connect(lambda: (server.nextPendingConnection(), ctrl.open_preferred_ui()))
     ctrl.start(open_settings=args.settings)
     rc = qapp.exec()
@@ -3896,6 +4031,12 @@ def main() -> int:
         relaunch_argv = [sys.executable, str(Path(__file__).resolve())]
         if args.settings:
             relaunch_argv.append("--settings")
+        if args.telemetry:
+            relaunch_argv.append("--telemetry")
+        if args.debug_attribution:
+            relaunch_argv.append("--debug-attribution")
+        if args.soak:
+            relaunch_argv.append("--soak")
         creationflags = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
