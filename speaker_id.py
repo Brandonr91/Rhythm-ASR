@@ -802,6 +802,8 @@ class SpeakerDiarizer:
         self._cohort_mat: np.ndarray | None = None
         self._asnorm_centroid_cache: OrderedDict[bytes, tuple[float, float]] = OrderedDict()
         self._profiles_model = ""
+        self._profiles_model_name = ""
+        self._profiles_dim = 0
         self._in_name = "feats"
         self._out_name = "embs"
 
@@ -870,6 +872,17 @@ class SpeakerDiarizer:
         return "cam++"
 
     @staticmethod
+    def canonical_choice_spec(choice: str) -> tuple[str, int]:
+        c = (choice or "").strip().lower()
+        if c == "redimnet2_plus":
+            return (REDIMNET2_PLUS_MODEL.name, 192)
+        if c == "resnet293":
+            return (RESNET293_MODEL.name, 256)
+        if c == "campplus":
+            return (CAMPPLUS_MODEL.name, 192)
+        return (REDIMNET2_B6_MODEL.name, 192)
+
+    @staticmethod
     def _resolve_model_path(choice: str) -> Path:
         c = (choice or "").strip().lower()
         if c == "redimnet2_plus" and REDIMNET2_PLUS_MODEL.is_file():
@@ -927,8 +940,27 @@ class SpeakerDiarizer:
             )
 
         name_low = target_path.name.lower()
+        req_choice = (self.model_choice or "redimnet2_b6").strip().lower()
+        req_tok = self.expected_model_token(req_choice)
+        if req_tok not in name_low:
+            logger.warning(
+                "Requested speaker_model=%r weights missing on disk; resolved fallback %s",
+                self.model_choice,
+                target_path.name,
+            )
         is_redimnet = ("redimnet2b6" in name_low) or ("redimnet2_plus" in name_low)
-        want_gpu = (self.requested_provider == "cuda") and (is_redimnet or ("resnet293" in name_low))
+        is_gpu_arch = is_redimnet or ("resnet293" in name_low)
+        if (
+            self.requested_provider == "cuda"
+            and self.strict_cuda
+            and req_choice in ("redimnet2_b6", "redimnet2_plus", "resnet293")
+            and not is_gpu_arch
+        ):
+            raise RuntimeError(
+                f"Requested CUDA GPU speaker_model={self.model_choice!r}, but only CPU model "
+                f"{target_path.name} is installed (strict_cuda=True)."
+            )
+        want_gpu = (self.requested_provider == "cuda") and is_gpu_arch
         want_ep = "CUDAExecutionProvider" if want_gpu else "CPUExecutionProvider"
 
         if (
@@ -1025,6 +1057,8 @@ class SpeakerDiarizer:
                 self._pending_id = ""
                 self._pending_hits = 0
             self._profiles_model = model_ver
+            self._profiles_model_name = target_path.name
+            self._profiles_dim = emb_dim
             self._refresh_asnorm_cohort_locked()
 
         with self._vad_lock:
@@ -1231,6 +1265,12 @@ class SpeakerDiarizer:
             with self._vad_lock:
                 with self._lock:
                     prev_name = self.active_model_name
+                    if self._profiles and prev_name:
+                        self._profiles_model_name = prev_name
+                        if self.active_model_version:
+                            self._profiles_model = self.active_model_version
+                        if self.emb_dim > 0:
+                            self._profiles_dim = self.emb_dim
                     self._sess = None
                     self.active_provider = ""
                     self.active_model_name = ""
@@ -1269,6 +1309,19 @@ class SpeakerDiarizer:
             self.max_speakers = max(2, int(max_speakers))
             if model_choice is not None:
                 self.model_choice = model_choice
+                if self._sess is None and self._profiles:
+                    want_tok = self.expected_model_token(self.model_choice)
+                    have_name = (self._profiles_model_name or self.active_model_name).lower()
+                    if have_name and want_tok not in have_name:
+                        self._profiles.clear()
+                        self._custom_names.clear()
+                        self._next_guest_num = 1
+                        self._active_id = ""
+                        self._pending_id = ""
+                        self._pending_hits = 0
+                        self._profiles_model = ""
+                        self._profiles_model_name = ""
+                        self._profiles_dim = 0
             if provider is not None:
                 self.requested_provider = provider
             if use_vad is not None:
@@ -1471,6 +1524,12 @@ class SpeakerDiarizer:
         want_ver = self.active_model_version or canonical_speaker_model_version(self.active_model_name, self.emb_dim)
         loaded = 0
         with self._lock:
+            if self.active_model_name:
+                self._profiles_model_name = self.active_model_name
+            if want_ver and not want_ver.startswith("unknown:"):
+                self._profiles_model = want_ver
+            if self.emb_dim > 0:
+                self._profiles_dim = self.emb_dim
             existing_names = {self._custom_names.get(p.speaker_id, p.speaker_id) for p in self._profiles}
             existing_ids = {p.speaker_id for p in self._profiles}
             for name, entry in data.items():
@@ -1530,14 +1589,29 @@ class SpeakerDiarizer:
             if prof is None or not prof.exemplars:
                 raise ValueError(f"Speaker {speaker_id!r} has no voiceprint yet.")
             name = self._custom_names.get(speaker_id, speaker_id).strip()
-            prof.saved = True
-            prof.seen_in_session = True
             kept_pairs = list(zip(prof.exemplars[: self.MAX_EXEMPLARS], prof.qualities[: self.MAX_EXEMPLARS]))
             vecs = [[round(float(x), 6) for x in ex] for ex, _ in kept_pairs]
             quals = [round(max(0.2, min(1.0, float(q))), 4) for _, q in kept_pairs]
-            cur_model = self.active_model_name
-            cur_dim = self.emb_dim
-            cur_ver = self.active_model_version or canonical_speaker_model_version(cur_model, cur_dim)
+            cur_model = (self.active_model_name or self._profiles_model_name).strip()
+            cur_dim = int(self.emb_dim or self._profiles_dim or (len(vecs[0]) if vecs else 0))
+            if not cur_model and self.model_choice:
+                spec_model, spec_dim = self.canonical_choice_spec(self.model_choice)
+                if cur_dim == spec_dim:
+                    cur_model = spec_model
+            cur_ver = (
+                self.active_model_version
+                or self._profiles_model
+                or (canonical_speaker_model_version(cur_model, cur_dim) if cur_model and cur_dim > 0 else "")
+            )
+            if not cur_model or cur_dim <= 0 or not cur_ver or cur_ver.startswith("unknown:"):
+                raise RuntimeError(
+                    f"Cannot save voiceprint for {speaker_id!r}: embedding model provenance is unknown."
+                )
+            self._profiles_model_name = cur_model
+            self._profiles_model = cur_ver
+            self._profiles_dim = cur_dim
+            prof.saved = True
+            prof.seen_in_session = True
 
         with self._vp_file_lock:
             data: dict = {}
@@ -1612,11 +1686,13 @@ class SpeakerDiarizer:
 
     def list_saved_voiceprints_detail(self) -> list[dict]:
         """Return per-voiceprint model version metadata for SpeakersTab compatibility badges."""
-        cur_model = self.active_model_name or self._resolve_model_path(self.model_choice).name
-        cur_dim = self.emb_dim
-        cur_ver = self.active_model_version or (
-            canonical_speaker_model_version(cur_model, cur_dim) if cur_dim > 0 else ""
-        )
+        if self.active_model_name:
+            cur_model = self.active_model_name
+            cur_dim = self.emb_dim or self.canonical_choice_spec(self.model_choice)[1]
+            cur_ver = self.active_model_version or canonical_speaker_model_version(cur_model, cur_dim)
+        else:
+            cur_model, cur_dim = self.canonical_choice_spec(self.model_choice)
+            cur_ver = canonical_speaker_model_version(cur_model, cur_dim)
         with self._vp_file_lock:
             if not self.voiceprints_path.is_file():
                 self._saved_names_cache = []

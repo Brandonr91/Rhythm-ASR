@@ -104,17 +104,30 @@ def _build_profiles(data: dict) -> dict[str, tuple[str, int, SpeakerProfile]]:
             continue
         model = str(entry.get("model", ""))
         dim = int(entry.get("dim", 0))
-        vecs = [
-            _normalize(np.array(v, dtype=np.float32))
-            for v in entry.get("exemplars", [])
-            if isinstance(v, list) and len(v) == dim and dim > 0
-        ]
+        raw_ex = entry.get("exemplars", [])
+        raw_qs = entry.get("qualities", [])
+        vecs: list[np.ndarray] = []
+        quals: list[float] = []
+        for idx_v, v in enumerate(raw_ex):
+            if not (isinstance(v, list) and len(v) == dim and dim > 0):
+                continue
+            arr = np.array(v, dtype=np.float32)
+            if not np.all(np.isfinite(arr)) or float(np.linalg.norm(arr)) <= 1e-8:
+                continue
+            vecs.append(_normalize(arr))
+            qv = 1.0
+            if isinstance(raw_qs, list) and idx_v < len(raw_qs):
+                try:
+                    qv = max(0.2, min(1.0, float(raw_qs[idx_v])))
+                except (TypeError, ValueError):
+                    qv = 1.0
+            quals.append(qv)
         if not vecs:
             continue
         prof = SpeakerProfile(
             speaker_id=str(name),
             exemplars=vecs[:MAX_EXEMPLARS],
-            qualities=[1.0 for _ in vecs[:MAX_EXEMPLARS]],
+            qualities=quals[:MAX_EXEMPLARS],
             saved=True,
             count=len(vecs),
         )
@@ -178,29 +191,69 @@ def _merge_entry(data: dict, profiles: dict[str, tuple[str, int, SpeakerProfile]
         raise ValueError(f"Model/dim mismatch: {src_name} ({ms}/{ds}) vs {tgt_name} ({mt}/{dt}).")
 
     absorbed = 0
-    for ex in ps.exemplars:
-        if pt.absorb_manual_exemplar(ex, max_exemplars=MAX_EXEMPLARS, quality=1.0):
+    for ex, qv in zip(ps.exemplars, ps.qualities):
+        if pt.absorb_manual_exemplar(ex, max_exemplars=MAX_EXEMPLARS, quality=float(qv)):
             absorbed += 1
+    prev_src = data.get(src_name)
     prev_tgt = data.get(tgt_name)
     merged_entry = dict(prev_tgt) if isinstance(prev_tgt, dict) else {}
-    merged_entry.update(
-        {
-            "model": mt,
-            "model_version": canonical_speaker_model_version(mt, dt),
-            "dim": dt,
-            "qualities": [round(float(q), 4) for q in pt.qualities[:MAX_EXEMPLARS]],
-            "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
-        }
-    )
-    if isinstance(merged_entry.get("variants"), dict) and mt in merged_entry["variants"]:
-        merged_entry["variants"] = dict(merged_entry["variants"])
-        merged_entry["variants"][mt] = {
-            "model": mt,
-            "model_version": canonical_speaker_model_version(mt, dt),
-            "dim": dt,
-            "qualities": [round(float(q), 4) for q in pt.qualities[:MAX_EXEMPLARS]],
-            "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
-        }
+    active_bank = {
+        "model": mt,
+        "model_version": canonical_speaker_model_version(mt, dt),
+        "dim": dt,
+        "qualities": [round(float(q), 4) for q in pt.qualities[:MAX_EXEMPLARS]],
+        "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
+    }
+    merged_entry.update(active_bank)
+
+    # Preserve and merge all non-active banked model variants across both source and target entries
+    combined_vars: dict[str, dict] = {}
+    for entry_obj in (prev_tgt, prev_src):
+        if not isinstance(entry_obj, dict):
+            continue
+        evars = entry_obj.get("variants")
+        if isinstance(evars, dict):
+            for mk, mv in evars.items():
+                if not isinstance(mv, dict) or not isinstance(mv.get("exemplars"), list):
+                    continue
+                mk_s = str(mk)
+                if mk_s == mt:
+                    continue
+                if mk_s not in combined_vars:
+                    combined_vars[mk_s] = dict(mv)
+                else:
+                    # Merge diverse exemplars for matching non-active variant bank
+                    dst_v = combined_vars[mk_s]
+                    v_dim = int(dst_v.get("dim", 0) or 0)
+                    if int(mv.get("dim", 0) or 0) == v_dim and v_dim > 0:
+                        d_vecs = [
+                            _normalize(np.array(v, dtype=np.float32))
+                            for v in dst_v.get("exemplars", [])
+                            if isinstance(v, list) and len(v) == v_dim
+                        ]
+                        d_qs = [
+                            float(q) for q in (dst_v.get("qualities") or [1.0] * len(d_vecs))
+                        ][: len(d_vecs)]
+                        if d_vecs:
+                            tmp_p = SpeakerProfile(tgt_name, exemplars=d_vecs, qualities=d_qs, saved=True)
+                            s_raw_q = mv.get("qualities") if isinstance(mv.get("qualities"), list) else []
+                            for s_i, sv in enumerate(mv.get("exemplars", [])):
+                                if isinstance(sv, list) and len(sv) == v_dim:
+                                    sq = float(s_raw_q[s_i]) if s_i < len(s_raw_q) else 1.0
+                                    tmp_p.absorb_manual_exemplar(
+                                        _normalize(np.array(sv, dtype=np.float32)),
+                                        max_exemplars=MAX_EXEMPLARS,
+                                        quality=sq,
+                                    )
+                            dst_v["exemplars"] = [
+                                [round(float(x), 6) for x in ex] for ex in tmp_p.exemplars[:MAX_EXEMPLARS]
+                            ]
+                            dst_v["qualities"] = [
+                                round(float(q), 4) for q in tmp_p.qualities[:MAX_EXEMPLARS]
+                            ]
+    if combined_vars or (isinstance(merged_entry.get("variants"), dict) and len(merged_entry["variants"]) > 1):
+        combined_vars[mt] = dict(active_bank)
+        merged_entry["variants"] = combined_vars
     data[tgt_name] = merged_entry
     data.pop(src_name, None)
     profiles.pop(src_name, None)
@@ -270,21 +323,37 @@ def main(argv: list[str] | None = None) -> int:
             by_sp.setdefault(name, set()).add(idx)
         for name, bad_idxs in sorted(by_sp.items()):
             model, dim, prof = profiles[name]
-            kept = [ex for k, ex in enumerate(prof.exemplars) if k not in bad_idxs]
-            if not kept:
+            kept_pairs = [
+                (ex, prof.qualities[k] if k < len(prof.qualities) else 1.0)
+                for k, ex in enumerate(prof.exemplars)
+                if k not in bad_idxs
+            ]
+            if not kept_pairs:
                 # Never leave a speaker empty: keep the exemplar closest to the centroid
                 best_k = int(np.argmax([float(np.dot(ex, prof.centroid)) for ex in prof.exemplars]))
-                kept = [prof.exemplars[best_k]]
-            removed_n = len(prof.exemplars) - len(kept)
+                best_q = prof.qualities[best_k] if best_k < len(prof.qualities) else 1.0
+                kept_pairs = [(prof.exemplars[best_k], best_q)]
+            removed_n = len(prof.exemplars) - len(kept_pairs)
             if removed_n > 0:
+                kept = [ex for ex, _ in kept_pairs]
+                kept_qs = [float(q) for _, q in kept_pairs]
                 prof.exemplars = kept
-                prof.qualities = [1.0 for _ in kept]
+                prof.qualities = kept_qs
                 prof._recompute_centroid()
-                data[name] = {
+                prev_e = dict(data.get(name)) if isinstance(data.get(name), dict) else {}
+                updated_bank = {
                     "model": model,
+                    "model_version": canonical_speaker_model_version(model, dim),
                     "dim": dim,
+                    "qualities": [round(float(q), 4) for q in kept_qs],
                     "exemplars": [[round(float(x), 6) for x in ex] for ex in kept],
                 }
+                prev_e.update(updated_bank)
+                if isinstance(prev_e.get("variants"), dict) and model in prev_e["variants"]:
+                    prev_vars = dict(prev_e["variants"])
+                    prev_vars[model] = dict(updated_bank)
+                    prev_e["variants"] = prev_vars
+                data[name] = prev_e
                 actions.append(f"Pruned {removed_n} outlier exemplar(s) from {name!r} ({len(kept)} kept)")
                 changed = True
 

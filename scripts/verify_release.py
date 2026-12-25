@@ -2243,6 +2243,67 @@ def _test_ml_opt_batch1_embeddings() -> None:
         assert abs(float(np.dot(d_rollback._profiles[0].exemplars[0], vec_plus))) < 1e-6
         assert b"\r\n" not in vp_path.read_bytes() and not vp_path.read_bytes().startswith(b"\xef\xbb\xbf")
 
+        # 4b. Unload provenance preservation: saving or merging while GPU is unloaded preserves exact model & variants
+        vec_b6_extra = np.zeros(192, dtype=np.float32)
+        vec_b6_extra[2] = 1.0
+        d_rollback._profiles.append(
+            sp.SpeakerProfile("Speaker 2", exemplars=[vec_b6_extra], qualities=[0.86], saved=False, seen_in_session=True)
+        )
+        d_rollback.unload()
+        assert d_rollback.active_model_name == ""
+        d_rollback.merge_speakers("Speaker 2", "Alice", persist_saved=True)
+        meta_unloaded = d_rollback.list_saved_voiceprints_detail()
+        assert meta_unloaded[0]["active_for_model"] is True
+        assert set(meta_unloaded[0]["stored_model_tags"]) == {"ReDimNet2-B6", "ReDimNet2+"}, (
+            f"Saving/merging while unloaded must never drop variants: {meta_unloaded}"
+        )
+
+        # Switching speaker_model while paused clears incompatible session profiles immediately
+        d_rollback.configure(0.52, 6, model_choice="redimnet2_plus")
+        assert d_rollback._profiles == [], "Paused cross-model switch must clear incompatible session profiles"
+
+        # 4c. audit_voiceprints --prune-outliers and --merge preserve multi-model variants & qualities
+        import audit_voiceprints as av
+
+        noisy_outlier = np.zeros(192, dtype=np.float32)
+        noisy_outlier[50] = 1.0
+        v0 = np.zeros(192, dtype=np.float32)
+        v0[0] = 1.0
+        v1 = np.zeros(192, dtype=np.float32)
+        v1[0], v1[3] = 0.98, 0.20
+        v1 /= float(np.linalg.norm(v1))
+        vp_raw = json.loads(vp_path.read_text(encoding="utf-8"))
+        vp_raw["Alice"]["exemplars"] = [v0.tolist(), v1.tolist(), noisy_outlier.tolist()]
+        vp_raw["Alice"]["qualities"] = [0.91, 0.87, 0.41]
+        vp_raw["AliceDup"] = {
+            "model": "ReDimNet2B6.onnx",
+            "model_version": v_b6,
+            "dim": 192,
+            "qualities": [0.89],
+            "exemplars": [v0.tolist()],
+            "variants": {
+                "ResNet293": {
+                    "model": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+                    "model_version": "resnet293:v1:256d",
+                    "dim": 256,
+                    "qualities": [0.93],
+                    "exemplars": [[1.0] + [0.0] * 255],
+                }
+            },
+        }
+        av._write_compact(vp_path, vp_raw)
+        bkp_dir = Path(td) / "bkp"
+        assert av.main(["--file", str(vp_path), "--backup-dir", str(bkp_dir), "--prune-outliers", "--apply"]) == 0
+        assert av.main(["--file", str(vp_path), "--backup-dir", str(bkp_dir), "--merge", "AliceDup", "Alice", "--apply"]) == 0
+        after_av = json.loads(vp_path.read_bytes().decode("utf-8"))
+        assert "AliceDup" not in after_av
+        assert after_av["Alice"]["model"] == "ReDimNet2B6.onnx"
+        assert after_av["Alice"]["model_version"] == v_b6
+        assert len(after_av["Alice"]["exemplars"]) == 2
+        assert after_av["Alice"]["qualities"] == [0.91, 0.87]
+        assert "redimnet2_plus_fp32.onnx" in after_av["Alice"].get("variants", {}), "Prune/merge must preserve ReDimNet2+ variant bank"
+        assert "ResNet293" in after_av["Alice"].get("variants", {}), "Merge must preserve source non-active variant banks"
+
     # 5. Top-1 vs Top-2 ambiguity margin rejection & quality-gated centroid poisoning prevention
     d_amb = sp.SpeakerDiarizer(
         threshold=0.52,
