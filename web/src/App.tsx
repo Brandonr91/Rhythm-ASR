@@ -310,6 +310,9 @@ export function App(): React.ReactElement {
                     saved_voiceprints: Array.isArray(data.saved_voiceprints)
                       ? (data.saved_voiceprints as string[])
                       : prev.saved_voiceprints,
+                    saved_voiceprints_meta: Array.isArray(data.saved_voiceprints_meta)
+                      ? (data.saved_voiceprints_meta as StateSnapshot["saved_voiceprints_meta"])
+                      : prev.saved_voiceprints_meta,
                   }
                 : prev
             );
@@ -1180,8 +1183,10 @@ export function App(): React.ReactElement {
               <SpeakersTab
                 speakers={snapshot.speakers}
                 savedVoiceprints={snapshot.saved_voiceprints}
+                savedVoiceprintsMeta={snapshot.saved_voiceprints_meta}
                 config={snapshot.config}
                 onAction={handleAction}
+                onPatchConfig={(p) => void handlePatchConfig(p)}
               />
             </div>
           ) : null}

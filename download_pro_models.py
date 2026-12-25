@@ -23,6 +23,10 @@ MODELS_DIR = ROOT / "models"
 REDIMNET2_B6_NAME = "ReDimNet2B6.onnx"
 REDIMNET2_B6_REPO = "soniqo/ReDimNet2-B6-ONNX-FP32"
 REDIMNET2_B6_SHA256 = "d960e9f713eaba712f44498e82221b6fc12fcd7eaacd367c9eac45d3a6ce59ec"
+REDIMNET2_PLUS_NAME = "redimnet2_plus_fp32.onnx"
+REDIMNET2_PLUS_REPO = "suprim/redimnet2-plus-onnx"
+REDIMNET2_PLUS_REMOTE = "speaker/redimnet2_plus_fp32.onnx"
+REDIMNET2_PLUS_SHA256 = "567e20568262b39b1d78fb34d0b783759ce33a8033fb6fdc0436a6bd315e17ec"
 RESNET_NAME = "wespeaker_en_voxceleb_resnet293_LM.onnx"
 RESNET_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -60,6 +64,25 @@ def download_redimnet2_b6() -> Path:
     if got != REDIMNET2_B6_SHA256:
         tmp.unlink(missing_ok=True)
         raise ValueError(f"SHA-256 mismatch for {REDIMNET2_B6_NAME}: {got} != {REDIMNET2_B6_SHA256}")
+    tmp.replace(dst)
+    print(f"[done] Saved {dst.name} ({dst.stat().st_size:,} bytes, SHA-256 ok)")
+    return dst
+
+
+def download_redimnet2_plus() -> Path:
+    SPEAKER_DIR.mkdir(parents=True, exist_ok=True)
+    dst = SPEAKER_DIR / REDIMNET2_PLUS_NAME
+    if dst.is_file() and dst.stat().st_size > 40_000_000 and _sha256_file(dst) == REDIMNET2_PLUS_SHA256:
+        print(f"[ok] Already present: {dst.name} ({dst.stat().st_size:,} bytes, SHA-256 ok)")
+        return dst
+    print(f"[download] Fetching {REDIMNET2_PLUS_REPO}/{REDIMNET2_PLUS_REMOTE} (~51.0 MB) ...")
+    cached = Path(hf_hub_download(repo_id=REDIMNET2_PLUS_REPO, filename=REDIMNET2_PLUS_REMOTE))
+    tmp = dst.with_suffix(".partial")
+    tmp.write_bytes(cached.read_bytes())
+    got = _sha256_file(tmp)
+    if got != REDIMNET2_PLUS_SHA256:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"SHA-256 mismatch for {REDIMNET2_PLUS_NAME}: {got} != {REDIMNET2_PLUS_SHA256}")
     tmp.replace(dst)
     print(f"[done] Saved {dst.name} ({dst.stat().st_size:,} bytes, SHA-256 ok)")
     return dst
@@ -272,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         default="all",
         help="Model tier to download (default: all). 'best'=Cohere 2B, 'fast'=Cohere Nano, 'balanced'=TDT v3 INT8, 'eco'=CAM++ CPU Speaker ID + VAD + Seg.",
     )
+    parser.add_argument(
+        "--include-redimnet2-plus",
+        action="store_true",
+        help="Also download and SHA-256 verify ReDimNet2+ (LMFT, ~51.0 MB, low-VRAM X Spaces option).",
+    )
     args = parser.parse_args(argv)
     tier = args.tier
 
@@ -280,10 +308,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if tier == "eco":
         download_speaker_model()
+        if args.include_redimnet2_plus:
+            download_redimnet2_plus()
         print("\nEco tier models ready (CAM++ CPU Speaker ID + Silero VAD + pyannote Segmentation).")
         return 0
 
     download_redimnet2_b6()
+    if args.include_redimnet2_plus:
+        download_redimnet2_plus()
     if tier == "best":
         download_cohere_2b()
     elif tier == "fast":

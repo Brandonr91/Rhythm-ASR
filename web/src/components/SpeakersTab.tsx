@@ -1,11 +1,18 @@
 import React, { useMemo, useRef, useState } from "react";
-import type { MergeCandidate, OverlayConfig, SpeakerInfo } from "../types";
+import type {
+  MergeCandidate,
+  OverlayConfig,
+  SavedVoiceprintMeta,
+  SpeakerInfo,
+} from "../types";
 
 interface SpeakersTabProps {
   speakers: SpeakerInfo[];
   savedVoiceprints: string[];
+  savedVoiceprintsMeta?: SavedVoiceprintMeta[];
   config: OverlayConfig;
   onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
+  onPatchConfig?: (patch: Partial<OverlayConfig>) => void;
 }
 
 type ConfidenceTier = "high" | "possible" | "low";
@@ -76,15 +83,30 @@ function isAutoSpeakerLabel(label: string): boolean {
   return /^Speaker\s+\d+$/i.test(label.trim());
 }
 
-function getConfidenceThresholds(speakerThreshold: number): {
+function getConfidenceThresholds(
+  speakerThreshold: number,
+  ambiguityMargin?: number
+): {
   highFloor: number;
   possibleFloor: number;
+  marginFloor: number;
 } {
   const th = Number.isFinite(speakerThreshold) ? speakerThreshold : 0.52;
+  const margin = Number.isFinite(ambiguityMargin) ? Math.max(0, ambiguityMargin!) : 0.035;
   return {
-    highFloor: Math.max(0.42, th - 0.04),
+    highFloor: Math.max(0.42, th - 0.04 + margin * 0.5),
     possibleFloor: Math.max(0.35, th - 0.14),
+    marginFloor: margin,
   };
+}
+
+function speakerModelLabel(choice: string): string {
+  const low = (choice || "").trim().toLowerCase();
+  if (low === "redimnet2_plus") return "ReDimNet2+ (LMFT)";
+  if (low === "redimnet2_b6") return "ReDimNet2-B6";
+  if (low === "resnet293") return "ResNet293-LM";
+  if (low === "campplus") return "CAM++ (CPU)";
+  return choice || "ReDimNet2-B6";
 }
 
 function classifyConfidence(
@@ -105,8 +127,10 @@ function formatSimilarityPct(similarity: number): number {
 export function SpeakersTab({
   speakers,
   savedVoiceprints,
+  savedVoiceprintsMeta,
   config,
   onAction,
+  onPatchConfig,
 }: SpeakersTabProps): React.ReactElement {
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   const [mergeTargets, setMergeTargets] = useState<Record<string, string>>({});
@@ -180,9 +204,21 @@ export function SpeakersTab({
   );
 
   const { highFloor, possibleFloor } = useMemo(
-    () => getConfidenceThresholds(config.speaker_threshold),
-    [config.speaker_threshold]
+    () => getConfidenceThresholds(config.speaker_threshold, config.speaker_ambiguity_margin),
+    [config.speaker_ambiguity_margin, config.speaker_threshold]
   );
+
+  const voiceprintMetaByName = useMemo(() => {
+    const map = new Map<string, SavedVoiceprintMeta>();
+    if (Array.isArray(savedVoiceprintsMeta)) {
+      for (const m of savedVoiceprintsMeta) {
+        if (m && typeof m.name === "string") {
+          map.set(m.name, m);
+        }
+      }
+    }
+    return map;
+  }, [savedVoiceprintsMeta]);
 
   const { suggestedMerges, hiddenIgnoredCount } = useMemo<{
     suggestedMerges: SuggestedMerge[];
@@ -630,25 +666,85 @@ export function SpeakersTab({
       </div>
 
       <div className="section-block">
-        <h3 className="section-title">Saved voiceprints</h3>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            marginBottom: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <h3 className="section-title" style={{ margin: 0 }}>
+              Saved voiceprints ({speakerModelLabel(config.speaker_model)})
+            </h3>
+            <p className="setting-sub" style={{ margin: "3px 0 0" }}>
+              Vectors are version-isolated per embedding model so B6 and ReDimNet2+ profiles never
+              mix.
+            </p>
+          </div>
+          {onPatchConfig ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <select
+                className="select"
+                aria-label="Speaker embedding model"
+                style={{ width: 205 }}
+                value={config.speaker_model || "redimnet2_b6"}
+                onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
+              >
+                <option value="redimnet2_b6">ReDimNet2-B6 (Default GPU)</option>
+                <option value="redimnet2_plus">ReDimNet2+ (LMFT Low-VRAM GPU)</option>
+                <option value="resnet293">ResNet293-LM (GPU)</option>
+                <option value="campplus">CAM++ (CPU 0-VRAM)</option>
+              </select>
+            </div>
+          ) : null}
+        </div>
         {sortedSavedVoiceprints.length === 0 ? (
           <p style={{ margin: 0, color: "var(--text-muted)" }}>
             No persistent voiceprints saved yet.
           </p>
         ) : (
           <div className="speaker-list">
-            {sortedSavedVoiceprints.map((name) => (
-              <div key={name} className="speaker-item">
-                <span style={{ fontWeight: 600 }}>{name}</span>
-                <button
-                  className="btn btn-danger"
-                  type="button"
-                  onClick={() => void onAction("delete_voiceprint", { name })}
-                >
-                  Delete
-                </button>
-              </div>
-            ))}
+            {sortedSavedVoiceprints.map((name) => {
+              const meta = voiceprintMetaByName.get(name);
+              const isActiveModel = meta ? Boolean(meta.active_for_model) : true;
+              const storedTags =
+                meta && Array.isArray(meta.stored_model_tags) && meta.stored_model_tags.length > 0
+                  ? meta.stored_model_tags.join(" + ")
+                  : "";
+              return (
+                <div key={name} className="speaker-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 600 }}>{name}</span>
+                    {meta ? (
+                      <span
+                        className="conf-pill tabular"
+                        data-tier={isActiveModel ? "high" : "low"}
+                        title={
+                          isActiveModel
+                            ? `Active for ${meta.active_model_tag} (${meta.exemplar_count} exemplars)`
+                            : `Stored for ${storedTags || "other model"} - speak and save to add ${meta.active_model_tag} bank`
+                        }
+                      >
+                        {isActiveModel
+                          ? `${meta.active_model_tag} (${meta.exemplar_count})`
+                          : `Re-enroll for ${meta.active_model_tag}${storedTags ? ` (kept: ${storedTags})` : ""}`}
+                      </span>
+                    ) : null}
+                  </div>
+                  <button
+                    className="btn btn-danger"
+                    type="button"
+                    onClick={() => void onAction("delete_voiceprint", { name })}
+                  >
+                    Delete
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

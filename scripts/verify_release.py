@@ -530,6 +530,7 @@ def stage_4_unit_regressions() -> None:
     _test_catch_me_up_v2_1()
     _test_keyword_watch_v2_1()
     _test_dual_subtitles_v2_1()
+    _test_ml_opt_batch1_embeddings()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2126,6 +2127,173 @@ def _test_dual_subtitles_v2_1() -> None:
         )
         loaded = gui_config.load_config(cfg_p)
         assert loaded.source_language == "en" and loaded.target_language == "en" and loaded.dual_translator == "auto"
+
+
+def _test_ml_opt_batch1_embeddings() -> None:
+    import gui_config
+
+    # 1. Config normalization for speaker_model (incl. redimnet2_plus) and embedding thresholds
+    with tempfile.TemporaryDirectory() as td:
+        p_plus = Path(td) / "cfg_plus.json"
+        p_plus.write_text(
+            json.dumps(
+                {
+                    "speaker_model": "redimnet2_plus",
+                    "speaker_ambiguity_margin": 0.04,
+                    "speaker_enroll_min_quality": 0.60,
+                    "speaker_asnorm_enabled": True,
+                    "speaker_strict_cuda": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        c_plus = gui_config.load_config(p_plus)
+        assert c_plus.speaker_model == "redimnet2_plus"
+        assert abs(c_plus.speaker_ambiguity_margin - 0.04) < 1e-6
+        assert abs(c_plus.speaker_enroll_min_quality - 0.60) < 1e-6
+        assert c_plus.speaker_asnorm_enabled is True and c_plus.speaker_strict_cuda is True
+
+        p_bad = Path(td) / "cfg_bad_sp.json"
+        p_bad.write_text(
+            json.dumps(
+                {
+                    "speaker_model": "unknown_arch",
+                    "speaker_ambiguity_margin": 9.9,
+                    "speaker_enroll_min_quality": True,
+                    "speaker_asnorm_enabled": "bad",
+                }
+            ),
+            encoding="utf-8",
+        )
+        c_bad = gui_config.load_config(p_bad)
+        assert c_bad.speaker_model == "redimnet2_b6"
+        assert abs(c_bad.speaker_ambiguity_margin - 0.25) < 1e-6
+        assert abs(c_bad.speaker_enroll_min_quality - 0.52) < 1e-6
+        assert c_bad.speaker_asnorm_enabled is False
+
+    if importlib.util.find_spec("numpy") is None:
+        return
+
+    import numpy as np
+    import speaker_id as sp
+
+    # 2. Model tag & token disambiguation between ReDimNet2-B6 and ReDimNet2+
+    assert sp.SpeakerDiarizer.short_model_tag("ReDimNet2B6.onnx") == "ReDimNet2-B6"
+    assert sp.SpeakerDiarizer.short_model_tag("redimnet2_plus_fp32.onnx") == "ReDimNet2+"
+    assert sp.SpeakerDiarizer.expected_model_token("redimnet2_b6") == "redimnet2b6"
+    assert sp.SpeakerDiarizer.expected_model_token("redimnet2_plus") == "redimnet2_plus"
+    v_b6 = sp.canonical_speaker_model_version("ReDimNet2B6.onnx", 192)
+    v_plus = sp.canonical_speaker_model_version("redimnet2_plus_fp32.onnx", 192)
+    assert v_b6 != v_plus, "192-D B6 and ReDimNet2+ must have distinct canonical version tags"
+
+    # 3. Preprocessing parity: rejects silence/NaN, strips DC + <80 Hz boom, normalizes quiet RMS
+    silent_x, silent_q = sp.preprocess_speaker_waveform(np.zeros(16000, dtype=np.float32))
+    assert silent_x.size == 0 and silent_q == 0.0
+    t_arr = np.arange(32000, dtype=np.float32) / 16000.0
+    quiet_boom = (0.25 + 0.08 * np.sin(2 * np.pi * 60.0 * t_arr) + 0.012 * np.sin(2 * np.pi * 440.0 * t_arr)).astype(np.float32)
+    norm_x, snr_q = sp.preprocess_speaker_waveform(quiet_boom)
+    assert norm_x.size == 32000 and 0.20 <= snr_q <= 1.0
+    assert abs(float(np.mean(norm_x))) < 0.01
+    assert 0.04 <= float(np.sqrt(np.mean(norm_x * norm_x))) <= 0.12
+
+    # 4. Version-isolated, lossless multi-model voiceprints.json banking (B6 <-> ReDimNet2+ rollback)
+    with tempfile.TemporaryDirectory() as td:
+        vp_path = Path(td) / "voiceprints.json"
+        vec_b6 = np.zeros(192, dtype=np.float32)
+        vec_b6[0] = 1.0
+        vec_plus = np.zeros(192, dtype=np.float32)
+        vec_plus[1] = 1.0
+
+        d_b6 = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False, voiceprints_path=vp_path)
+        d_b6.active_model_name = "ReDimNet2B6.onnx"
+        d_b6.active_model_version = v_b6
+        d_b6.emb_dim = 192
+        d_b6._profiles = [sp.SpeakerProfile("Speaker 1", exemplars=[vec_b6], qualities=[0.91], saved=False)]
+        d_b6.rename("Speaker 1", "Alice")
+        assert d_b6.save_voiceprint("Speaker 1") == "Alice"
+
+        # Switching to ReDimNet2+ (also 192-D!) MUST NOT load B6 vectors and MUST report inactive badge
+        d_plus = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False, voiceprints_path=vp_path)
+        d_plus.active_model_name = "redimnet2_plus_fp32.onnx"
+        d_plus.active_model_version = v_plus
+        d_plus.emb_dim = 192
+        assert d_plus.load_saved_voiceprints() == 0, "192-D B6 vectors must never load into ReDimNet2+"
+        meta_before = d_plus.list_saved_voiceprints_detail()
+        assert len(meta_before) == 1 and meta_before[0]["name"] == "Alice" and meta_before[0]["active_for_model"] is False
+
+        # Saving Alice under ReDimNet2+ MUST preserve Alice's B6 bank inside variants for instant rollback
+        d_plus._profiles = [sp.SpeakerProfile("Speaker 1", exemplars=[vec_plus], qualities=[0.88], saved=False)]
+        d_plus.rename("Speaker 1", "Alice")
+        assert d_plus.save_voiceprint("Speaker 1") == "Alice"
+        meta_after = d_plus.list_saved_voiceprints_detail()
+        assert meta_after[0]["active_for_model"] is True
+        assert set(meta_after[0]["stored_model_tags"]) == {"ReDimNet2-B6", "ReDimNet2+"}
+
+        # Rollback to ReDimNet2-B6 restores exact vec_b6 ([1, 0, ...]), never vec_plus ([0, 1, ...])
+        d_rollback = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False, voiceprints_path=vp_path)
+        d_rollback.active_model_name = "ReDimNet2B6.onnx"
+        d_rollback.active_model_version = v_b6
+        d_rollback.emb_dim = 192
+        assert d_rollback.load_saved_voiceprints() == 1
+        assert float(np.dot(d_rollback._profiles[0].exemplars[0], vec_b6)) > 0.999
+        assert abs(float(np.dot(d_rollback._profiles[0].exemplars[0], vec_plus))) < 1e-6
+        assert b"\r\n" not in vp_path.read_bytes() and not vp_path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    # 5. Top-1 vs Top-2 ambiguity margin rejection & quality-gated centroid poisoning prevention
+    d_amb = sp.SpeakerDiarizer(
+        threshold=0.52,
+        max_speakers=6,
+        use_vad=False,
+        ambiguity_margin=0.05,
+        enroll_min_quality=0.60,
+    )
+    e1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    e2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    e3 = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    d_amb._profiles = [
+        sp.SpeakerProfile("Speaker 1", exemplars=[e1], qualities=[0.9], centroid=e1.copy(), seen_in_session=True),
+        sp.SpeakerProfile("Speaker 2", exemplars=[e2], qualities=[0.9], centroid=e2.copy(), seen_in_session=True),
+        sp.SpeakerProfile("Speaker 3", exemplars=[e3], qualities=[0.9], centroid=e3.copy(), seen_in_session=True),
+    ]
+    d_amb._active_id = "Speaker 3"
+    # Query sits nearly equidistant between Speaker 1 (cos ~ 0.714) and Speaker 2 (cos ~ 0.700), margin 0.014 < 0.05
+    q_amb = np.array([0.714, 0.700, 0.0, 0.0], dtype=np.float32)
+    q_amb /= float(np.linalg.norm(q_amb))
+    telem_amb: dict = {}
+    sp_out, _ = d_amb._assign(q_amb, post_pause=True, quality=0.90, telemetry_out=telem_amb)
+    assert sp_out == "Speaker 3" and telem_amb["decision"] == "ambiguous_hold", f"Expected ambiguous_hold, got {telem_amb}"
+    assert len(d_amb._profiles[0].exemplars) == 1, "Ambiguous frame must never add exemplars"
+
+    # Low-quality frame (quality=0.35 < enroll_min_quality=0.60) on active speaker matches but does NOT poison exemplars
+    d_amb._active_id = "Speaker 1"
+    q_noisy = np.array([0.85, 0.526, 0.0, 0.0], dtype=np.float32)
+    q_noisy /= float(np.linalg.norm(q_noisy))
+    d_amb._assign(q_noisy, post_pause=False, quality=0.35)
+    assert len(d_amb._profiles[0].exemplars) == 1, "Low-SNR frame must not contaminate profile exemplars"
+
+    # 6. Batched GPU/ONNX extraction path (_supports_batch=True issues 1 batched sess.run call)
+    class _FakeBatchSess:
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+
+        def run(self, out_names, feeds):
+            arr = feeds["waveform"]
+            self.batch_sizes.append(int(arr.shape[0]))
+            out = np.ones((arr.shape[0], 192), dtype=np.float32)
+            for b in range(arr.shape[0]):
+                out[b, b % 192] = 5.0
+            return [out]
+
+    d_bat = sp.SpeakerDiarizer(threshold=0.52, max_speakers=4, use_vad=False)
+    fake_s = _FakeBatchSess()
+    d_bat._sess = fake_s
+    d_bat._input_mode = "waveform_96k"
+    d_bat._supports_batch = True
+    d_bat._in_name = "waveform"
+    d_bat._out_name = "embeddings"
+    w_tone = (0.08 * np.sin(2 * np.pi * 300.0 * (np.arange(24000, dtype=np.float32) / 16000.0))).astype(np.float32)
+    res_b = d_bat.extract_embeddings_batch([w_tone, w_tone * 0.9, w_tone * 1.1])
+    assert len(res_b) == 3 and fake_s.batch_sizes == [3], f"Expected single batch=3 run, got {fake_s.batch_sizes}"
 
 
 def stage_5_audit_stamps() -> None:

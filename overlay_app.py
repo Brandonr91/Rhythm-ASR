@@ -729,6 +729,10 @@ class CaptureWorker(QObject):
                 model_choice=self.cfg.speaker_model,
                 provider=self.cfg.provider,
                 use_vad=self.cfg.speaker_use_vad,
+                ambiguity_margin=self.cfg.speaker_ambiguity_margin,
+                enroll_min_quality=self.cfg.speaker_enroll_min_quality,
+                asnorm_enabled=self.cfg.speaker_asnorm_enabled,
+                strict_cuda=self.cfg.speaker_strict_cuda,
             )
             self.diarizer.load()
             return True
@@ -1777,6 +1781,7 @@ class QtBridgeAdapter(QObject):
                 "config": asdict(c.cfg),
                 "speakers": sp_list,
                 "saved_voiceprints": c.diarizer.list_saved_voiceprints(),
+                "saved_voiceprints_meta": c.diarizer.list_saved_voiceprints_detail(),
                 "devices": devices,
                 "transcript_count": c.transcript.record_count,
                 "transcript_tail": c.transcript.tail_entries(100),
@@ -1823,7 +1828,15 @@ class QtBridgeAdapter(QObject):
                     need_live_params = True
                 elif k == "ui_theme":
                     need_theme = True
-                elif k in ("speaker_threshold", "speaker_max_count", "speaker_use_vad"):
+                elif k in (
+                    "speaker_threshold",
+                    "speaker_max_count",
+                    "speaker_use_vad",
+                    "speaker_ambiguity_margin",
+                    "speaker_enroll_min_quality",
+                    "speaker_asnorm_enabled",
+                    "speaker_strict_cuda",
+                ):
                     need_speaker_cfg = True
 
             if need_theme:
@@ -1835,6 +1848,10 @@ class QtBridgeAdapter(QObject):
                     model_choice=cfg.speaker_model,
                     provider=cfg.provider,
                     use_vad=cfg.speaker_use_vad,
+                    ambiguity_margin=cfg.speaker_ambiguity_margin,
+                    enroll_min_quality=cfg.speaker_enroll_min_quality,
+                    asnorm_enabled=cfg.speaker_asnorm_enabled,
+                    strict_cuda=cfg.speaker_strict_cuda,
                 )
             if need_switch:
                 c.switch_models(reason="web bridge config patch", notify_bridge=False)
@@ -1997,6 +2014,10 @@ class OverlayApp(QObject):
             model_choice=self.cfg.speaker_model,
             provider=self.cfg.provider,
             use_vad=self.cfg.speaker_use_vad,
+            ambiguity_margin=self.cfg.speaker_ambiguity_margin,
+            enroll_min_quality=self.cfg.speaker_enroll_min_quality,
+            asnorm_enabled=self.cfg.speaker_asnorm_enabled,
+            strict_cuda=self.cfg.speaker_strict_cuda,
             on_utterance_speaker=lambda idx, sp, gen: self.speaker_polished.emit(idx, sp, gen),
             on_speaker_merged=self.speaker_merged.emit,
         )
@@ -2223,6 +2244,7 @@ class OverlayApp(QObject):
             {
                 "speakers": self._serialize_speakers(),
                 "saved_voiceprints": self.diarizer.list_saved_voiceprints(),
+                "saved_voiceprints_meta": self.diarizer.list_saved_voiceprints_detail(),
             },
         )
 
@@ -3020,6 +3042,10 @@ class OverlayApp(QObject):
             model_choice=cfg.speaker_model,
             provider=cfg.provider,
             use_vad=cfg.speaker_use_vad,
+            ambiguity_margin=cfg.speaker_ambiguity_margin,
+            enroll_min_quality=cfg.speaker_enroll_min_quality,
+            asnorm_enabled=cfg.speaker_asnorm_enabled,
+            strict_cuda=cfg.speaker_strict_cuda,
         )
 
         # Unload primary streaming ASR engine if provider changed

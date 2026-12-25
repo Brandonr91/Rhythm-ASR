@@ -87,9 +87,13 @@ export interface OverlayConfig {
   speaker_show_on_overlay: boolean;
   speaker_colors_enabled: boolean;
   speaker_threshold: number;
+  speaker_ambiguity_margin: number;
+  speaker_enroll_min_quality: number;
   speaker_max_count: number;
   speaker_model: string;
   speaker_use_vad: boolean;
+  speaker_asnorm_enabled: boolean;
+  speaker_strict_cuda: boolean;
   model_preset: string;
   step_chunks: number;
   right_frames: number;
@@ -162,6 +166,14 @@ export interface AnalysisModuleMeta {
   requires_llm: boolean;
 }
 
+export interface SavedVoiceprintMeta {
+  name: string;
+  active_for_model: boolean;
+  active_model_tag: string;
+  stored_model_tags: string[];
+  exemplar_count: number;
+}
+
 export interface StateSnapshot {
   api_version?: number;
   engine_version?: string;
@@ -172,6 +184,7 @@ export interface StateSnapshot {
   config: OverlayConfig;
   speakers: SpeakerInfo[];
   saved_voiceprints: string[];
+  saved_voiceprints_meta?: SavedVoiceprintMeta[];
   devices: string[];
   transcript_count: number;
   transcript_tail: string[];

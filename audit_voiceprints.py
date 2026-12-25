@@ -30,7 +30,13 @@ from pathlib import Path
 
 import numpy as np
 
-from speaker_id import ROOT_DIR, VOICEPRINTS_FILE, SpeakerDiarizer, SpeakerProfile
+from speaker_id import (
+    ROOT_DIR,
+    VOICEPRINTS_FILE,
+    SpeakerDiarizer,
+    SpeakerProfile,
+    canonical_speaker_model_version,
+)
 
 MAX_EXEMPLARS = SpeakerDiarizer.MAX_EXEMPLARS
 
@@ -44,7 +50,7 @@ def _normalize(vec: np.ndarray) -> np.ndarray:
 def _load_voiceprints(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"Voiceprints file not found: {path}")
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return raw
@@ -52,18 +58,27 @@ def _load_voiceprints(path: Path) -> dict:
 
 def _write_compact(path: Path, data: dict) -> None:
     """Write compact UTF-8/LF JSON matching SpeakerDiarizer._write_voiceprints_json()."""
+    def _round_entry(obj: dict) -> dict:
+        out_e = dict(obj)
+        if isinstance(out_e.get("exemplars"), list):
+            out_e["exemplars"] = [
+                [round(float(x), 6) for x in vec] if isinstance(vec, list) else vec
+                for vec in out_e["exemplars"]
+            ]
+        if isinstance(out_e.get("qualities"), list):
+            out_e["qualities"] = [round(float(q), 4) for q in out_e["qualities"]]
+        if isinstance(out_e.get("variants"), dict):
+            out_e["variants"] = {
+                str(mk): (_round_entry(mv) if isinstance(mv, dict) else mv)
+                for mk, mv in out_e["variants"].items()
+            }
+        return out_e
+
     parts: list[str] = ["{"]
     items = list(data.items())
     for idx, (k, entry) in enumerate(items):
         comma = "," if idx < len(items) - 1 else ""
-        if isinstance(entry, dict) and isinstance(entry.get("exemplars"), list):
-            rounded = [
-                [round(float(x), 6) for x in vec] if isinstance(vec, list) else vec
-                for vec in entry["exemplars"]
-            ]
-            compact_entry = {**entry, "exemplars": rounded}
-        else:
-            compact_entry = entry
+        compact_entry = _round_entry(entry) if isinstance(entry, dict) else entry
         val_json = json.dumps(compact_entry, separators=(",", ":"))
         parts.append(f"  {json.dumps(k)}: {val_json}{comma}")
     parts.append("}")
@@ -166,11 +181,27 @@ def _merge_entry(data: dict, profiles: dict[str, tuple[str, int, SpeakerProfile]
     for ex in ps.exemplars:
         if pt.absorb_manual_exemplar(ex, max_exemplars=MAX_EXEMPLARS, quality=1.0):
             absorbed += 1
-    data[tgt_name] = {
-        "model": mt,
-        "dim": dt,
-        "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
-    }
+    prev_tgt = data.get(tgt_name)
+    merged_entry = dict(prev_tgt) if isinstance(prev_tgt, dict) else {}
+    merged_entry.update(
+        {
+            "model": mt,
+            "model_version": canonical_speaker_model_version(mt, dt),
+            "dim": dt,
+            "qualities": [round(float(q), 4) for q in pt.qualities[:MAX_EXEMPLARS]],
+            "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
+        }
+    )
+    if isinstance(merged_entry.get("variants"), dict) and mt in merged_entry["variants"]:
+        merged_entry["variants"] = dict(merged_entry["variants"])
+        merged_entry["variants"][mt] = {
+            "model": mt,
+            "model_version": canonical_speaker_model_version(mt, dt),
+            "dim": dt,
+            "qualities": [round(float(q), 4) for q in pt.qualities[:MAX_EXEMPLARS]],
+            "exemplars": [[round(float(x), 6) for x in ex] for ex in pt.exemplars[:MAX_EXEMPLARS]],
+        }
+    data[tgt_name] = merged_entry
     data.pop(src_name, None)
     profiles.pop(src_name, None)
     return absorbed

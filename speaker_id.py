@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -29,13 +30,39 @@ logger = logging.getLogger("parakeet_speaker")
 SAMPLE_RATE = 16000
 ROOT_DIR = Path(__file__).resolve().parent
 REDIMNET2_B6_MODEL = ROOT_DIR / "models" / "speaker" / "ReDimNet2B6.onnx"
-REDIMNET2_B6_WIN = 96000  # 6.0 s fixed waveform input contract for ReDimNet2B6.onnx
+REDIMNET2_B6_WIN = 96000  # 6.0 s fixed waveform input contract for ReDimNet2B6 / ReDimNet2+
+REDIMNET2_PLUS_MODEL = ROOT_DIR / "models" / "speaker" / "redimnet2_plus_fp32.onnx"
 RESNET293_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_resnet293_LM.onnx"
 CAMPPLUS_MODEL = ROOT_DIR / "models" / "speaker" / "wespeaker_en_voxceleb_CAM++_LM.onnx"
 DEFAULT_SPEAKER_MODEL = REDIMNET2_B6_MODEL
 DEFAULT_VAD_MODEL = ROOT_DIR / "models" / "vad" / "silero_vad.onnx"
 DEFAULT_SEG_MODEL = ROOT_DIR / "models" / "speaker" / "pyannote-segmentation-3.0" / "model.onnx"
+COHORTS_DIR = ROOT_DIR / "models" / "speaker" / "cohorts"
 VOICEPRINTS_FILE = ROOT_DIR / "voiceprints.json"
+
+SPEAKER_MODEL_VERSIONS: dict[str, str] = {
+    "ReDimNet2B6.onnx": "redimnet2_b6:v1:192d",
+    "redimnet2_plus_fp32.onnx": "redimnet2_plus:lmft_v1:192d",
+    "wespeaker_en_voxceleb_resnet293_LM.onnx": "resnet293_lm:v1:256d",
+    "wespeaker_en_voxceleb_CAM++_LM.onnx": "campplus_lm:v1:512d",
+}
+
+
+def canonical_speaker_model_version(model_filename: str, dim: int) -> str:
+    """Return explicit version tag for an embedding model so 192-D B6 and ReDimNet2+ never mix."""
+    name = (model_filename or "").strip()
+    if name in SPEAKER_MODEL_VERSIONS:
+        return SPEAKER_MODEL_VERSIONS[name]
+    low = name.lower()
+    if "redimnet2_plus" in low:
+        return f"redimnet2_plus:lmft_v1:{int(dim)}d"
+    if "redimnet2b6" in low:
+        return f"redimnet2_b6:v1:{int(dim)}d"
+    if "resnet293" in low:
+        return f"resnet293_lm:v1:{int(dim)}d"
+    if "cam++" in low or "campplus" in low:
+        return f"campplus_lm:v1:{int(dim)}d"
+    return f"{low or 'unknown'}:v1:{int(dim)}d"
 
 SPEAKER_PALETTE = (
     "#FF8ECAE6",  # Speaker 1: soft sky blue
@@ -107,6 +134,65 @@ def _highpass_boom(x: np.ndarray, sr: int = SAMPLE_RATE, low_hz: float = 55.0, h
         gain[trans] = (0.5 - 0.5 * np.cos(np.pi * phase)).astype(np.float32)
     spec *= gain
     return np.fft.irfft(spec, n=n).astype(np.float32, copy=False)
+
+
+def preprocess_speaker_waveform(
+    pcm_16k: np.ndarray,
+    *,
+    target_rms: float = 0.08,
+    min_rms: float = 0.0025,
+    max_gain: float = 6.0,
+) -> tuple[np.ndarray, float]:
+    """Normalize 16 kHz mono speech before waveform speaker embedding extraction.
+
+    Applies DC-offset removal, <80 Hz room-boom high-pass filtering, silence/clipping/click
+    SNR quality scoring, and bounded RMS gain normalization with soft tanh peak protection.
+    Returns `(normalized_pcm_16k, snr_quality_0_to_1)`.
+    """
+    x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+    if x.size == 0:
+        return np.zeros(0, dtype=np.float32), 0.0
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+
+    # 1. Strip DC bias and <80 Hz desk/room boom
+    y = (x - float(np.mean(x))).astype(np.float32, copy=False)
+    if y.size >= 512:
+        y = _highpass_boom(y)
+
+    rms = float(np.sqrt(np.mean(y * y)))
+    if not math.isfinite(rms) or rms < (min_rms * 0.5):
+        return np.zeros(0, dtype=np.float32), 0.0
+
+    # 2. Estimate signal quality (voiced frame ratio, clipping penalty, click crest penalty)
+    abs_y = np.abs(y)
+    peak = float(np.max(abs_y))
+    clip_ratio = float(np.mean(abs_y >= 0.985))
+    frame_len = 320  # 20 ms at 16 kHz
+    n_frames = y.size // frame_len
+    if n_frames >= 3:
+        framed = y[: n_frames * frame_len].reshape(n_frames, frame_len)
+        f_rms = np.sqrt(np.mean(framed * framed, axis=1))
+        noise_floor = float(np.percentile(f_rms, 15))
+        voiced_ratio = float(np.mean(f_rms >= max(min_rms, rms * 0.35)))
+        snr_db = 20.0 * math.log10(max(rms, 1e-6) / max(noise_floor, 1e-5))
+        snr_factor = min(1.0, max(0.35, (snr_db + 3.0) / 18.0))
+    else:
+        voiced_ratio = 1.0 if rms >= min_rms else 0.5
+        snr_factor = 0.75
+
+    crest = peak / max(rms, 1e-6)
+    clip_penalty = max(0.35, 1.0 - 4.0 * clip_ratio) if clip_ratio > 0.01 else 1.0
+    click_penalty = 0.65 if crest > 16.0 else 1.0
+    voiced_factor = min(1.0, max(0.40, voiced_ratio / 0.55))
+    snr_q = float(max(0.20, min(1.0, snr_factor * voiced_factor * clip_penalty * click_penalty)))
+
+    # 3. Smooth RMS loudness normalization for codec / quiet-mic invariance (crucial for ReDimNet2+)
+    gain = max(0.5, min(float(max_gain), float(target_rms) / max(rms, 1e-6)))
+    scaled = (y * gain).astype(np.float32, copy=False)
+    if float(np.max(np.abs(scaled))) > 0.95:
+        scaled = np.tanh(scaled).astype(np.float32, copy=False)
+    return scaled, snr_q
 
 
 def kaldi_fbank_80(pcm_16k: np.ndarray) -> np.ndarray:
@@ -566,6 +652,11 @@ class SpeakerDiarizer:
         provider: str = "cuda",
         use_vad: bool = True,
         use_segmentation: bool = True,
+        ambiguity_margin: float = 0.035,
+        enroll_min_quality: float = 0.52,
+        asnorm_enabled: bool = False,
+        asnorm_top_k: int = 30,
+        strict_cuda: bool = True,
         voiceprints_path: Path = VOICEPRINTS_FILE,
         on_utterance_speaker: Callable[[int, str], None] | None = None,
         on_speaker_merged: Callable[[str, str], None] | None = None,
@@ -574,6 +665,11 @@ class SpeakerDiarizer:
         self.requested_provider = provider
         self.use_vad = bool(use_vad)
         self.use_segmentation = bool(use_segmentation)
+        self.ambiguity_margin = max(0.0, min(0.25, float(ambiguity_margin)))
+        self.enroll_min_quality = max(0.20, min(0.95, float(enroll_min_quality)))
+        self.asnorm_enabled = bool(asnorm_enabled)
+        self.asnorm_top_k = max(5, int(asnorm_top_k))
+        self.strict_cuda = bool(strict_cuda)
         self.voiceprints_path = Path(voiceprints_path)
         self.model_path = Path(model_path) if model_path is not None else self._resolve_model_path(model_choice)
         self.threshold = float(threshold)
@@ -585,8 +681,11 @@ class SpeakerDiarizer:
         self._sess = None
         self.active_provider = ""
         self.active_model_name = ""
+        self.active_model_version = ""
         self.emb_dim = 0
         self._input_mode = "fbank_80"
+        self._supports_batch = False
+        self._cohort_mat: np.ndarray | None = None
         self._profiles_model = ""
         self._in_name = "feats"
         self._out_name = "embs"
@@ -632,6 +731,8 @@ class SpeakerDiarizer:
     @staticmethod
     def short_model_tag(model_name_or_choice: str) -> str:
         low = (model_name_or_choice or "").lower()
+        if "redimnet2_plus" in low or "redimnet2+" in low:
+            return "ReDimNet2+"
         if "redimnet2" in low:
             return "ReDimNet2-B6"
         if "resnet293" in low:
@@ -641,6 +742,8 @@ class SpeakerDiarizer:
     @staticmethod
     def expected_model_token(choice: str) -> str:
         c = (choice or "").strip().lower()
+        if c == "redimnet2_plus":
+            return "redimnet2_plus"
         if c == "redimnet2_b6":
             return "redimnet2b6"
         if c == "resnet293":
@@ -650,16 +753,18 @@ class SpeakerDiarizer:
     @staticmethod
     def _resolve_model_path(choice: str) -> Path:
         c = (choice or "").strip().lower()
+        if c == "redimnet2_plus" and REDIMNET2_PLUS_MODEL.is_file():
+            return REDIMNET2_PLUS_MODEL
         if c == "redimnet2_b6" and REDIMNET2_B6_MODEL.is_file():
             return REDIMNET2_B6_MODEL
         if c == "resnet293" and RESNET293_MODEL.is_file():
             return RESNET293_MODEL
         if c == "campplus" and CAMPPLUS_MODEL.is_file():
             return CAMPPLUS_MODEL
-        for fallback in (REDIMNET2_B6_MODEL, RESNET293_MODEL, CAMPPLUS_MODEL):
+        for fallback in (REDIMNET2_B6_MODEL, REDIMNET2_PLUS_MODEL, RESNET293_MODEL, CAMPPLUS_MODEL):
             if fallback.is_file():
                 return fallback
-        return REDIMNET2_B6_MODEL
+        return REDIMNET2_PLUS_MODEL if c == "redimnet2_plus" else REDIMNET2_B6_MODEL
 
     def is_available(self) -> bool:
         return self._resolve_model_path(self.model_choice).is_file() or self.model_path.is_file()
@@ -703,7 +808,7 @@ class SpeakerDiarizer:
             )
 
         name_low = target_path.name.lower()
-        is_redimnet = "redimnet2b6" in name_low
+        is_redimnet = ("redimnet2b6" in name_low) or ("redimnet2_plus" in name_low)
         want_gpu = (self.requested_provider == "cuda") and (is_redimnet or ("resnet293" in name_low))
         want_ep = "CUDAExecutionProvider" if want_gpu else "CPUExecutionProvider"
 
@@ -713,6 +818,7 @@ class SpeakerDiarizer:
             and self.active_provider == want_ep
         ):
             self._ensure_aux_models()
+            self._refresh_asnorm_cohort_locked()
             return 0.0
 
         configure_cuda_dlls()
@@ -735,6 +841,11 @@ class SpeakerDiarizer:
         sess = ort.InferenceSession(str(target_path), opts, providers=providers)
         active_prov = sess.get_providers()[0]
         if want_gpu and active_prov != "CUDAExecutionProvider":
+            if self.strict_cuda:
+                raise RuntimeError(
+                    f"Speaker model {target_path.name} failed to attach to CUDA "
+                    f"(fell back to {active_prov}); silent CPU fallback blocked."
+                )
             logger.warning(
                 "Speaker model %s fell back from CUDA to %s",
                 target_path.name,
@@ -744,8 +855,10 @@ class SpeakerDiarizer:
         in_name = inp_meta.name
         out_name = sess.get_outputs()[0].name
         is_waveform_96k = is_redimnet or (
-            len(inp_meta.shape) == 2 and inp_meta.shape[-1] == REDIMNET2_B6_WIN
+            len(inp_meta.shape) == 2
+            and (inp_meta.shape[-1] == REDIMNET2_B6_WIN or not isinstance(inp_meta.shape[-1], int))
         )
+        supports_batch = not (len(inp_meta.shape) >= 1 and inp_meta.shape[0] == 1)
         input_mode = "waveform_96k" if is_waveform_96k else "fbank_80"
 
         if is_waveform_96k:
@@ -754,6 +867,7 @@ class SpeakerDiarizer:
             dummy = np.zeros((1, 100, 80), dtype=np.float32)
         out = sess.run([out_name], {in_name: dummy})[0]
         emb_dim = int(out.shape[-1])
+        model_ver = canonical_speaker_model_version(target_path.name, emb_dim)
 
         seg_ok = False
         if self.use_segmentation and self.use_vad and self.segmenter.is_available():
@@ -774,22 +888,25 @@ class SpeakerDiarizer:
             self._sess = sess
             self.active_provider = active_prov
             self.active_model_name = target_path.name
+            self.active_model_version = model_ver
             self._in_name = in_name
             self._out_name = out_name
             self._input_mode = input_mode
+            self._supports_batch = supports_batch
             self.emb_dim = emb_dim
             self._seg_ready = seg_ok
 
-        # Reset active session profiles if switching to a different embedding architecture/dimension
+        # Reset active session profiles if switching to a different embedding architecture/version
         with self._lock:
-            if self._profiles and self._profiles_model != target_path.name:
+            if self._profiles and self._profiles_model != model_ver:
                 self._profiles.clear()
                 self._custom_names.clear()
                 self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
                 self._pending_hits = 0
-            self._profiles_model = target_path.name
+            self._profiles_model = model_ver
+            self._refresh_asnorm_cohort_locked()
 
         with self._vad_lock:
             with self._lock:
@@ -875,12 +992,12 @@ class SpeakerDiarizer:
                 return self.current_speaker_id
 
         dur_s = float(eval_pcm.size) / float(SAMPLE_RATE)
-        quality = min(1.0, (dur_s / 3.0) * max(0.0, 1.0 - ov_ratio))
         t_inf = time.perf_counter()
-        emb = self.extract_embedding(eval_pcm)
+        emb, snr_q = self.extract_embedding_with_quality(eval_pcm)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
         if emb is None:
             return self.current_speaker_id
+        quality = min(1.0, (dur_s / 3.0) * max(0.0, 1.0 - ov_ratio) * snr_q)
         telem: dict | None = {} if self.on_telemetry is not None else None
         sp_id, merges = self._assign(
             emb,
@@ -895,6 +1012,7 @@ class SpeakerDiarizer:
             telem["source"] = "live"
             telem["speech_s"] = round(dur_s, 2)
             telem["ov_ratio"] = round(ov_ratio, 3)
+            telem["quality"] = round(quality, 3)
             telem["infer_ms"] = round(infer_ms, 2)
             try:
                 self.on_telemetry("speaker_eval", telem)
@@ -967,6 +1085,9 @@ class SpeakerDiarizer:
                     self._sess = None
                     self.active_provider = ""
                     self.active_model_name = ""
+                    self.active_model_version = ""
+                    self._supports_batch = False
+                    self._cohort_mat = None
                     self.vad._sess = None
                     self._vad_ready = False
                     self.segmenter.unload()
@@ -986,6 +1107,10 @@ class SpeakerDiarizer:
         provider: str | None = None,
         use_vad: bool | None = None,
         use_segmentation: bool | None = None,
+        ambiguity_margin: float | None = None,
+        enroll_min_quality: float | None = None,
+        asnorm_enabled: bool | None = None,
+        strict_cuda: bool | None = None,
     ) -> None:
         with self._lock:
             self.threshold = float(threshold)
@@ -998,8 +1123,81 @@ class SpeakerDiarizer:
                 self.use_vad = bool(use_vad)
             if use_segmentation is not None:
                 self.use_segmentation = bool(use_segmentation)
+            if ambiguity_margin is not None:
+                self.ambiguity_margin = max(0.0, min(0.25, float(ambiguity_margin)))
+            if enroll_min_quality is not None:
+                self.enroll_min_quality = max(0.20, min(0.95, float(enroll_min_quality)))
+            if asnorm_enabled is not None:
+                self.asnorm_enabled = bool(asnorm_enabled)
+                self._refresh_asnorm_cohort_locked()
+            if strict_cuda is not None:
+                self.strict_cuda = bool(strict_cuda)
         if self.is_loaded and (use_vad or use_segmentation):
             self._ensure_aux_models()
+
+    def _refresh_asnorm_cohort_locked(self) -> None:
+        """Load optional L2-normalized AS-Norm imposter cohort matching active_model_name."""
+        if not self.asnorm_enabled or not self.active_model_name or self.emb_dim <= 0:
+            self._cohort_mat = None
+            return
+        low = self.active_model_name.lower()
+        if "redimnet2_plus" in low:
+            kind = "redimnet2_plus"
+        elif "redimnet2b6" in low:
+            kind = "redimnet2_b6"
+        elif "resnet293" in low:
+            kind = "resnet293"
+        else:
+            self._cohort_mat = None
+            return
+        search_dirs = [COHORTS_DIR]
+        env_dir = os.environ.get("RHYTHM_ASR_COHORT_DIR", "").strip()
+        if env_dir:
+            search_dirs.append(Path(env_dir))
+        for d in search_dirs:
+            cand = d / f"asnorm_cohort_{kind}.npz"
+            if not cand.is_file():
+                continue
+            try:
+                with np.load(str(cand), allow_pickle=False) as npz:
+                    mat = np.asarray(npz["speaker_centroids"], dtype=np.float32)
+                    if mat.ndim == 2 and mat.shape[1] == self.emb_dim and mat.shape[0] >= 5:
+                        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                        mat = np.divide(mat, np.maximum(norms, 1e-8)).astype(np.float32, copy=False)
+                        self._cohort_mat = mat
+                        return
+            except Exception as exc:
+                logger.debug("Could not load AS-Norm cohort %s: %s", cand, exc)
+        self._cohort_mat = None
+
+    def _asnorm_stats_locked(self, vec: np.ndarray) -> tuple[float, float] | None:
+        cohort = self._cohort_mat
+        if cohort is None or not self.asnorm_enabled:
+            return None
+        sims = cohort @ vec
+        k = min(max(5, self.asnorm_top_k), sims.size)
+        top = np.partition(sims, sims.size - k)[-k:] if k < sims.size else sims
+        mu = float(np.mean(top))
+        sd = max(float(np.std(top)), 1e-4)
+        return mu, sd
+
+    def _score_profile_locked(
+        self,
+        prof: SpeakerProfile,
+        emb: np.ndarray,
+        emb_stats: tuple[float, float] | None,
+    ) -> float:
+        raw_sim = prof.similarity(emb)
+        if emb_stats is None or prof.centroid is None or self._cohort_mat is None:
+            return raw_sim
+        p_stats = self._asnorm_stats_locked(prof.centroid)
+        if p_stats is None:
+            return raw_sim
+        mu_e, sd_e = emb_stats
+        mu_p, sd_p = p_stats
+        z = 0.5 * ((raw_sim - mu_e) / sd_e + (raw_sim - mu_p) / sd_p)
+        # Affine calibration mapping z=2.85 (cross-channel EER boundary) -> 0.48 and z=3.15 -> 0.52
+        return float(max(-1.0, min(1.0, 0.48 + 0.13 * (z - 2.85))))
 
     def reset(self, keep_saved: bool = True) -> None:
         with self._eval_lock:
@@ -1028,18 +1226,27 @@ class SpeakerDiarizer:
 
     def _write_voiceprints_json(self, data: dict) -> None:
         """Write compact UTF-8/LF JSON (~4x smaller than indented float-per-line JSON)."""
+        def _round_entry(obj: dict) -> dict:
+            out_e = dict(obj)
+            if isinstance(out_e.get("exemplars"), list):
+                out_e["exemplars"] = [
+                    [round(float(x), 6) for x in vec] if isinstance(vec, list) else vec
+                    for vec in out_e["exemplars"]
+                ]
+            if isinstance(out_e.get("qualities"), list):
+                out_e["qualities"] = [round(float(q), 4) for q in out_e["qualities"]]
+            if isinstance(out_e.get("variants"), dict):
+                out_e["variants"] = {
+                    str(mk): (_round_entry(mv) if isinstance(mv, dict) else mv)
+                    for mk, mv in out_e["variants"].items()
+                }
+            return out_e
+
         parts: list[str] = ["{"]
         items = list(data.items())
         for idx, (k, entry) in enumerate(items):
             comma = "," if idx < len(items) - 1 else ""
-            if isinstance(entry, dict) and isinstance(entry.get("exemplars"), list):
-                rounded = [
-                    [round(float(x), 6) for x in vec] if isinstance(vec, list) else vec
-                    for vec in entry["exemplars"]
-                ]
-                compact_entry = {**entry, "exemplars": rounded}
-            else:
-                compact_entry = entry
+            compact_entry = _round_entry(entry) if isinstance(entry, dict) else entry
             val_json = json.dumps(compact_entry, separators=(",", ":"))
             parts.append(f"  {json.dumps(k)}: {val_json}{comma}")
         parts.append("}")
@@ -1057,6 +1264,29 @@ class SpeakerDiarizer:
                 pass
             raise
 
+    @staticmethod
+    def _select_voiceprint_variant(
+        entry: dict,
+        want_model: str,
+        want_version: str,
+        want_dim: int,
+    ) -> dict | None:
+        """Select strictly version-compatible vector bank so B6 and ReDimNet2+ 192-D vectors never mix."""
+        candidates: list[dict] = []
+        variants = entry.get("variants")
+        if isinstance(variants, dict) and isinstance(variants.get(want_model), dict):
+            candidates.append(variants[want_model])
+        candidates.append(entry)
+        for cand in candidates:
+            if cand.get("model") != want_model or int(cand.get("dim", 0)) != want_dim:
+                continue
+            c_ver = str(cand.get("model_version") or "").strip()
+            if c_ver and want_version and c_ver != want_version:
+                continue
+            if isinstance(cand.get("exemplars"), list):
+                return cand
+        return None
+
     # -- persistent saved voiceprints --------------------------------------------------
     def load_saved_voiceprints(self) -> int:
         if not self.voiceprints_path.is_file() or self.emb_dim <= 0:
@@ -1071,6 +1301,7 @@ class SpeakerDiarizer:
         with self._vp_file_lock:
             self._saved_names_cache = sorted(str(k) for k in data.keys())
 
+        want_ver = self.active_model_version or canonical_speaker_model_version(self.active_model_name, self.emb_dim)
         loaded = 0
         with self._lock:
             existing_names = {self._custom_names.get(p.speaker_id, p.speaker_id) for p in self._profiles}
@@ -1078,20 +1309,43 @@ class SpeakerDiarizer:
             for name, entry in data.items():
                 if not isinstance(entry, dict):
                     continue
-                if entry.get("model") != self.active_model_name or int(entry.get("dim", 0)) != self.emb_dim:
+                matched = self._select_voiceprint_variant(entry, self.active_model_name, want_ver, self.emb_dim)
+                if matched is None:
                     continue
                 clean_name = str(name).strip()
                 if not clean_name or clean_name in existing_names or clean_name in existing_ids:
                     continue
-                vecs = [np.array(v, dtype=np.float32) for v in entry.get("exemplars", []) if len(v) == self.emb_dim]
+                raw_ex = matched.get("exemplars", [])
+                raw_qs = matched.get("qualities", [])
+                vecs: list[np.ndarray] = []
+                qs: list[float] = []
+                for idx_v, v in enumerate(raw_ex):
+                    if not isinstance(v, list) or len(v) != self.emb_dim:
+                        continue
+                    arr = np.asarray(v, dtype=np.float32)
+                    if not np.all(np.isfinite(arr)):
+                        continue
+                    norm = float(np.linalg.norm(arr))
+                    if norm <= 1e-8:
+                        continue
+                    vecs.append((arr / norm).astype(np.float32, copy=False))
+                    qv = 1.0
+                    if isinstance(raw_qs, list) and idx_v < len(raw_qs):
+                        try:
+                            qv = max(0.2, min(1.0, float(raw_qs[idx_v])))
+                        except (TypeError, ValueError):
+                            qv = 1.0
+                    qs.append(qv)
+                    if len(vecs) >= self.MAX_EXEMPLARS:
+                        break
                 if not vecs:
                     continue
                 sp_id = clean_name
                 self._profiles.append(
                     SpeakerProfile(
                         sp_id,
-                        exemplars=vecs[: self.MAX_EXEMPLARS],
-                        qualities=[1.0 for _ in vecs[: self.MAX_EXEMPLARS]],
+                        exemplars=vecs,
+                        qualities=qs,
                         saved=True,
                         seen_in_session=False,
                         count=len(vecs),
@@ -1111,7 +1365,12 @@ class SpeakerDiarizer:
             name = self._custom_names.get(speaker_id, speaker_id).strip()
             prof.saved = True
             prof.seen_in_session = True
-            vecs = [[round(float(x), 6) for x in ex] for ex in prof.exemplars[: self.MAX_EXEMPLARS]]
+            kept_pairs = list(zip(prof.exemplars[: self.MAX_EXEMPLARS], prof.qualities[: self.MAX_EXEMPLARS]))
+            vecs = [[round(float(x), 6) for x in ex] for ex, _ in kept_pairs]
+            quals = [round(max(0.2, min(1.0, float(q))), 4) for _, q in kept_pairs]
+            cur_model = self.active_model_name
+            cur_dim = self.emb_dim
+            cur_ver = self.active_model_version or canonical_speaker_model_version(cur_model, cur_dim)
 
         with self._vp_file_lock:
             data: dict = {}
@@ -1136,14 +1395,107 @@ class SpeakerDiarizer:
                     raise RuntimeError(
                         f"Could not read existing voiceprints.json; backed up to {backup.name} to prevent data loss."
                     ) from exc
-            data[name] = {
-                "model": self.active_model_name,
-                "dim": self.emb_dim,
+
+            # Preserve existing variants from other speaker models so B6 <-> ReDimNet2+ rollback is lossless
+            prev_entry = data.get(name)
+            variants: dict[str, dict] = {}
+            if isinstance(prev_entry, dict):
+                prev_vars = prev_entry.get("variants")
+                if isinstance(prev_vars, dict):
+                    for mk, mv in prev_vars.items():
+                        if isinstance(mv, dict) and isinstance(mv.get("exemplars"), list):
+                            variants[str(mk)] = dict(mv)
+                prev_model = str(prev_entry.get("model") or "").strip()
+                prev_dim = int(prev_entry.get("dim", 0) or 0)
+                if (
+                    prev_model
+                    and prev_dim > 0
+                    and isinstance(prev_entry.get("exemplars"), list)
+                    and prev_model not in variants
+                ):
+                    variants[prev_model] = {
+                        "model": prev_model,
+                        "model_version": str(
+                            prev_entry.get("model_version")
+                            or canonical_speaker_model_version(prev_model, prev_dim)
+                        ),
+                        "dim": prev_dim,
+                        "qualities": prev_entry.get("qualities")
+                        if isinstance(prev_entry.get("qualities"), list)
+                        else [1.0 for _ in prev_entry["exemplars"]],
+                        "exemplars": prev_entry["exemplars"],
+                    }
+
+            cur_variant = {
+                "model": cur_model,
+                "model_version": cur_ver,
+                "dim": cur_dim,
+                "qualities": quals,
                 "exemplars": vecs,
             }
+            if cur_model:
+                variants[cur_model] = dict(cur_variant)
+            new_entry = dict(cur_variant)
+            if len(variants) > 1:
+                new_entry["variants"] = variants
+            data[name] = new_entry
             self._write_voiceprints_json(data)
             self._saved_names_cache = sorted(str(k) for k in data.keys())
         return name
+
+    def list_saved_voiceprints_detail(self) -> list[dict]:
+        """Return per-voiceprint model version metadata for SpeakersTab compatibility badges."""
+        cur_model = self.active_model_name or self._resolve_model_path(self.model_choice).name
+        cur_dim = self.emb_dim
+        cur_ver = self.active_model_version or (
+            canonical_speaker_model_version(cur_model, cur_dim) if cur_dim > 0 else ""
+        )
+        with self._vp_file_lock:
+            if not self.voiceprints_path.is_file():
+                self._saved_names_cache = []
+                return []
+            try:
+                raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                return []
+            if not isinstance(raw, dict):
+                return []
+            self._saved_names_cache = sorted(str(k) for k in raw.keys())
+
+        details: list[dict] = []
+        for name in sorted(raw.keys(), key=lambda s: str(s).lower()):
+            entry = raw.get(name)
+            if not isinstance(entry, dict):
+                continue
+            stored_models: list[str] = []
+            top_m = str(entry.get("model") or "").strip()
+            if top_m:
+                stored_models.append(top_m)
+            variants = entry.get("variants")
+            if isinstance(variants, dict):
+                for mk, mv in variants.items():
+                    mks = str(mk).strip()
+                    if mks and isinstance(mv, dict) and mks not in stored_models:
+                        stored_models.append(mks)
+            if cur_dim > 0:
+                matched = self._select_voiceprint_variant(entry, cur_model, cur_ver, cur_dim)
+            else:
+                matched = (
+                    variants.get(cur_model)
+                    if (isinstance(variants, dict) and isinstance(variants.get(cur_model), dict))
+                    else (entry if top_m == cur_model else None)
+                )
+            ex_cnt = len(matched.get("exemplars", [])) if isinstance(matched, dict) else len(entry.get("exemplars", []))
+            details.append(
+                {
+                    "name": str(name),
+                    "active_for_model": matched is not None,
+                    "active_model_tag": self.short_model_tag(cur_model),
+                    "stored_model_tags": [self.short_model_tag(m) for m in stored_models],
+                    "exemplar_count": int(ex_cnt),
+                }
+            )
+        return details
 
     def list_saved_voiceprints(self) -> list[str]:
         with self._vp_file_lock:
@@ -1321,41 +1673,109 @@ class SpeakerDiarizer:
         with self._lock:
             return self._active_id
 
-    def extract_embedding(self, pcm_16k: np.ndarray) -> np.ndarray | None:
+    @staticmethod
+    def _fit_waveform_96k(x: np.ndarray) -> np.ndarray:
+        if x.size < REDIMNET2_B6_WIN:
+            reps = int(np.ceil(REDIMNET2_B6_WIN / x.size))
+            return np.tile(x, reps)[:REDIMNET2_B6_WIN].astype(np.float32, copy=False)
+        if x.size > REDIMNET2_B6_WIN:
+            start = (x.size - REDIMNET2_B6_WIN) // 2
+            return x[start : start + REDIMNET2_B6_WIN].astype(np.float32, copy=False)
+        return x.astype(np.float32, copy=False)
+
+    def extract_embedding_with_quality(self, pcm_16k: np.ndarray) -> tuple[np.ndarray | None, float]:
         with self._sess_lock:
             sess = self._sess
             if sess is None:
-                return None
+                return None, 0.0
             mode = self._input_mode
             in_name = self._in_name
             out_name = self._out_name
 
+        raw_x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
+        if raw_x.size < 3200:
+            raise ValueError("Audio window too short for speaker embedding")
+
         if mode == "waveform_96k":
-            x = pcm_16k.astype(np.float32, copy=False).reshape(-1)
-            if x.size < 3200:
-                raise ValueError("Audio window too short for speaker embedding")
-            if x.size < REDIMNET2_B6_WIN:
-                reps = int(np.ceil(REDIMNET2_B6_WIN / x.size))
-                inp = np.tile(x, reps)[:REDIMNET2_B6_WIN][None, :].astype(np.float32, copy=False)
-            elif x.size > REDIMNET2_B6_WIN:
-                start = (x.size - REDIMNET2_B6_WIN) // 2
-                inp = x[start : start + REDIMNET2_B6_WIN][None, :].astype(np.float32, copy=False)
-            else:
-                inp = x[None, :]
+            norm_x, snr_q = preprocess_speaker_waveform(raw_x)
+            if norm_x.size < 3200:
+                return None, 0.0
+            inp = self._fit_waveform_96k(norm_x)[None, :]
         else:
-            feats = kaldi_fbank_80(pcm_16k)
+            _norm_x, snr_q = preprocess_speaker_waveform(raw_x)
+            if snr_q <= 0.0:
+                return None, 0.0
+            feats = kaldi_fbank_80(raw_x)
             if feats.shape[0] < 20:
                 raise ValueError("Audio window too short for speaker embedding")
             inp = feats[None, :, :]
 
         with self._sess_lock:
             if self._sess is None or self._sess is not sess:
-                return None
+                return None, 0.0
             emb = sess.run([out_name], {in_name: inp})[0][0]
+        if not np.all(np.isfinite(emb)):
+            return None, 0.0
         norm = float(np.linalg.norm(emb))
-        if norm > 1e-8:
-            emb = emb / norm
-        return emb.astype(np.float32, copy=False)
+        if norm <= 1e-8:
+            return None, 0.0
+        return (emb / norm).astype(np.float32, copy=False), snr_q
+
+    def extract_embeddings_batch(self, windows: list[np.ndarray]) -> list[tuple[np.ndarray, float]]:
+        """Extract L2-normalized speaker embeddings across multiple windows (batched on GPU when supported)."""
+        if not windows:
+            return []
+        with self._sess_lock:
+            sess = self._sess
+            if sess is None:
+                return []
+            mode = self._input_mode
+            can_batch = self._supports_batch
+            in_name = self._in_name
+            out_name = self._out_name
+
+        if mode == "waveform_96k":
+            prepared: list[np.ndarray] = []
+            quals: list[float] = []
+            for w in windows:
+                rx = w.astype(np.float32, copy=False).reshape(-1)
+                if rx.size < 3200:
+                    continue
+                nx, sq = preprocess_speaker_waveform(rx)
+                if nx.size < 3200:
+                    continue
+                prepared.append(self._fit_waveform_96k(nx))
+                quals.append(sq)
+            if not prepared:
+                return []
+            with self._sess_lock:
+                if self._sess is None or self._sess is not sess:
+                    return []
+                if can_batch and len(prepared) > 1:
+                    batch_inp = np.stack(prepared, axis=0).astype(np.float32, copy=False)
+                    raw_embs = sess.run([out_name], {in_name: batch_inp})[0]
+                else:
+                    raw_embs = [sess.run([out_name], {in_name: p[None, :]})[0][0] for p in prepared]
+            out_list: list[tuple[np.ndarray, float]] = []
+            for emb, sq in zip(raw_embs, quals):
+                if not np.all(np.isfinite(emb)):
+                    continue
+                nrm = float(np.linalg.norm(emb))
+                if nrm > 1e-8:
+                    out_list.append(((emb / nrm).astype(np.float32, copy=False), sq))
+            return out_list
+
+        # Fallback for variable-frame fbank_80 models (or equal-length batching when shapes match)
+        fbank_items: list[tuple[np.ndarray, float]] = []
+        for w in windows:
+            emb, sq = self.extract_embedding_with_quality(w)
+            if emb is not None:
+                fbank_items.append((emb, sq))
+        return fbank_items
+
+    def extract_embedding(self, pcm_16k: np.ndarray) -> np.ndarray | None:
+        emb, _snr_q = self.extract_embedding_with_quality(pcm_16k)
+        return emb
 
     def submit_utterance(self, entry_index: int, pcm_16k: np.ndarray) -> bool:
         """Queue a finalized utterance for asynchronous 2nd-pass full-utterance speaker verification."""
@@ -1391,14 +1811,30 @@ class SpeakerDiarizer:
         if rms < self.SPEECH_RMS_THRESH * 0.75:
             return ""
 
+        clean_s = float(clean_pcm.size) / float(SAMPLE_RATE)
         t_inf = time.perf_counter()
-        emb = self.extract_embedding(clean_pcm)
+        if clean_pcm.size >= int(7.5 * SAMPLE_RATE):
+            # Multi-window batched extraction across head + tail (and center if >= 13 s)
+            wins = [clean_pcm[:REDIMNET2_B6_WIN], clean_pcm[-REDIMNET2_B6_WIN:]]
+            if clean_pcm.size >= int(13.0 * SAMPLE_RATE):
+                mid = (clean_pcm.size - REDIMNET2_B6_WIN) // 2
+                wins.insert(1, clean_pcm[mid : mid + REDIMNET2_B6_WIN])
+            batch_out = self.extract_embeddings_batch(wins)
+            if not batch_out:
+                return ""
+            w_arr = np.array([max(0.2, sq) for _, sq in batch_out], dtype=np.float32)
+            e_stack = np.stack([e for e, _ in batch_out], axis=0)
+            mean_e = (e_stack * w_arr[:, None]).sum(axis=0)
+            e_norm = float(np.linalg.norm(mean_e))
+            emb = (mean_e / e_norm).astype(np.float32, copy=False) if e_norm > 1e-8 else batch_out[0][0]
+            snr_q = float(np.mean(w_arr))
+        else:
+            emb, snr_q = self.extract_embedding_with_quality(clean_pcm)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
         if emb is None:
             return ""
 
-        clean_s = float(clean_pcm.size) / float(SAMPLE_RATE)
-        quality = min(1.0, 0.75 + 0.25 * min(1.0, clean_s / 5.0)) * max(0.0, 1.0 - ov_ratio)
+        quality = min(1.0, 0.75 + 0.25 * min(1.0, clean_s / 5.0)) * max(0.0, 1.0 - ov_ratio) * snr_q
         telem: dict | None = {} if self.on_telemetry is not None else None
         sp_id, merges = self._assign(
             emb,
@@ -1413,6 +1849,7 @@ class SpeakerDiarizer:
             telem["source"] = "pass2"
             telem["speech_s"] = round(clean_s, 2)
             telem["ov_ratio"] = round(ov_ratio, 3)
+            telem["quality"] = round(quality, 3)
             telem["infer_ms"] = round(infer_ms, 2)
             try:
                 self.on_telemetry("speaker_eval", telem)
@@ -1661,7 +2098,8 @@ class SpeakerDiarizer:
                     })
                 return self._active_id, []
 
-            sims = [p.similarity(emb) for p in self._profiles]
+            emb_stats = self._asnorm_stats_locked(emb)
+            sims = [self._score_profile_locked(p, emb, emb_stats) for p in self._profiles]
             order = sorted(range(len(sims)), key=lambda i: sims[i], reverse=True)
             best_idx = order[0]
             best_sim = sims[best_idx]
@@ -1669,6 +2107,13 @@ class SpeakerDiarizer:
             second_idx = order[1] if len(order) > 1 else -1
             second_sim = sims[second_idx] if second_idx >= 0 else -1.0
             second_id = self._profiles[second_idx].speaker_id if second_idx >= 0 else ""
+            top12_margin = (best_sim - second_sim) if second_idx >= 0 else 1.0
+            is_ambiguous = (
+                second_idx >= 0
+                and second_sim >= (self.threshold - 0.03)
+                and top12_margin < self.ambiguity_margin
+            )
+            min_q = self.enroll_min_quality
 
             def _record(decision: str) -> None:
                 if telemetry_out is not None:
@@ -1678,6 +2123,7 @@ class SpeakerDiarizer:
                         "top2_id": second_id,
                         "top2_sim": round(float(second_sim), 3),
                         "margin": round(float(best_sim - second_sim), 3) if second_idx >= 0 else 0.0,
+                        "ambiguous": bool(is_ambiguous),
                         "decision": decision,
                         "active_speakers": len(self._profiles),
                     })
@@ -1694,7 +2140,12 @@ class SpeakerDiarizer:
                     best_prof.last_seen_t = now_t
                     self._pending_id = ""
                     self._pending_hits = 0
-                    if best_sim >= self.threshold + 0.02 and quality >= 0.45 and not best_prof.saved:
+                    if (
+                        not is_ambiguous
+                        and best_sim >= self.threshold + 0.02
+                        and quality >= min_q
+                        and not best_prof.saved
+                    ):
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
                         _record("same")
@@ -1710,15 +2161,22 @@ class SpeakerDiarizer:
                     _record("hold")
                     return self._active_id, []
 
-                if (post_pause and margin >= self.SWITCH_MARGIN) or (
-                    best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN
+                # Top-1 vs Top-2 ambiguity rejection: never commit a 1-shot switch or update
+                # centroids when two candidate speakers score within speaker_ambiguity_margin.
+                if not is_ambiguous and (
+                    (post_pause and margin >= self.SWITCH_MARGIN)
+                    or (best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN)
                 ):
                     best_prof.seen_in_session = True
                     best_prof.last_seen_t = now_t
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
-                    if best_sim >= self.threshold + 0.04 and quality >= 0.55 and not best_prof.saved:
+                    if (
+                        best_sim >= self.threshold + 0.04
+                        and quality >= max(0.55, min_q)
+                        and not best_prof.saved
+                    ):
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
                         _record("match")
@@ -1739,7 +2197,7 @@ class SpeakerDiarizer:
                     self._pending_hits = 0
                     _record("match")
                 else:
-                    _record("hold")
+                    _record("ambiguous_hold" if is_ambiguous else "hold")
                 return self._active_id, []
 
             session_guest_count = sum(1 for p in self._profiles if not p.saved)

@@ -17,6 +17,7 @@ logger = logging.getLogger("parakeet_config")
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 VALID_UI_MODES = frozenset({"native_gui", "local_web", "hosted_pwa"})
 VALID_DUAL_TRANSLATORS = frozenset({"auto", "canary_ast", "local_llm"})
+VALID_SPEAKER_MODELS = frozenset({"redimnet2_b6", "redimnet2_plus", "resnet293", "campplus"})
 
 SUBTITLE_LANGUAGES: tuple[tuple[str, str], ...] = (
     ("en", "English"),
@@ -138,14 +139,18 @@ class OverlayConfig:
     summary_unload_asr_gpu: bool = True
     summary_modules: dict[str, bool] = field(default_factory=default_summary_modules)
 
-    # Speaker identification (ReDimNet2-B6 / WeSpeaker ResNet293-LM / CAM++ ONNX + Silero VAD)
+    # Speaker identification (ReDimNet2-B6 / ReDimNet2+ / WeSpeaker ResNet293-LM / CAM++ ONNX + Silero VAD)
     speaker_id_enabled: bool = True
     speaker_show_on_overlay: bool = True
     speaker_colors_enabled: bool = True
     speaker_threshold: float = 0.52   # cosine similarity threshold (0.35..0.80)
+    speaker_ambiguity_margin: float = 0.035  # top-1 vs top-2 margin rejection guard (0.00..0.25)
+    speaker_enroll_min_quality: float = 0.52  # min SNR/cleanliness quality floor for centroid updates (0.20..0.95)
     speaker_max_count: int = 8        # 2..50
-    speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | resnet293 (GPU) | campplus (CPU)
+    speaker_model: str = "redimnet2_b6"  # redimnet2_b6 (GPU) | redimnet2_plus (GPU) | resnet293 (GPU) | campplus (CPU)
     speaker_use_vad: bool = True
+    speaker_asnorm_enabled: bool = False  # opt-in top-K adaptive score normalization when cohort is available
+    speaker_strict_cuda: bool = True  # fail-closed against silent CPU fallback when provider == "cuda"
 
     # Accuracy & low-latency Pro options
     model_preset: str = "Best · Cohere 2B (Multi)"
@@ -511,6 +516,29 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         if "ui_mode" in filtered:
             mode = str(filtered["ui_mode"]).strip() if isinstance(filtered["ui_mode"], str) else ""
             filtered["ui_mode"] = mode if mode in VALID_UI_MODES else "native_gui"
+        if "speaker_model" in filtered:
+            spm = str(filtered["speaker_model"]).strip().lower() if isinstance(filtered["speaker_model"], str) else ""
+            filtered["speaker_model"] = spm if spm in VALID_SPEAKER_MODELS else "redimnet2_b6"
+        for fkey, flo, fhi, fdef in (
+            ("speaker_ambiguity_margin", 0.0, 0.25, 0.035),
+            ("speaker_enroll_min_quality", 0.20, 0.95, 0.52),
+        ):
+            if fkey in filtered:
+                fval = filtered[fkey]
+                if isinstance(fval, bool):
+                    filtered[fkey] = fdef
+                else:
+                    try:
+                        fv = float(fval)
+                        filtered[fkey] = max(flo, min(fhi, fv)) if fv == fv and abs(fv) != float("inf") else fdef
+                    except (TypeError, ValueError):
+                        filtered[fkey] = fdef
+        for bkey, bdef in (
+            ("speaker_asnorm_enabled", False),
+            ("speaker_strict_cuda", True),
+        ):
+            if bkey in filtered and not isinstance(filtered[bkey], bool):
+                filtered[bkey] = bdef
         if "source_language" in filtered:
             sl = str(filtered["source_language"]).strip() if isinstance(filtered["source_language"], str) else ""
             filtered["source_language"] = sl.lower() if sl.lower() in VALID_SOURCE_LANGUAGES else "en"

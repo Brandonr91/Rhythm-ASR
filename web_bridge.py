@@ -39,6 +39,7 @@ from gui_config import (
     OverlayConfig,
     VALID_DUAL_TRANSLATORS,
     VALID_SOURCE_LANGUAGES,
+    VALID_SPEAKER_MODELS,
     VALID_TARGET_LANGUAGES,
     VALID_UI_MODES,
     detect_gpu_vram_mb,
@@ -221,7 +222,7 @@ _STRICT_ENUM_CONFIG: dict[str, frozenset[str]] = {
     "provider": frozenset({"cuda", "cpu"}),
     "refiner_model": frozenset({"cohere-2b", "cohere-nano", "tdt-v2", "tdt-v3", "canary-1b"}),
     "refiner_precision": frozenset({"fp32", "q4f16", "int8"}),
-    "speaker_model": frozenset({"redimnet2_b6", "resnet293", "campplus"}),
+    "speaker_model": VALID_SPEAKER_MODELS,
     "source_language": VALID_SOURCE_LANGUAGES,
     "target_language": VALID_TARGET_LANGUAGES,
     "dual_translator": VALID_DUAL_TRANSLATORS,
@@ -259,6 +260,8 @@ _FLOAT_BOUNDS_CONFIG: dict[str, tuple[float, float]] = {
     "line_spacing": (0.8, 3.0),
     "clear_after_s": (0.5, 120.0),
     "speaker_threshold": (0.20, 0.95),
+    "speaker_ambiguity_margin": (0.0, 0.25),
+    "speaker_enroll_min_quality": (0.20, 0.95),
 }
 
 
