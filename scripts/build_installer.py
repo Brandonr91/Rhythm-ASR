@@ -210,7 +210,7 @@ def write_sha256_sums(out_dir: Path, artifacts: list[Path]) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build Rhythm-ASR WebSetup installer and deterministic app zip.")
-    parser.add_argument("--version", default="v2.1.0", help="Release version tag (e.g. v2.1.0).")
+    parser.add_argument("--version", default="v2.2.0", help="Release version tag (e.g. v2.2.0).")
     parser.add_argument(
         "--out-dir",
         type=Path,

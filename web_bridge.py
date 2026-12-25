@@ -60,7 +60,7 @@ from transcript_analyzer import (
 
 logger = logging.getLogger("parakeet_web_bridge")
 
-ENGINE_VERSION = "2.1.0"
+ENGINE_VERSION = "2.2.0"
 API_VERSION = 1
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_TOKEN_PATH = APP_DIR / "bridge_token.secret"

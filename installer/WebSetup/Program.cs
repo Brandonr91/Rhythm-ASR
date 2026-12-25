@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Per-user live web bootstrapper for Rhythm-ASR")]
 [assembly: AssemblyCompany("Rhythm-ASR")]
 [assembly: AssemblyProduct("Rhythm-ASR")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
 
 namespace RhythmAsr.WebSetup
 {
@@ -79,7 +79,7 @@ namespace RhythmAsr.WebSetup
 
     internal static class InstallerCore
     {
-        public const string InstallerVersion = "2.1.0";
+        public const string InstallerVersion = "2.2.0";
         public const string InstallMarkerFile = ".rhythm-asr-install";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Rhythm-ASR";
 
