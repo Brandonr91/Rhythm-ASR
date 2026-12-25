@@ -67,6 +67,11 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _float_or(val: Any, default: float) -> float:
+    parsed = _safe_float(val)
+    return parsed if parsed is not None else default
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
@@ -126,6 +131,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     turn_bounds = by_ev["turn_boundary"]
     tr_traces = by_ev["translation_trace"]
     cap_emits = by_ev["caption_emit"]
+    merge_evals = by_ev["speaker_merge_eval"]
     soak_digests = by_ev["soak_digest"]
 
     # Attribution & translation layer correlation
@@ -149,6 +155,45 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             if eidx >= 0 and sp_at and final_sp and sp_at != final_sp:
                 tr_apply_mismatches += 1
     cap_surfaces = Counter(str(e.get("surface", "unknown")) for e in cap_emits)
+
+    # Merge decision & near-miss audit
+    merge_merged = [e for e in merge_evals if e.get("decision") == "merged"]
+    merge_rejected = [e for e in merge_evals if e.get("decision") == "rejected"]
+    merge_triggers = Counter(str(e.get("trigger", "unknown")) for e in merge_merged)
+    merge_reject_reasons = Counter(str(e.get("reject_reason", "unknown")) for e in merge_rejected)
+    near_miss_sorted = sorted(
+        merge_rejected,
+        key=lambda e: max(
+            _float_or(e.get("c_margin"), -9.0),
+            _float_or(e.get("e_margin"), -9.0),
+            _float_or(e.get("sym_margin"), -9.0) if e.get("is_orphan") else -9.0,
+        ),
+        reverse=True,
+    )
+    top_near_misses = [
+        {
+            "keep_id": str(e.get("keep_id", "")),
+            "drop_id": str(e.get("drop_id", "")),
+            "reject_reason": str(e.get("reject_reason", "")),
+            "centroid_sim": e.get("centroid_sim"),
+            "c_thresh": e.get("c_thresh"),
+            "c_margin": _safe_float(e.get("c_margin")),
+            "exemplar_sim": e.get("exemplar_sim"),
+            "e_thresh": e.get("e_thresh"),
+        }
+        for e in near_miss_sorted[:5]
+    ]
+
+    # Speaker-switch & hold decision audit (from debug_attribution_trace fields on speaker_eval)
+    sw_evals = [e for e in sp_evals if "switch_reason" in e]
+    sw_switches = [e for e in sw_evals if e.get("switched")]
+    sw_holds = [e for e in sw_evals if str(e.get("decision", "")) in ("hold", "ambiguous_hold")]
+    sw_reasons = Counter(str(e.get("switch_reason", "")) for e in sw_switches)
+    hold_reasons = Counter(str(e.get("switch_reason", "")) for e in sw_holds)
+    sw_margins = [
+        v for e in sw_switches if (v := _safe_float(e.get("switch_margin"))) is not None
+    ]
+    enrolled_cnt = sum(1 for e in sw_evals if e.get("enrolled"))
 
     # Extended soak metrics
     max_q_hw = max((_safe_int(e.get("queue_high_water", 0)) for e in soak_digests), default=0)
@@ -274,6 +319,22 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "translation_p95_ms": round(_pct(tr_latencies, 0.95), 1),
             "caption_emits": dict(cap_surfaces),
             "translation_speaker_mismatches": tr_apply_mismatches,
+            "merge_evals": {
+                "merged": len(merge_merged),
+                "rejected": len(merge_rejected),
+                "triggers": dict(merge_triggers),
+                "reject_reasons": dict(merge_reject_reasons),
+                "top_near_misses": top_near_misses,
+            },
+            "switch_audit": {
+                "traced_evals": len(sw_evals),
+                "switches": len(sw_switches),
+                "holds": len(sw_holds),
+                "switch_reasons": dict(sw_reasons),
+                "hold_reasons": dict(hold_reasons),
+                "switch_margin_p50": round(_pct(sw_margins, 0.5), 3),
+                "enrolled_pct": round(100.0 * enrolled_cnt / max(1, len(sw_evals)), 1) if sw_evals else 0.0,
+            },
         },
         "soak": {
             "parts": len(part_paths),
@@ -372,7 +433,16 @@ def format_scorecard(report: dict[str, Any]) -> str:
             lines.append(f"   - {h}")
 
     attr = report.get("attribution") or {}
-    if attr.get("turn_boundaries") or attr.get("translation_events") or attr.get("caption_emits"):
+    me = attr.get("merge_evals") or {}
+    sw = attr.get("switch_audit") or {}
+    if (
+        attr.get("turn_boundaries")
+        or attr.get("translation_events")
+        or attr.get("caption_emits")
+        or me.get("merged")
+        or me.get("rejected")
+        or sw.get("traced_evals")
+    ):
         lines.append("\n6. SPEAKER & TRANSLATION ATTRIBUTION AUDIT")
         lines.append(
             f"   Boundaries: {attr.get('boundary_splits', 0)} splits, {attr.get('speaker_flips', 0)} retroactive flips | "
@@ -384,6 +454,25 @@ def format_scorecard(report: dict[str, Any]) -> str:
             f"Stale drops={attr.get('translation_stale_drops', 0)}"
         )
         lines.append(f"   Caption/Transcript emits: {attr.get('caption_emits', {})}")
+        if sw.get("traced_evals"):
+            lines.append(
+                f"   Switch decisions: {sw.get('switches', 0)} switches {sw.get('switch_reasons', {})} | "
+                f"{sw.get('holds', 0)} holds {sw.get('hold_reasons', {})} | "
+                f"Switch margin p50={sw.get('switch_margin_p50', 0.0)} | Enrolled={sw.get('enrolled_pct', 0.0)}%"
+            )
+        if me.get("merged") or me.get("rejected"):
+            lines.append(
+                f"   Merge decisions: {me.get('merged', 0)} merged {me.get('triggers', {})} | "
+                f"{me.get('rejected', 0)} near-miss rejected {me.get('reject_reasons', {})}"
+            )
+            for nm in me.get("top_near_misses") or []:
+                cm_val = _safe_float(nm.get("c_margin"))
+                cm_str = f"{cm_val:+.3f}" if cm_val is not None else "n/a"
+                lines.append(
+                    f"     Near-miss {nm['drop_id']} -> {nm['keep_id']} ({nm['reject_reason']}): "
+                    f"c={nm['centroid_sim']}/{nm['c_thresh']} (margin {cm_str}), "
+                    f"ex={nm['exemplar_sim']}/{nm['e_thresh']}"
+                )
 
     soak = report.get("soak") or {}
     if soak.get("digests") or (soak.get("parts", 1) > 1):

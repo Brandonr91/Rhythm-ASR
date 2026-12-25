@@ -3235,9 +3235,9 @@ class OverlayApp(QObject):
         cb = self._emit_telemetry if self.telemetry.enabled else None
         self.diarizer.on_telemetry = cb
         self.refiner.on_telemetry = cb
-        self.refiner.debug_attribution_trace = bool(
-            self.telemetry.enabled and self._effective_attribution_trace()
-        )
+        attr_on = bool(self.telemetry.enabled and self._effective_attribution_trace())
+        self.diarizer.debug_attribution_trace = attr_on
+        self.refiner.debug_attribution_trace = attr_on
         soak_on = bool(self.telemetry.enabled and self._effective_soak_metrics())
         self.telemetry.set_soak_metrics(soak_on)
         self.telemetry.set_soak_provider(self._collect_soak_metrics if soak_on else None)

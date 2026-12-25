@@ -903,7 +903,10 @@ class SpeakerDiarizer:
         self._load_gen: int = 0
         self._eval_thread: threading.Thread | None = None
         self.on_telemetry: Callable[[str, dict], None] | None = None
+        self.debug_attribution_trace: bool = False
         self._pending_merge_telemetry: list[dict] = []
+        self._pending_merge_eval_telemetry: list[dict] = []
+        self._merge_eval_last_sig: dict[tuple[str, str], tuple[str, float, float, int, int]] = {}
 
     @staticmethod
     def short_model_tag(model_name_or_choice: str) -> str:
@@ -1108,6 +1111,9 @@ class SpeakerDiarizer:
             if self._profiles and self._profiles_model != model_ver:
                 self._profiles.clear()
                 self._custom_names.clear()
+                self._pending_merge_telemetry.clear()
+                self._pending_merge_eval_telemetry.clear()
+                self._merge_eval_last_sig.clear()
                 self._speakers_ver += 1
                 self._next_guest_num = 1
                 self._active_id = ""
@@ -1492,6 +1498,9 @@ class SpeakerDiarizer:
                 self._speakers_ver += 1
                 self._profiles.clear()
                 self._custom_names.clear()
+                self._pending_merge_telemetry.clear()
+                self._pending_merge_eval_telemetry.clear()
+                self._merge_eval_last_sig.clear()
                 self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
@@ -2354,12 +2363,23 @@ class SpeakerDiarizer:
 
     def _emit_merges(self, merges: list[tuple[str, str]]) -> None:
         with self._lock:
-            pending_telem = list(self._pending_merge_telemetry)
-            self._pending_merge_telemetry.clear()
-        if pending_telem and self.on_telemetry is not None:
+            pending_telem = list(self._pending_merge_telemetry) if self._pending_merge_telemetry else []
+            if pending_telem:
+                self._pending_merge_telemetry.clear()
+            pending_eval = (
+                list(self._pending_merge_eval_telemetry) if self._pending_merge_eval_telemetry else []
+            )
+            if pending_eval:
+                self._pending_merge_eval_telemetry.clear()
+        if self.on_telemetry is not None:
             for item in pending_telem:
                 try:
                     self.on_telemetry("speaker_merge", item)
+                except Exception:
+                    pass
+            for item in pending_eval:
+                try:
+                    self.on_telemetry("speaker_merge_eval", item)
                 except Exception:
                     pass
         cb_merge = self.on_speaker_merged
@@ -2370,6 +2390,56 @@ class SpeakerDiarizer:
                 cb_merge(old_id, keep_id)
             except Exception as exc:
                 logger.debug("on_speaker_merged callback failed (%s -> %s): %s", old_id, keep_id, exc)
+
+    def _record_merge_reject_locked(
+        self,
+        keep_p: SpeakerProfile,
+        drop_p: SpeakerProfile,
+        reason: str,
+        c_val: float,
+        c_thresh: float,
+        ex_val: float,
+        e_thresh: float,
+        sym_val: float,
+        o_thresh: float,
+        orphan_flag: bool,
+    ) -> None:
+        pair = (
+            (keep_p.speaker_id, drop_p.speaker_id)
+            if keep_p.speaker_id <= drop_p.speaker_id
+            else (drop_p.speaker_id, keep_p.speaker_id)
+        )
+        prev = self._merge_eval_last_sig.get(pair)
+        if (
+            prev is not None
+            and prev[0] == reason
+            and prev[3] == keep_p.count
+            and prev[4] == drop_p.count
+            and abs(c_val - prev[1]) < 0.015
+            and abs(ex_val - prev[2]) < 0.015
+        ):
+            return
+        self._merge_eval_last_sig[pair] = (reason, c_val, ex_val, keep_p.count, drop_p.count)
+        self._pending_merge_eval_telemetry.append(
+            {
+                "decision": "rejected",
+                "reject_reason": reason,
+                "keep_id": keep_p.speaker_id,
+                "drop_id": drop_p.speaker_id,
+                "centroid_sim": round(c_val, 3),
+                "c_thresh": round(c_thresh, 3),
+                "c_margin": round(c_val - c_thresh, 3),
+                "exemplar_sim": round(ex_val, 3),
+                "e_thresh": round(e_thresh, 3),
+                "e_margin": round(ex_val - e_thresh, 3),
+                "sym_sim": round(sym_val, 3),
+                "orphan_thresh": round(o_thresh, 3),
+                "sym_margin": round(sym_val - o_thresh, 3) if orphan_flag else 0.0,
+                "is_orphan": orphan_flag,
+                "keep_count": int(keep_p.count),
+                "drop_count": int(drop_p.count),
+            }
+        )
 
     def _maybe_merge_duplicates_locked(self) -> list[tuple[str, str]]:
         """Merge unsaved unnamed duplicate session speakers whose centroids & exemplars converged.
@@ -2382,6 +2452,9 @@ class SpeakerDiarizer:
 
         c_thresh = max(self.threshold + self.MERGE_CENTROID_MARGIN, 0.62)
         e_thresh = max(self.threshold + self.MERGE_EXEMPLAR_MARGIN, 0.66)
+        audit_merge = bool(self.debug_attribution_trace and self.on_telemetry is not None)
+        near_c_floor = max(0.50, c_thresh - 0.10)
+        near_e_floor = max(0.54, e_thresh - 0.10)
 
         merged_any = True
         while merged_any and len(self._profiles) >= 2:
@@ -2396,6 +2469,26 @@ class SpeakerDiarizer:
                     i_protected = pi.saved or (pi.speaker_id in self._custom_names)
                     j_protected = pj.saved or (pj.speaker_id in self._custom_names)
                     if i_protected and j_protected:
+                        if audit_merge:
+                            c_prot = float(np.dot(pi.centroid, pj.centroid))
+                            if c_prot >= near_c_floor:
+                                ex_prot = max(
+                                    float(np.dot(ex_a, ex_b))
+                                    for ex_a in pi.exemplars
+                                    for ex_b in pj.exemplars
+                                )
+                                self._record_merge_reject_locked(
+                                    pi,
+                                    pj,
+                                    "both_protected",
+                                    c_prot,
+                                    c_thresh,
+                                    ex_prot,
+                                    e_thresh,
+                                    0.0,
+                                    max(self.threshold + 0.10, 0.65),
+                                    False,
+                                )
                         continue
 
                     if j_protected and not i_protected:
@@ -2415,7 +2508,32 @@ class SpeakerDiarizer:
                     orphan_thresh = max(self.threshold + 0.10, 0.65)
                     is_orphan = (drop.count <= 2 and len(drop.exemplars) <= 2 and not drop.saved)
                     sym_sim = max(keep.similarity(drop.centroid), drop.similarity(keep.centroid)) if is_orphan else 0.0
-                    if not ((c_sim >= c_thresh and max_ex_sim >= e_thresh) or (is_orphan and sym_sim >= orphan_thresh)):
+                    std_pass = c_sim >= c_thresh and max_ex_sim >= e_thresh
+                    orphan_pass = is_orphan and sym_sim >= orphan_thresh
+                    if not (std_pass or orphan_pass):
+                        if audit_merge and (
+                            c_sim >= near_c_floor
+                            or max_ex_sim >= near_e_floor
+                            or (is_orphan and sym_sim >= max(0.55, orphan_thresh - 0.10))
+                        ):
+                            if c_sim >= c_thresh and max_ex_sim < e_thresh:
+                                rej_reason = "exemplar_below_thresh"
+                            elif is_orphan and sym_sim >= max(0.55, orphan_thresh - 0.10) and c_sim < c_thresh:
+                                rej_reason = "orphan_sym_below_thresh"
+                            else:
+                                rej_reason = "centroid_below_thresh"
+                            self._record_merge_reject_locked(
+                                keep,
+                                drop,
+                                rej_reason,
+                                c_sim,
+                                c_thresh,
+                                max_ex_sim,
+                                e_thresh,
+                                sym_sim,
+                                orphan_thresh,
+                                is_orphan,
+                            )
                         continue
 
                     if not keep.saved:
@@ -2425,6 +2543,8 @@ class SpeakerDiarizer:
                     keep.last_seen_t = max(keep.last_seen_t, drop.last_seen_t)
                     old_id = drop.speaker_id
                     keep_id = keep.speaker_id
+                    keep_cnt = int(keep.count)
+                    drop_cnt = int(drop.count)
                     self._profiles.pop(drop_idx)
                     self._speakers_ver += 1
                     if self._active_id == old_id:
@@ -2441,6 +2561,27 @@ class SpeakerDiarizer:
                             "sym_sim": round(sym_sim, 3),
                             "reason": "auto",
                         })
+                        if audit_merge:
+                            self._pending_merge_eval_telemetry.append(
+                                {
+                                    "decision": "merged",
+                                    "trigger": "standard_convergence" if std_pass else "orphan_split",
+                                    "keep_id": keep_id,
+                                    "drop_id": old_id,
+                                    "centroid_sim": round(c_sim, 3),
+                                    "c_thresh": round(c_thresh, 3),
+                                    "c_margin": round(c_sim - c_thresh, 3),
+                                    "exemplar_sim": round(max_ex_sim, 3),
+                                    "e_thresh": round(e_thresh, 3),
+                                    "e_margin": round(max_ex_sim - e_thresh, 3),
+                                    "sym_sim": round(sym_sim, 3),
+                                    "orphan_thresh": round(orphan_thresh, 3),
+                                    "sym_margin": round(sym_sim - orphan_thresh, 3) if is_orphan else 0.0,
+                                    "is_orphan": is_orphan,
+                                    "keep_count": keep_cnt,
+                                    "drop_count": drop_cnt,
+                                }
+                            )
                     logger.info(
                         "Auto-merged duplicate speaker %s -> %s (centroid=%.3f, exemplar=%.3f, sym=%.3f)",
                         old_id,
@@ -2493,6 +2634,21 @@ class SpeakerDiarizer:
                         "decision": "new",
                         "active_speakers": 1,
                     })
+                    if self.debug_attribution_trace:
+                        telemetry_out.update({
+                            "prev_active_id": "",
+                            "new_active_id": sp.speaker_id,
+                            "switched": False,
+                            "active_sim": -1.0,
+                            "switch_margin": 0.0,
+                            "switch_reason": "first_speaker",
+                            "post_pause": bool(post_pause),
+                            "speech_s": round(float(speech_s), 2),
+                            "quality": round(float(quality), 3),
+                            "enrolled": True,
+                            "pending_id": "",
+                            "pending_hits": 0,
+                        })
                 return self._active_id, []
 
             emb_stats = self._asnorm_stats_locked(emb)
@@ -2511,8 +2667,15 @@ class SpeakerDiarizer:
                 and top12_margin < self.ambiguity_margin
             )
             min_q = self.enroll_min_quality
+            prev_active_id = self._active_id
 
-            def _record(decision: str) -> None:
+            active_sim = -1.0
+            for idx_p, prof in enumerate(self._profiles):
+                if prof.speaker_id == prev_active_id:
+                    active_sim = sims[idx_p]
+                    break
+
+            def _record(decision: str, switch_reason: str = "", enrolled: bool = False) -> None:
                 if telemetry_out is not None:
                     telemetry_out.update({
                         "top1_id": best_prof.speaker_id,
@@ -2524,12 +2687,21 @@ class SpeakerDiarizer:
                         "decision": decision,
                         "active_speakers": len(self._profiles),
                     })
-
-            active_sim = -1.0
-            for idx_p, prof in enumerate(self._profiles):
-                if prof.speaker_id == self._active_id:
-                    active_sim = sims[idx_p]
-                    break
+                    if self.debug_attribution_trace:
+                        telemetry_out.update({
+                            "prev_active_id": prev_active_id,
+                            "new_active_id": self._active_id,
+                            "switched": bool(prev_active_id and self._active_id and prev_active_id != self._active_id),
+                            "active_sim": round(float(active_sim), 3),
+                            "switch_margin": round(float(best_sim - active_sim), 3) if active_sim > -0.99 else 0.0,
+                            "switch_reason": switch_reason or decision,
+                            "post_pause": bool(post_pause),
+                            "speech_s": round(float(speech_s), 2),
+                            "quality": round(float(quality), 3),
+                            "enrolled": bool(enrolled),
+                            "pending_id": self._pending_id,
+                            "pending_hits": int(self._pending_hits),
+                        })
 
             if best_sim >= self.threshold:
                 cand_id = best_prof.speaker_id
@@ -2545,9 +2717,9 @@ class SpeakerDiarizer:
                     ):
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
-                        _record("same")
+                        _record("same", "same_speaker", enrolled=True)
                         return self._active_id, merges
-                    _record("same")
+                    _record("same", "same_speaker", enrolled=False)
                     return self._active_id, []
 
                 # Hysteresis: ignore near-tie flips caused by room echo / tone shifts
@@ -2555,7 +2727,7 @@ class SpeakerDiarizer:
                 if self._active_id and active_sim >= (self.threshold - 0.05) and margin < self.SWITCH_MARGIN:
                     self._pending_id = ""
                     self._pending_hits = 0
-                    _record("hold")
+                    _record("hold", "hysteresis_margin_low")
                     return self._active_id, []
 
                 # Top-1 vs Top-2 ambiguity rejection: never commit a 1-shot switch or update
@@ -2564,6 +2736,7 @@ class SpeakerDiarizer:
                     (post_pause and margin >= self.SWITCH_MARGIN)
                     or (best_sim >= self.threshold + 0.08 and margin >= self.SWITCH_MARGIN)
                 ):
+                    sw_reason = "post_pause_1shot" if (post_pause and margin >= self.SWITCH_MARGIN) else "high_conf_1shot"
                     if not best_prof.seen_in_session:
                         self._speakers_ver += 1
                     best_prof.seen_in_session = True
@@ -2578,9 +2751,9 @@ class SpeakerDiarizer:
                     ):
                         best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
                         merges = self._maybe_merge_duplicates_locked()
-                        _record("match")
+                        _record("match", sw_reason, enrolled=True)
                         return self._active_id, merges
-                    _record("match")
+                    _record("match", sw_reason, enrolled=False)
                     return self._active_id, []
 
                 if self._pending_id == cand_id:
@@ -2596,9 +2769,12 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
-                    _record("match")
+                    _record("match", "pending_2hit")
                 else:
-                    _record("ambiguous_hold" if is_ambiguous else "hold")
+                    _record(
+                        "ambiguous_hold" if is_ambiguous else "hold",
+                        "ambiguous_top12" if is_ambiguous else "pending_1of2",
+                    )
                 return self._active_id, []
 
             session_guest_count = sum(1 for p in self._profiles if not p.saved)
@@ -2614,9 +2790,9 @@ class SpeakerDiarizer:
                     self._active_id = best_prof.speaker_id
                     self._pending_id = ""
                     self._pending_hits = 0
-                    _record("match")
+                    _record("match", "deadband_initial_match")
                 else:
-                    _record("hold")
+                    _record("hold", "new_deadband_hold")
                 return self._active_id, []
 
             evict_idx: int | None = None
@@ -2636,7 +2812,7 @@ class SpeakerDiarizer:
                     self._active_id = new_id
                     self._pending_id = ""
                     self._pending_hits = 0
-                    _record("new")
+                    _record("new", "new_speaker_instant", enrolled=True)
                     return self._active_id, []
 
                 if self._pending_id == "__new__":
@@ -2646,13 +2822,13 @@ class SpeakerDiarizer:
                         self._active_id = new_id
                         self._pending_id = ""
                         self._pending_hits = 0
-                        _record("new")
+                        _record("new", "new_speaker_2hit", enrolled=True)
                     else:
-                        _record("hold")
+                        _record("hold", "pending_new_1of2")
                     return self._active_id, []
                 self._pending_id = "__new__"
                 self._pending_hits = 1
-                _record("hold")
+                _record("hold", "pending_new_1of2")
                 return self._active_id, []
 
             if not self._active_id or (best_sim - active_sim) >= self.SWITCH_MARGIN:
@@ -2661,9 +2837,9 @@ class SpeakerDiarizer:
                 best_prof.seen_in_session = True
                 best_prof.last_seen_t = now_t
                 self._active_id = best_prof.speaker_id
-                _record("match")
+                _record("match", "cap_fallback_switch")
             else:
-                _record("hold")
+                _record("hold", "cap_fallback_hold")
             return self._active_id, []
 
     def _find_lru_evict_idx_locked(self, now_t: float) -> int | None:
