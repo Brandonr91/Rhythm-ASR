@@ -55,6 +55,64 @@ const SOURCE_LANG_OPTIONS: [string, string][] = [
   ...SUBTITLE_LANG_OPTIONS,
 ];
 
+function NumericConfigInput({
+  id,
+  ariaLabel,
+  value,
+  min,
+  max,
+  fallback,
+  width = 80,
+  disabled = false,
+  onCommit,
+}: {
+  id?: string;
+  ariaLabel?: string;
+  value: number;
+  min: number;
+  max: number;
+  fallback: number;
+  width?: number;
+  disabled?: boolean;
+  onCommit: (next: number) => void;
+}): React.ReactElement {
+  const [draft, setDraft] = useState(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  const commit = () => {
+    const parsed = Number(draft);
+    const clamped = Math.max(min, Math.min(max, Number.isFinite(parsed) && draft.trim() !== "" ? Math.round(parsed) : fallback));
+    setDraft(String(clamped));
+    if (clamped !== value) {
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <input
+      id={id}
+      aria-label={ariaLabel}
+      className="input tabular"
+      type="number"
+      min={min}
+      max={max}
+      style={{ width }}
+      disabled={disabled}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
 export function SettingsTab({
   config,
   lookPresets,
@@ -220,19 +278,14 @@ export function SettingsTab({
             </label>
           </div>
           <div className="setting-ctrl">
-            <input
+            <NumericConfigInput
               id="set-font-size"
-              className="input tabular"
-              type="number"
+              value={config.font_size}
               min={12}
               max={120}
-              style={{ width: 92 }}
-              value={config.font_size}
-              onChange={(e) =>
-                onPatchConfig({
-                  font_size: Math.max(12, Math.min(120, Number(e.target.value) || 36)),
-                })
-              }
+              fallback={36}
+              width={92}
+              onCommit={(n) => onPatchConfig({ font_size: n })}
             />
           </div>
         </div>
@@ -278,47 +331,32 @@ export function SettingsTab({
             <span className="setting-label">Max lines / max characters / width</span>
           </div>
           <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
-            <input
-              className="input tabular"
-              aria-label="Max lines"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Max lines"
+              value={config.max_lines}
               min={1}
               max={12}
-              style={{ width: 72 }}
-              value={config.max_lines}
-              onChange={(e) =>
-                onPatchConfig({
-                  max_lines: Math.max(1, Math.min(12, Number(e.target.value) || 3)),
-                })
-              }
+              fallback={3}
+              width={72}
+              onCommit={(n) => onPatchConfig({ max_lines: n })}
             />
-            <input
-              className="input tabular"
-              aria-label="Max chars"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Max chars"
+              value={config.max_chars}
               min={20}
               max={240}
-              style={{ width: 78 }}
-              value={config.max_chars}
-              onChange={(e) =>
-                onPatchConfig({
-                  max_chars: Math.max(20, Math.min(240, Number(e.target.value) || 80)),
-                })
-              }
+              fallback={80}
+              width={78}
+              onCommit={(n) => onPatchConfig({ max_chars: n })}
             />
-            <input
-              className="input tabular"
-              aria-label="Overlay width px"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Overlay width px"
+              value={config.width}
               min={240}
               max={5120}
-              style={{ width: 92 }}
-              value={config.width}
-              onChange={(e) =>
-                onPatchConfig({
-                  width: Math.max(240, Math.min(5120, Number(e.target.value) || 960)),
-                })
-              }
+              fallback={960}
+              width={92}
+              onCommit={(n) => onPatchConfig({ width: n })}
             />
           </div>
         </div>
@@ -754,19 +792,14 @@ export function SettingsTab({
             </span>
           </div>
           <div className="setting-ctrl">
-            <input
-              className="input tabular"
-              aria-label="Idle timeout minutes"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Idle timeout minutes"
+              value={config.auto_stop_idle_min}
               min={1}
               max={60}
-              style={{ width: 76 }}
-              value={config.auto_stop_idle_min}
-              onChange={(e) =>
-                onPatchConfig({
-                  auto_stop_idle_min: Math.max(1, Math.min(60, Number(e.target.value) || 5)),
-                })
-              }
+              fallback={5}
+              width={76}
+              onCommit={(n) => onPatchConfig({ auto_stop_idle_min: n })}
             />
             <button
               type="button"
@@ -814,20 +847,15 @@ export function SettingsTab({
             </span>
           </div>
           <div className="setting-ctrl">
-            <input
-              aria-label="Replay buffer seconds"
-              className="input tabular"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Replay buffer seconds"
+              value={config.replay_buffer_seconds}
               min={15}
               max={120}
-              style={{ width: 76 }}
+              fallback={60}
+              width={76}
               disabled={!config.replay_buffer_enabled}
-              value={config.replay_buffer_seconds}
-              onChange={(e) =>
-                onPatchConfig({
-                  replay_buffer_seconds: Math.max(15, Math.min(120, Number(e.target.value) || 60)),
-                })
-              }
+              onCommit={(n) => onPatchConfig({ replay_buffer_seconds: n })}
             />
             <button
               type="button"
@@ -854,19 +882,14 @@ export function SettingsTab({
             </span>
           </div>
           <div className="setting-ctrl">
-            <input
-              aria-label="Catch Me Up window minutes"
-              className="input tabular"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Catch Me Up window minutes"
+              value={config.recap_window_min}
               min={1}
               max={30}
-              style={{ width: 76 }}
-              value={config.recap_window_min}
-              onChange={(e) =>
-                onPatchConfig({
-                  recap_window_min: Math.max(1, Math.min(30, Number(e.target.value) || 5)),
-                })
-              }
+              fallback={5}
+              width={76}
+              onCommit={(n) => onPatchConfig({ recap_window_min: n })}
             />
           </div>
         </div>
@@ -951,19 +974,15 @@ export function SettingsTab({
             </label>
           </div>
           <div className="setting-ctrl">
-            <input
+            <NumericConfigInput
               id="sp-max"
-              className="input tabular"
-              type="number"
+              value={config.speaker_max_count}
               min={2}
               max={50}
-              style={{ width: 90 }}
+              fallback={8}
+              width={90}
               disabled={!config.speaker_id_enabled}
-              value={config.speaker_max_count}
-              onChange={(e) => {
-                const n = Math.max(2, Math.min(50, Number(e.target.value) || 8));
-                onPatchConfig({ speaker_max_count: n });
-              }}
+              onCommit={(n) => onPatchConfig({ speaker_max_count: n })}
             />
           </div>
         </div>
@@ -1105,23 +1124,15 @@ export function SettingsTab({
             </span>
           </div>
           <div className="setting-ctrl">
-            <input
-              aria-label="Keyword cooldown seconds"
-              className="input tabular"
-              type="number"
+            <NumericConfigInput
+              ariaLabel="Keyword cooldown seconds"
+              value={config.keyword_watch_cooldown_s}
               min={5}
               max={300}
-              style={{ width: 76 }}
+              fallback={30}
+              width={76}
               disabled={!config.keyword_watch_enabled}
-              value={config.keyword_watch_cooldown_s}
-              onChange={(e) =>
-                onPatchConfig({
-                  keyword_watch_cooldown_s: Math.max(
-                    5,
-                    Math.min(300, Number(e.target.value) || 30)
-                  ),
-                })
-              }
+              onCommit={(n) => onPatchConfig({ keyword_watch_cooldown_s: n })}
             />
             <button
               type="button"

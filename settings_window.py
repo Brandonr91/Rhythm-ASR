@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QTextCursor,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -1237,10 +1238,10 @@ class TranscriptAnalyzerDialog(QDialog):
         ):
             if self.ctrl.worker.running and self.ctrl.cfg.transcript_logging_enabled:
                 self.ctrl.transcript.force_flush(self.ctrl.cfg, logging_enabled=True)
-                if not self._is_external_file:
-                    self.reload_active_session()
             self._set_status("Unloading ASR GPU models to free VRAM for local LLM...")
             self.ctrl.unload_gpu_models()
+            if not self._is_external_file:
+                self.reload_active_session()
 
         self._cancel_evt.clear()
         self._raw_markdown = ""

@@ -129,13 +129,13 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-let _initialPairCache: { token: string; bridgeUrl?: string } | null | undefined;
+let _initialPairCache: { token: string; bridgeUrl?: string; isRemoteBridge?: boolean } | null | undefined;
 
 /**
  * Consume initial #pair=<token>&bridge=<url> hash exactly once outside React render
  * so <React.StrictMode> double-invocation never drops the pairing token.
  */
-export function getInitialUrlPairHash(): { token: string; bridgeUrl?: string } | null {
+export function getInitialUrlPairHash(): { token: string; bridgeUrl?: string; isRemoteBridge?: boolean } | null {
   if (_initialPairCache === undefined) {
     _initialPairCache = consumeUrlPairHash();
   }
@@ -146,7 +146,7 @@ export function getInitialUrlPairHash(): { token: string; bridgeUrl?: string } |
  * Extract 1-click pairing token from URL hash fragment (#pair=<token>&bridge=<url>).
  * Hash fragments are never transmitted over HTTP; strip immediately via replaceState.
  */
-export function consumeUrlPairHash(): { token: string; bridgeUrl?: string } | null {
+export function consumeUrlPairHash(): { token: string; bridgeUrl?: string; isRemoteBridge?: boolean } | null {
   const hash = window.location.hash || "";
   if (!hash.includes("pair=")) return null;
   const params = new URLSearchParams(hash.replace(/^#/, ""));
@@ -154,9 +154,20 @@ export function consumeUrlPairHash(): { token: string; bridgeUrl?: string } | nu
   const bridgeRaw = (params.get("bridge") || "").trim();
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
   if (!token) return null;
+  if (!bridgeRaw) {
+    return { token, bridgeUrl: undefined, isRemoteBridge: false };
+  }
+  const norm = normalizeBridgeUrl(bridgeRaw);
+  let isRemote = false;
+  try {
+    isRemote = !isLocalLoopbackHost(new URL(norm).hostname);
+  } catch {
+    isRemote = true;
+  }
   return {
     token,
-    bridgeUrl: bridgeRaw ? normalizeBridgeUrl(bridgeRaw) : undefined,
+    bridgeUrl: norm,
+    isRemoteBridge: isRemote,
   };
 }
 

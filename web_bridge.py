@@ -17,6 +17,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -74,13 +75,16 @@ WS_CLIENT_QUEUE_MAX = 128
 PAIR_REQUEST_TTL_S = 60.0
 PAIR_DENY_COOLDOWN_S = 5.0
 
-# Security boundary: bridge network/security settings cannot be rewritten over HTTP
+# Security boundary: bridge network/security and LLM credential/endpoint settings cannot be rewritten over HTTP
 PATCH_FORBIDDEN_CONFIG_KEYS = frozenset(
     {
         "web_bridge_enabled",
         "web_bridge_host",
         "web_bridge_port",
         "web_bridge_allowed_origins",
+        "summary_base_url",
+        "summary_api_key_env",
+        "transcript_dir",
     }
 )
 _VALID_CONFIG_KEYS = frozenset(f.name for f in fields(OverlayConfig))
@@ -210,7 +214,7 @@ def suggest_ollama_model(vram_mb: int) -> dict[str, Any]:
     }
 
 
-_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,119}_API_KEY$")
 _STRICT_ENUM_CONFIG: dict[str, frozenset[str]] = {
     "ui_mode": VALID_UI_MODES,
     "ui_theme": frozenset({"Dark", "OLED", "Light"}),
@@ -288,6 +292,15 @@ def _validate_http_base_url(raw: str) -> tuple[bool, str]:
         _ = parts.port
     except ValueError:
         return False, "base_url has an invalid port"
+    host = parts.hostname.strip().lower().rstrip(".")
+    if host == "metadata.google.internal":
+        return False, "base_url cannot target cloud metadata hosts"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+        return False, "base_url cannot target link-local, unspecified, or multicast IPs"
     return True, s
 
 
@@ -296,7 +309,7 @@ def _validate_env_var_name(raw: str) -> tuple[bool, str]:
     if not s:
         return True, ""
     if not _ENV_VAR_RE.match(s):
-        return False, "summary_api_key_env must be an environment variable name (never a raw API key)"
+        return False, "summary_api_key_env must be an *_API_KEY environment variable name (never a raw API key)"
     return True, s
 
 
@@ -586,6 +599,7 @@ class LocalWebBridge:
         self._recap_cancel: threading.Event | None = None
         self._recap_thread: threading.Thread | None = None
         self._recap_job_id: int = 0
+        self._config_patch_lock = threading.Lock()
         self._pair_lock = threading.Lock()
         self._pair_session: _PairSession | None = None
         self._pair_deny_cooldown_until: float = 0.0
@@ -627,11 +641,38 @@ class LocalWebBridge:
 
     def _is_host_allowed(self, headers: dict[str, str]) -> bool:
         host_hdr = headers.get("host", "").strip().lower()
-        if not host_hdr:
+        if not host_hdr or any(ch.isspace() for ch in host_hdr):
             return False
         if self.host in ("0.0.0.0", "::"):
-            # Explicit multi-interface bind still requires non-empty valid Host header without whitespace
-            return not any(ch.isspace() for ch in host_hdr)
+            if host_hdr in self._allowed_host_headers():
+                return True
+            try:
+                parsed = urlsplit(f"http://{host_hdr}")
+                _ = parsed.port
+                hn = (parsed.hostname or "").strip().lower().rstrip(".")
+            except ValueError:
+                return False
+            if not hn:
+                return False
+            if hn in ("localhost", "127.0.0.1", "::1"):
+                return True
+            try:
+                ip = ipaddress.ip_address(hn)
+            except ValueError:
+                ip = None
+            if ip is not None:
+                is_cgnat = isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10")
+                return bool(
+                    (ip.is_loopback or ip.is_private or is_cgnat)
+                    and not ip.is_link_local
+                    and not ip.is_unspecified
+                    and not ip.is_multicast
+                )
+            allowed_hosts = {
+                (urlsplit(o).hostname or "").strip().lower().rstrip(".")
+                for o in self._allowed_origins()
+            }
+            return hn in allowed_hosts
         return host_hdr in self._allowed_host_headers()
 
     def _check_origin(self, headers: dict[str, str]) -> tuple[bool, str]:
@@ -889,6 +930,7 @@ class LocalWebBridge:
         content_type: str = "application/json; charset=utf-8",
         origin: str = "",
         extra_headers: dict[str, str] | None = None,
+        allow_frame: bool = False,
     ) -> None:
         phrase = _STATUS_PHRASES.get(status, "OK")
         lines = [
@@ -898,6 +940,9 @@ class LocalWebBridge:
             "Cache-Control: no-store",
             "X-Content-Type-Options: nosniff",
         ]
+        if content_type.startswith("text/html") and not allow_frame:
+            lines.append("X-Frame-Options: DENY")
+            lines.append("Content-Security-Policy: frame-ancestors 'none'")
         if body or status not in (204,):
             lines.append(f"Content-Type: {content_type}")
         if origin:
@@ -1062,6 +1107,46 @@ class LocalWebBridge:
             except Exception:
                 pass
 
+    async def _build_state_snapshot(self) -> dict[str, Any]:
+        state = await asyncio.to_thread(self.adapter.get_state_snapshot)
+        state.setdefault("api_version", API_VERSION)
+        state.setdefault("engine_version", ENGINE_VERSION)
+        state.setdefault("look_presets", list(LOOK_PRESETS.keys()))
+        state.setdefault("model_presets", list(MODEL_PRESETS.keys()))
+        state.setdefault(
+            "vocab_packs",
+            [
+                {
+                    "pack_id": pk.pack_id,
+                    "title": pk.title,
+                    "description": pk.description,
+                    "rule_count": pk.rule_count,
+                }
+                for pk in list_vocab_packs()
+            ],
+        )
+        state.setdefault(
+            "analysis_modules",
+            [
+                {
+                    "key": m.key,
+                    "label": m.label,
+                    "description": m.description,
+                    "requires_llm": m.requires_llm,
+                }
+                for m in ANALYSIS_MODULES
+            ],
+        )
+        with self._analysis_lock:
+            state["analysis_running"] = bool(
+                self._analysis_active or (self._analysis_thread is not None and self._analysis_thread.is_alive())
+            )
+        with self._recap_lock:
+            state["recap_running"] = bool(
+                self._recap_active or (self._recap_thread is not None and self._recap_thread.is_alive())
+            )
+        return state
+
     async def _dispatch_http(
         self,
         method: str,
@@ -1119,35 +1204,7 @@ class LocalWebBridge:
                 if method != "GET":
                     await self._send_json(writer, 405, {"error": "method_not_allowed"}, origin=origin)
                     return
-                state = await asyncio.to_thread(self.adapter.get_state_snapshot)
-                state.setdefault("api_version", API_VERSION)
-                state.setdefault("engine_version", ENGINE_VERSION)
-                state.setdefault("look_presets", list(LOOK_PRESETS.keys()))
-                state.setdefault("model_presets", list(MODEL_PRESETS.keys()))
-                state.setdefault(
-                    "vocab_packs",
-                    [
-                        {
-                            "pack_id": pk.pack_id,
-                            "title": pk.title,
-                            "description": pk.description,
-                            "rule_count": pk.rule_count,
-                        }
-                        for pk in list_vocab_packs()
-                    ],
-                )
-                state.setdefault(
-                    "analysis_modules",
-                    [
-                        {
-                            "key": m.key,
-                            "label": m.label,
-                            "description": m.description,
-                            "requires_llm": m.requires_llm,
-                        }
-                        for m in ANALYSIS_MODULES
-                    ],
-                )
+                state = await self._build_state_snapshot()
                 await self._send_json(writer, 200, state, origin=origin)
                 return
 
@@ -1165,7 +1222,12 @@ class LocalWebBridge:
                     return
                 entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
                 if q_text.strip() or sp_filter.strip():
-                    matches = search_transcript_entries(entries, query=q_text, speaker_filter=sp_filter)
+                    matches = await asyncio.to_thread(
+                        search_transcript_entries,
+                        entries,
+                        query=q_text,
+                        speaker_filter=sp_filter,
+                    )
                     page = matches[offset : offset + limit]
                     items = [
                         {"index": m.entry_index, "line": m.line, "spans": [list(sp) for sp in m.spans]}
@@ -1200,8 +1262,13 @@ class LocalWebBridge:
                 if errs:
                     await self._send_json(writer, 400, {"error": "invalid_config_patch", "details": errs}, origin=origin)
                     return
-                updated = await asyncio.to_thread(self.adapter.patch_config, clean)
-                self.publish("config_updated", {"config": updated})
+                def _apply_and_publish() -> dict[str, Any]:
+                    with self._config_patch_lock:
+                        upd = self.adapter.patch_config(clean)
+                        self.publish("config_updated", {"config": upd})
+                        return upd
+
+                updated = await asyncio.to_thread(_apply_and_publish)
                 await self._send_json(writer, 200, {"ok": True, "config": updated}, origin=origin)
                 return
 
@@ -1214,13 +1281,31 @@ class LocalWebBridge:
                 if provider not in ("ollama", "lmstudio", "openai_compat"):
                     await self._send_json(writer, 400, {"error": "invalid_provider"}, origin=origin)
                     return
-                raw_base_url = ((query.get("base_url") or [cfg.summary_base_url or ""])[0]).strip()
-                ok_url, base_url = _validate_http_base_url(raw_base_url)
+                cfg_base_url = (cfg.summary_base_url or "").strip()
+                cfg_api_key_env = (cfg.summary_api_key_env or "").strip()
+                q_base_url = ((query.get("base_url") or [""])[0]).strip()
+                if q_base_url and q_base_url != cfg_base_url:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {"error": "summary_base_url cannot be overridden over HTTP; configure it in Desktop Settings"},
+                        origin=origin,
+                    )
+                    return
+                q_env = ((query.get("api_key_env") or [""])[0]).strip()
+                if q_env and q_env != cfg_api_key_env:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {"error": "summary_api_key_env cannot be overridden over HTTP; configure it in Desktop Settings"},
+                        origin=origin,
+                    )
+                    return
+                ok_url, base_url = _validate_http_base_url(cfg_base_url)
                 if not ok_url:
                     await self._send_json(writer, 400, {"error": base_url}, origin=origin)
                     return
-                raw_env = ((query.get("api_key_env") or [cfg.summary_api_key_env or ""])[0]).strip()
-                ok_env, api_key_env = _validate_env_var_name(raw_env)
+                ok_env, api_key_env = _validate_env_var_name(cfg_api_key_env)
                 if not ok_env:
                     await self._send_json(writer, 400, {"error": api_key_env}, origin=origin)
                     return
@@ -1321,7 +1406,7 @@ class LocalWebBridge:
                         await self._send_json(writer, 403, {"error": "forbidden_path"}, origin=origin)
                         return
                     if obs_resolved.is_file():
-                        await self._send_static_file(writer, obs_resolved, root_resolved, origin=origin)
+                        await self._send_static_file(writer, obs_resolved, root_resolved, origin=origin, allow_frame=True)
                         return
             await self._send_http(
                 writer,
@@ -1329,6 +1414,7 @@ class LocalWebBridge:
                 _OBS_PLACEHOLDER_HTML.encode("utf-8"),
                 content_type="text/html; charset=utf-8",
                 origin=origin,
+                allow_frame=True,
             )
             return
 
@@ -1400,6 +1486,7 @@ class LocalWebBridge:
         root_resolved: Path,
         *,
         origin: str = "",
+        allow_frame: bool = False,
     ) -> None:
         safe_path = _resolve_within_dist(file_path, root_resolved)
         if safe_path is None:
@@ -1413,7 +1500,7 @@ class LocalWebBridge:
         elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype = f"{ctype}; charset=utf-8"
         data = await asyncio.to_thread(safe_path.read_bytes)
-        await self._send_http(writer, 200, data, content_type=ctype, origin=origin)
+        await self._send_http(writer, 200, data, content_type=ctype, origin=origin, allow_frame=allow_frame)
 
     async def _handle_pair_request(
         self,
@@ -1498,6 +1585,12 @@ class LocalWebBridge:
             with self._pair_lock:
                 if self._pair_session is sess:
                     self._pair_session = None
+            cancel_fn = getattr(self.adapter, "cancel_pairing", None)
+            if callable(cancel_fn):
+                try:
+                    await asyncio.to_thread(cancel_fn, sess.request_id)
+                except Exception:
+                    pass
             await self._send_json(writer, 503, {"error": "pairing_prompt_unavailable"}, origin=origin)
             return
 
@@ -1628,6 +1721,10 @@ class LocalWebBridge:
                 else:
                     sess.status = "cancelled"
                     self._pair_session = None
+                    self._pair_deny_cooldown_until = max(
+                        self._pair_deny_cooldown_until,
+                        time.monotonic() + self._pair_deny_cooldown_s,
+                    )
                     cancelled = True
 
         if forbidden:
@@ -1655,16 +1752,18 @@ class LocalWebBridge:
         if provider not in ("ollama", "lmstudio", "openai_compat"):
             return 400, {"ok": False, "error": "invalid_provider"}
         model = str(params.get("model") or cfg.summary_model or "qwen3.5:9b").strip()
-        raw_base_url = str(
-            params["base_url"] if params.get("base_url") is not None else (cfg.summary_base_url or "")
-        ).strip()
-        ok_url, base_url = _validate_http_base_url(raw_base_url)
+        cfg_base_url = (cfg.summary_base_url or "").strip()
+        cfg_api_key_env = (cfg.summary_api_key_env or "").strip()
+        req_base_url = str(params.get("base_url") or "").strip() if params.get("base_url") is not None else ""
+        if req_base_url and req_base_url != cfg_base_url:
+            return 400, {"ok": False, "error": "summary_base_url cannot be overridden over HTTP; configure it in Desktop Settings"}
+        req_env = str(params.get("api_key_env") or "").strip() if params.get("api_key_env") is not None else ""
+        if req_env and req_env != cfg_api_key_env:
+            return 400, {"ok": False, "error": "summary_api_key_env cannot be overridden over HTTP; configure it in Desktop Settings"}
+        ok_url, base_url = _validate_http_base_url(cfg_base_url)
         if not ok_url:
             return 400, {"ok": False, "error": base_url}
-        raw_env = str(
-            params["api_key_env"] if params.get("api_key_env") is not None else (cfg.summary_api_key_env or "")
-        ).strip()
-        ok_env, api_key_env = _validate_env_var_name(raw_env)
+        ok_env, api_key_env = _validate_env_var_name(cfg_api_key_env)
         if not ok_env:
             return 400, {"ok": False, "error": api_key_env}
         fast_no_think = bool(
@@ -1713,6 +1812,11 @@ class LocalWebBridge:
             try:
                 self.publish("analyzer_status", {"job_id": job_id, "message": "Unloading ASR GPU models..."})
                 await asyncio.to_thread(self.adapter.unload_gpu_models)
+                # Re-snapshot transcript after stop/unload so trailing flushed words are included
+                post_entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
+                post_turns = parse_transcript_lines(post_entries)
+                if post_turns:
+                    turns = post_turns
             except Exception as exc:
                 with self._analysis_lock:
                     self._analysis_active = False
@@ -1783,16 +1887,18 @@ class LocalWebBridge:
             return 400, {"ok": False, "error": "invalid_provider"}
         raw_model = params.get("model")
         model = (str(raw_model) if raw_model is not None else cfg.summary_model).strip()
-        raw_base_url = str(
-            params["base_url"] if params.get("base_url") is not None else (cfg.summary_base_url or "")
-        ).strip()
-        ok_url, base_url = _validate_http_base_url(raw_base_url)
+        cfg_base_url = (cfg.summary_base_url or "").strip()
+        cfg_api_key_env = (cfg.summary_api_key_env or "").strip()
+        req_base_url = str(params.get("base_url") or "").strip() if params.get("base_url") is not None else ""
+        if req_base_url and req_base_url != cfg_base_url:
+            return 400, {"ok": False, "error": "summary_base_url cannot be overridden over HTTP; configure it in Desktop Settings"}
+        req_env = str(params.get("api_key_env") or "").strip() if params.get("api_key_env") is not None else ""
+        if req_env and req_env != cfg_api_key_env:
+            return 400, {"ok": False, "error": "summary_api_key_env cannot be overridden over HTTP; configure it in Desktop Settings"}
+        ok_url, base_url = _validate_http_base_url(cfg_base_url)
         if not ok_url:
             return 400, {"ok": False, "error": base_url}
-        raw_env = str(
-            params["api_key_env"] if params.get("api_key_env") is not None else (cfg.summary_api_key_env or "")
-        ).strip()
-        ok_env, api_key_env = _validate_env_var_name(raw_env)
+        ok_env, api_key_env = _validate_env_var_name(cfg_api_key_env)
         if not ok_env:
             return 400, {"ok": False, "error": api_key_env}
         raw_fast = params.get("fast_no_think")
@@ -1815,6 +1921,14 @@ class LocalWebBridge:
             turns, first_ts, last_ts, _wc = validate_catch_me_up_lines(lines, opts, window_min=window_min)
         except Exception as exc:
             return 400, {"ok": False, "error": str(exc)}
+
+        # Cancel any running desktop Catch Me Up job so concurrent recaps never race on recapMarkdown
+        cancel_fn = getattr(self.adapter, "cancel_recap", None)
+        if callable(cancel_fn):
+            try:
+                await asyncio.to_thread(cancel_fn)
+            except Exception:
+                pass
 
         with self._recap_lock:
             if self._recap_active or (self._recap_thread is not None and self._recap_thread.is_alive()):
@@ -1950,7 +2064,7 @@ class LocalWebBridge:
 
             # Enqueue initial hello snapshot BEFORE registering client so hello is guaranteed first
             try:
-                snap = await asyncio.to_thread(self.adapter.get_state_snapshot)
+                snap = await self._build_state_snapshot()
                 caps = await asyncio.to_thread(self.adapter.get_caption_snapshot)
                 hello = {
                     "type": "hello",
@@ -1965,8 +2079,14 @@ class LocalWebBridge:
                 }
                 hello_bytes = json.dumps(hello, separators=(",", ":"), allow_nan=False).encode("utf-8")
                 client.queue.put_nowait(_ws_encode_frame(0x1, hello_bytes))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("WS hello snapshot failed; closing client %d with 1011: %s", cid, exc)
+                try:
+                    writer.write(_ws_encode_frame(0x8, struct.pack("!H", 1011)))
+                    await writer.drain()
+                except Exception:
+                    pass
+                return
 
             self._clients[cid] = client
             self._ws_clients_count = len(self._clients)

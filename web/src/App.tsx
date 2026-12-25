@@ -58,14 +58,18 @@ export function App(): React.ReactElement {
   const isHostedOrigin = !isLocalLoopbackHost(window.location.hostname);
   // Cached once outside render so React.StrictMode double-invocation never drops #pair=<token>.
   const initialPair = getInitialUrlPairHash();
-  const resolvedInitBridge = initialPair
-    ? initialPair.bridgeUrl
-      ? normalizeBridgeUrl(initialPair.bridgeUrl)
-      : isHostedOrigin
-        ? "http://127.0.0.1:8765"
-        : getDefaultBridgeUrl()
-    : getDefaultBridgeUrl();
-  const resolvedInitToken = initialPair?.token || getStoredToken(resolvedInitBridge);
+  const initialAutoBridge =
+    initialPair && !initialPair.isRemoteBridge
+      ? initialPair.bridgeUrl
+        ? normalizeBridgeUrl(initialPair.bridgeUrl)
+        : isHostedOrigin
+          ? "http://127.0.0.1:8765"
+          : getDefaultBridgeUrl()
+      : getDefaultBridgeUrl();
+  const resolvedInitBridge = initialAutoBridge;
+  const resolvedInitToken =
+    (initialPair && !initialPair.isRemoteBridge ? initialPair.token : "") ||
+    getStoredToken(resolvedInitBridge);
 
   const [bridgeUrl, setBridgeUrl] = useState(resolvedInitBridge);
   const [token, setToken] = useState(resolvedInitToken);
@@ -81,13 +85,17 @@ export function App(): React.ReactElement {
   const [showWizard, setShowWizard] = useState(false);
   const [toast, setToast] = useState("");
 
-  // Analyzer live WS stream state (persists across tab switches)
+  // Analyzer live WS stream & form state (persists across tab switches)
   const [anRunning, setAnRunning] = useState(false);
   const [anStatus, setAnStatus] = useState("");
   const [anMarkdown, setAnMarkdown] = useState("");
   const [anError, setAnError] = useState("");
+  const [anSpeakerFocusId, setAnSpeakerFocusId] = useState("");
+  const [anIsolateSpeaker, setAnIsolateSpeaker] = useState(false);
+  const [anCustomPrompt, setAnCustomPrompt] = useState("");
+  const anJobIdRef = useRef<number | null>(null);
 
-  // Catch Me Up live recap WS stream state (#5, always visible side-by-side)
+  // Catch Me Up live recap WS stream state (#5, always visible side-by-side on Transcript)
   const [recapRunning, setRecapRunning] = useState(false);
   const [recapStatus, setRecapStatus] = useState("");
   const [recapMarkdown, setRecapMarkdown] = useState("");
@@ -101,14 +109,28 @@ export function App(): React.ReactElement {
 
   const toastTimerRef = useRef<number | null>(null);
   const probeSeqRef = useRef(0);
+  const remotePairPromptedRef = useRef(false);
   const captionStageRef = useRef<HTMLDivElement | null>(null);
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
 
   useEffect(() => {
-    if (initialPair?.token) {
-      saveBridgeUrl(resolvedInitBridge);
-      saveStoredToken(resolvedInitBridge, initialPair.token);
+    if (!initialPair?.token) return;
+    if (initialPair.isRemoteBridge && initialPair.bridgeUrl) {
+      if (remotePairPromptedRef.current) return;
+      remotePairPromptedRef.current = true;
+      const ok = window.confirm(
+        `Connect Rhythm-ASR Web UI to remote (non-local) bridge?\n\n${initialPair.bridgeUrl}\n\nOnly click OK if you trust this Tailscale or LAN host.`
+      );
+      if (ok) {
+        const norm = saveBridgeUrl(initialPair.bridgeUrl);
+        saveStoredToken(norm, initialPair.token);
+        setBridgeUrl(norm);
+        setToken(initialPair.token);
+      }
+      return;
     }
+    saveBridgeUrl(resolvedInitBridge);
+    saveStoredToken(resolvedInitBridge, initialPair.token);
   }, [initialPair, resolvedInitBridge]);
 
   const notify = useCallback((msg: string) => {
@@ -181,6 +203,12 @@ export function App(): React.ReactElement {
     const onHashChange = () => {
       const paired = consumeUrlPairHash();
       if (!paired) return;
+      if (paired.isRemoteBridge && paired.bridgeUrl) {
+        const ok = window.confirm(
+          `Connect Rhythm-ASR Web UI to remote (non-local) bridge?\n\n${paired.bridgeUrl}\n\nOnly click OK if you trust this Tailscale or LAN host.`
+        );
+        if (!ok) return;
+      }
       const targetUrl = paired.bridgeUrl
         ? saveBridgeUrl(paired.bridgeUrl)
         : isHostedOrigin
@@ -222,10 +250,23 @@ export function App(): React.ReactElement {
         switch (ev.type) {
           case "hello": {
             if (data.state && typeof data.state === "object") {
+              const st = data.state as StateSnapshot;
               setSnapshot((prev) => ({
                 ...(prev || ({} as StateSnapshot)),
-                ...(data.state as StateSnapshot),
+                ...st,
               }));
+              if (typeof st.analysis_running === "boolean") {
+                setAnRunning(st.analysis_running);
+                if (!st.analysis_running) {
+                  anJobIdRef.current = null;
+                }
+              }
+              if (typeof st.recap_running === "boolean") {
+                setRecapRunning(st.recap_running);
+                if (!st.recap_running) {
+                  recapJobIdRef.current = null;
+                }
+              }
             }
             if (Array.isArray(data.captions)) {
               setCaptions(data.captions as CaptionLine[]);
@@ -241,8 +282,19 @@ export function App(): React.ReactElement {
           }
           case "transcript_line": {
             const count = typeof data.count === "number" ? data.count : undefined;
-            if (count !== undefined) {
-              setSnapshot((prev) => (prev ? { ...prev, transcript_count: count } : prev));
+            const boundFn = typeof data.bound_filename === "string" ? data.bound_filename : undefined;
+            const hasUns = typeof data.has_unsaved === "boolean" ? data.has_unsaved : undefined;
+            if (count !== undefined || boundFn !== undefined || hasUns !== undefined) {
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      transcript_count: count !== undefined ? count : prev.transcript_count,
+                      bound_filename: boundFn !== undefined ? boundFn : prev.bound_filename,
+                      has_unsaved: hasUns !== undefined ? hasUns : prev.has_unsaved,
+                    }
+                  : prev
+              );
             }
             setTranscriptRev((r) => r + 1);
             break;
@@ -261,6 +313,7 @@ export function App(): React.ReactElement {
                   }
                 : prev
             );
+            setTranscriptRev((r) => r + 1);
             break;
           }
           case "status": {
@@ -296,16 +349,34 @@ export function App(): React.ReactElement {
             break;
           }
           case "analyzer_status": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && anJobIdRef.current !== null && jid < anJobIdRef.current) {
+              break;
+            }
+            if (jid !== null && anJobIdRef.current !== jid) {
+              anJobIdRef.current = jid;
+              setAnMarkdown("");
+              setAnError("");
+            }
+            setAnRunning(true);
             if (typeof data.message === "string") setAnStatus(data.message);
             break;
           }
           case "analyzer_chunk": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && anJobIdRef.current !== null && jid !== anJobIdRef.current) {
+              break;
+            }
             if (typeof data.token === "string") {
               setAnMarkdown((prev) => prev + data.token);
             }
             break;
           }
           case "analyzer_done": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && anJobIdRef.current !== null && jid !== anJobIdRef.current) {
+              break;
+            }
             setAnRunning(false);
             setAnStatus("Analysis complete");
             if (typeof data.markdown === "string") {
@@ -314,6 +385,10 @@ export function App(): React.ReactElement {
             break;
           }
           case "analyzer_error": {
+            const jid = typeof data.job_id === "number" ? data.job_id : null;
+            if (jid !== null && anJobIdRef.current !== null && jid !== anJobIdRef.current) {
+              break;
+            }
             setAnRunning(false);
             const cancelled = Boolean(data.cancelled);
             setAnStatus(cancelled ? "Cancelled" : "Failed");
@@ -471,7 +546,10 @@ export function App(): React.ReactElement {
       setAnStatus("Starting analysis...");
       setAnRunning(true);
       try {
-        await client.runAction("analyze", params);
+        const res = await client.runAction("analyze", params);
+        if (typeof res.job_id === "number") {
+          anJobIdRef.current = res.job_id;
+        }
       } catch (err) {
         setAnRunning(false);
         setAnStatus("");
@@ -524,6 +602,16 @@ export function App(): React.ReactElement {
     setToken("");
     setSnapshot(null);
     setCaptions([]);
+    setAnRunning(false);
+    setAnStatus("");
+    setAnMarkdown("");
+    setAnError("");
+    anJobIdRef.current = null;
+    setRecapRunning(false);
+    setRecapStatus("");
+    setRecapMarkdown("");
+    setRecapError("");
+    recapJobIdRef.current = null;
     setConnMode("unpaired");
     notify("Disconnected from Rhythm-ASR.");
   };
@@ -602,7 +690,8 @@ export function App(): React.ReactElement {
 
   const captionView = useMemo(() => {
     const cfg = snapshot?.config;
-    const fontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
+    const rawFontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
+    const fontSize = Math.min(26, rawFontSize);
     const lineHeight = Math.max(0.8, Math.min(3.0, Number(cfg?.line_spacing) || 1.35));
     const minCapLines = cfg?.dual_subtitles_enabled ? 2 : 1;
     const maxLines = Math.max(minCapLines, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
@@ -855,6 +944,7 @@ export function App(): React.ReactElement {
         />
       ) : (
         <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
+          {activeTab === "transcript" ? (
           <div className="live-monitor-row live-monitor-split">
             <section className="caption-strip" aria-label="Live captions monitor">
               <div className="caption-strip-head">
@@ -919,13 +1009,13 @@ export function App(): React.ReactElement {
                       margin: captionView.linesMargin,
                       textAlign: captionView.align,
                       fontFamily: captionView.fontFamily,
-                      fontSize: `${captionView.fontSize}px`,
+                      "--caption-fs": `${captionView.fontSize}px`,
                       lineHeight: captionView.lineHeight,
                       fontWeight: captionView.bold ? 700 : 400,
                       fontStyle: captionView.italic ? "italic" : "normal",
                       textTransform: captionView.uppercase ? "uppercase" : "none",
                       opacity: captionView.textOpacity,
-                    }}
+                    } as React.CSSProperties}
                   >
                     {captionView.visibleLines.map((ln, idx) => {
                       const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
@@ -974,10 +1064,7 @@ export function App(): React.ReactElement {
             {(() => {
               const activeMin = Math.max(
                 1,
-                Math.min(
-                  30,
-                  Number(recapMeta.windowMin) || Number(snapshot.config.recap_window_min) || 5
-                )
+                Math.min(30, Number(snapshot.config.recap_window_min) || 5)
               );
               const minOpts: number[] = [...RECAP_PRESET_MINUTES];
               if (!minOpts.includes(activeMin)) {
@@ -1059,6 +1146,7 @@ export function App(): React.ReactElement {
               );
             })()}
           </div>
+          ) : null}
 
           {activeTab === "transcript" ? (
             <div
@@ -1069,13 +1157,10 @@ export function App(): React.ReactElement {
             >
               <VirtualLog
                 client={client}
+                theme={currentTheme}
                 transcriptCount={snapshot.transcript_count}
                 transcriptRev={transcriptRev}
                 loggingEnabled={snapshot.logging_enabled}
-                replayBufferEnabled={Boolean(snapshot.config.replay_buffer_enabled)}
-                replayBufferSeconds={Number(snapshot.config.replay_buffer_seconds) || 60}
-                recapWindowMin={Number(snapshot.config.recap_window_min) || 5}
-                recapRunning={recapRunning}
                 keywordWatchEnabled={Boolean(snapshot.config.keyword_watch_enabled)}
                 keywordWatchTerms={snapshot.config.keyword_watch_terms || ""}
                 boundFilename={snapshot.bound_filename}
@@ -1083,13 +1168,8 @@ export function App(): React.ReactElement {
                 speakers={snapshot.speakers}
                 onToggleLogging={() => void handleAction("toggle_logging")}
                 onSaveTranscript={(fn) => void handleAction("save_transcript", { filename: fn })}
-                onSaveReplayClip={() =>
-                  void handleAction("save_replay_clip", {
-                    seconds: Number(snapshot.config.replay_buffer_seconds) || 60,
-                  })
-                }
-                onCatchMeUp={() => void handleStartRecap()}
                 onClearTranscript={() => void handleAction("clear_transcript")}
+                onAction={handleAction}
                 onNotify={notify}
               />
             </div>
@@ -1118,6 +1198,12 @@ export function App(): React.ReactElement {
                 statusText={anStatus}
                 markdown={anMarkdown}
                 errorText={anError}
+                speakerFocusId={anSpeakerFocusId}
+                onSpeakerFocusIdChange={setAnSpeakerFocusId}
+                isolateSpeaker={anIsolateSpeaker}
+                onIsolateSpeakerChange={setAnIsolateSpeaker}
+                customPrompt={anCustomPrompt}
+                onCustomPromptChange={setAnCustomPrompt}
                 onPatchConfig={(p) => void handlePatchConfig(p)}
                 onStartAnalyze={handleStartAnalyze}
                 onCancelAnalyze={handleCancelAnalyze}

@@ -19,6 +19,7 @@ Features:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 _LINE_SP_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+([^:\[\]\r\n]{1,48}):\s+(.*)$")
 _LINE_TS_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+(.*)$")
@@ -406,6 +408,39 @@ def split_turns_into_chunks(turns: list[TranscriptTurn], max_chars: int = MAP_CH
     return chunks
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects on LLM endpoints to prevent cross-host SSRF / credential leaks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect blocked for LLM endpoint security",
+            headers,
+            fp,
+        )
+
+
+_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LLM_API_KEY_ENV_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,119}_API_KEY$")
+
+
+def _validate_endpoint_host(url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"Invalid LLM endpoint URL: {url!r}")
+    host = parts.hostname.strip().lower().rstrip(".")
+    if host == "metadata.google.internal":
+        raise ValueError(f"Blocked cloud metadata host in LLM endpoint URL: {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+        raise ValueError(f"Blocked non-routable or metadata IP in LLM endpoint URL: {host!r}")
+    return url
+
+
 def _resolve_endpoint(provider: str, base_url: str) -> str:
     p = (provider or "ollama").strip().lower()
     raw = (base_url or "").strip().rstrip("/")
@@ -416,18 +451,19 @@ def _resolve_endpoint(provider: str, base_url: str) -> str:
     if p == "openai_compat":
         if not raw:
             raise ValueError("Enter a Custom OpenAI-compatible Base URL (e.g. https://api.openai.com/v1).")
-        return raw
-    return raw or DEFAULT_OLLAMA_URL
+        return _validate_endpoint_host(raw)
+    return _validate_endpoint_host(raw) if raw else DEFAULT_OLLAMA_URL
 
 
 def _auth_headers(provider: str, api_key_env: str) -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     env_name = (api_key_env or "").strip()
     if env_name and provider == "openai_compat":
-        val = (
-            os.environ.get(env_name)
-            or ""
-        ).strip()
+        if not _LLM_API_KEY_ENV_RE.match(env_name):
+            raise ValueError(
+                f"API key environment variable {env_name!r} must end with _API_KEY (e.g. OPENAI_API_KEY)."
+            )
+        val = (os.environ.get(env_name) or "").strip()
         if val:
             headers["Authorization"] = f"Bearer {val}"
     return headers
@@ -442,7 +478,7 @@ def list_backend_models(provider: str, base_url: str = "", api_key_env: str = ""
     else:
         url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
     req = urllib.request.Request(url, headers=_auth_headers(p, api_key_env), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     if p == "ollama":
         models = [str(m.get("name", "")).strip() for m in data.get("models", []) if isinstance(m, dict)]
@@ -525,6 +561,7 @@ def _stream_chat_request(
     user_prompt: str,
     fast_no_think: bool,
     num_ctx: int = 16384,
+    num_predict: int | None = None,
     keep_alive: int | str = 0,
     timeout: float = 300.0,
     cancel_evt: threading.Event | None = None,
@@ -540,12 +577,15 @@ def _stream_chat_request(
 
     if p == "ollama":
         url = f"{base}/api/chat"
+        oll_opts: dict[str, object] = {"temperature": 0.2, "num_ctx": int(num_ctx)}
+        if num_predict is not None and int(num_predict) > 0:
+            oll_opts["num_predict"] = int(num_predict)
         payload: dict[str, object] = {
             "model": model,
             "messages": messages,
             "stream": True,
             "keep_alive": keep_alive,  # 0 on final call releases GPU VRAM back to Rhythm-ASR
-            "options": {"temperature": 0.2, "num_ctx": int(num_ctx)},
+            "options": oll_opts,
         }
         if fast_no_think:
             payload["think"] = False
@@ -557,13 +597,16 @@ def _stream_chat_request(
             "stream": True,
             "temperature": 0.2,
         }
+        if num_predict is not None and int(num_predict) > 0:
+            payload["max_tokens"] = int(num_predict)
 
     def _execute(body_dict: dict[str, object]) -> str:
         raw_body = json.dumps(body_dict).encode("utf-8")
         req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
         stripper = _ThinkStripper(strip_think=fast_no_think)
         chunks: list[str] = []
-        with urllib.request.urlopen(req, timeout=max(1.0, float(timeout))) as resp:
+        raw_chunks: list[str] = []
+        with _HTTP_OPENER.open(req, timeout=max(1.0, float(timeout))) as resp:
             for raw_line in resp:
                 if cancel_evt is not None and cancel_evt.is_set():
                     raise InterruptedError("Analysis cancelled by user.")
@@ -576,6 +619,7 @@ def _stream_chat_request(
                         raise RuntimeError(str(obj["error"]))
                     tok = str((obj.get("message") or {}).get("content") or "")
                     if tok:
+                        raw_chunks.append(tok)
                         vis = stripper.feed(tok)
                         if vis:
                             chunks.append(vis)
@@ -595,6 +639,7 @@ def _stream_chat_request(
                         delta = choices[0].get("delta") or {}
                         tok = str(delta.get("content") or "")
                         if tok:
+                            raw_chunks.append(tok)
                             vis = stripper.feed(tok)
                             if vis:
                                 chunks.append(vis)
@@ -605,7 +650,15 @@ def _stream_chat_request(
             chunks.append(tail)
             if on_token is not None:
                 on_token(tail)
-        return clean_llm_output("".join(chunks), strip_think=fast_no_think)
+        cleaned = clean_llm_output("".join(chunks), strip_think=fast_no_think)
+        if not cleaned and raw_chunks:
+            # Fallback if a model emitted an unclosed <think> tag and stripped 100% of tokens
+            fallback_txt = re.sub(r"</?think>", "", "".join(raw_chunks), flags=re.IGNORECASE).strip()
+            if fallback_txt:
+                if on_token is not None:
+                    on_token(fallback_txt)
+                return fallback_txt
+        return cleaned
 
     try:
         return _execute(payload)
@@ -759,6 +812,68 @@ def run_analysis(
             )
             chunk_notes.append(f"### Chunk {idx}/{len(chunks)} [{ch_first} - {ch_last}]\n{note}")
 
+        # Recursively condense oversized chunk notes so multi-hour Spaces never overflow reduce context
+        reduce_pass = 1
+        while len("\n\n".join(chunk_notes)) > SINGLE_PASS_MAX_CHARS and len(chunk_notes) > 1 and reduce_pass <= 4:
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise InterruptedError("Analysis cancelled by user.")
+            if on_status is not None:
+                on_status(f"Condensing {len(chunk_notes)} chunk notes (pass {reduce_pass})...")
+            next_notes: list[str] = []
+            cur_group: list[str] = []
+            cur_chars = 0
+            for note_item in chunk_notes:
+                if cur_group and cur_chars + len(note_item) + 2 > MAP_CHUNK_MAX_CHARS:
+                    grp_prompt = (
+                        "Condense and merge these chronological transcript chunk notes into one tighter note "
+                        "preserving all key facts, speaker names, and [HH:MM:SS] timestamps.\n\n"
+                        + "\n\n".join(cur_group)
+                    )
+                    condensed = _stream_chat_request(
+                        provider=options.provider,
+                        model=options.model,
+                        base_url=options.base_url,
+                        api_key_env=options.api_key_env,
+                        system_prompt=sys_prompt,
+                        user_prompt=grp_prompt,
+                        fast_no_think=options.fast_no_think,
+                        num_ctx=16384,
+                        keep_alive="2m",
+                        cancel_evt=cancel_evt,
+                        on_token=None,
+                    )
+                    next_notes.append(condensed)
+                    cur_group = [note_item]
+                    cur_chars = len(note_item)
+                else:
+                    cur_group.append(note_item)
+                    cur_chars += len(note_item) + 2
+            if cur_group:
+                if len(cur_group) == 1 and next_notes:
+                    next_notes.append(cur_group[0])
+                else:
+                    grp_prompt = (
+                        "Condense and merge these chronological transcript chunk notes into one tighter note "
+                        "preserving all key facts, speaker names, and [HH:MM:SS] timestamps.\n\n"
+                        + "\n\n".join(cur_group)
+                    )
+                    condensed = _stream_chat_request(
+                        provider=options.provider,
+                        model=options.model,
+                        base_url=options.base_url,
+                        api_key_env=options.api_key_env,
+                        system_prompt=sys_prompt,
+                        user_prompt=grp_prompt,
+                        fast_no_think=options.fast_no_think,
+                        num_ctx=16384,
+                        keep_alive="2m",
+                        cancel_evt=cancel_evt,
+                        on_token=None,
+                    )
+                    next_notes.append(condensed)
+            chunk_notes = next_notes
+            reduce_pass += 1
+
         if on_status is not None:
             on_status(f"Synthesizing final report across {len(chunks)} chunks...")
         sections_md = _section_instructions(llm_mods, options.speaker_focus, options.custom_prompt)
@@ -850,11 +965,16 @@ def build_catch_me_up_prompts(turns: list[TranscriptTurn], window_min: int = 5) 
     first_ts = next((t.stamp for t in turns if t.stamp), "-")
     last_ts = next((t.stamp for t in reversed(turns) if t.stamp), "-")
     body = "\n".join(t.format_line() for t in turns)
+    trunc_note = ""
     if len(body) > RECAP_MAX_CHARS:
         # Keep the newest portion so small fast context windows stay snappy
         trimmed = body[-RECAP_MAX_CHARS:]
         nl = trimmed.find("\n")
         body = trimmed[nl + 1 :] if nl != -1 else trimmed
+        m_first = _LINE_TS_RE.match(body.split("\n", 1)[0])
+        if m_first:
+            first_ts = m_first.group(1)
+        trunc_note = " (oldest lines trimmed to fit fast recap window)"
 
     sys_prompt = (
         "You are a fast, factual live-conversation recap assistant. "
@@ -863,7 +983,7 @@ def build_catch_me_up_prompts(turns: list[TranscriptTurn], window_min: int = 5) 
         "Output EXACTLY 3 concise Markdown bullet points and nothing else (no greeting, no title, no closing line, no em dashes)."
     )
     user_prompt = (
-        f"Summarize the last {w_min} minutes ([{first_ts} - {last_ts}]; speakers: {sp_list}) "
+        f"Summarize the last {w_min} minutes ([{first_ts} - {last_ts}]{trunc_note}; speakers: {sp_list}) "
         f"into EXACTLY 3 crisp Markdown bullets:\n"
         f"1. **Topic & Who Spoke:** What is being discussed right now and who led the conversation.\n"
         f"2. **Key Points & Arguments:** The main claims, answers, or developments.\n"
@@ -992,7 +1112,10 @@ def translate_utterance_llm(
         f"If the text inside <utterance> is already completely in {tgt_name}, output NOTHING (empty response). "
         f"Output ONLY the single translated subtitle line: no XML tags, no surrounding quotes, no prefixes, no notes, no em dashes."
     )
-    delimited_user = f"<utterance>\n{src_text}\n</utterance>"
+    safe_src = re.sub(r"</?utterance>", "", src_text, flags=re.IGNORECASE).strip()
+    if not safe_src:
+        return ""
+    delimited_user = f"<utterance>\n{safe_src}\n</utterance>"
     out = _stream_chat_request(
         provider=provider,
         model=model,
@@ -1002,6 +1125,7 @@ def translate_utterance_llm(
         user_prompt=delimited_user,
         fast_no_think=True,
         num_ctx=2048,
+        num_predict=160,
         keep_alive=keep_alive,
         timeout=timeout,
         cancel_evt=cancel_evt,

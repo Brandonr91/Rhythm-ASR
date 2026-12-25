@@ -26,6 +26,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import asdict
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import quote
@@ -565,8 +566,11 @@ class CaptureWorker(QObject):
         self.diarizer = diarizer
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._sp_load_thread: threading.Thread | None = None
         self._engine: ParakeetUnifiedEngine | None = None
         self._loaded_provider: str = ""
+        self._engine_cfg_lock = threading.Lock()
+        self._pending_engine_cfg: tuple[int, int, bool] | None = None
         self._utt_lock = threading.Lock()
         self._utt_chunks: list[np.ndarray] = []
         self._utt_len: int = 0
@@ -646,6 +650,10 @@ class CaptureWorker(QObject):
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
+        sp_th = self._sp_load_thread
+        if sp_th is not None and sp_th.is_alive():
+            sp_th.join(timeout=2.0)
+        self._sp_load_thread = None
         self._active_label = ""
         self.clear_utterance_audio()
         self.replay_buf.clear()
@@ -665,20 +673,26 @@ class CaptureWorker(QObject):
             self._loaded_provider = ""
 
     def apply_live_engine_params(self) -> None:
-        if self._engine is not None:
+        step_chunks = int(self.cfg.step_chunks)
+        right_frames = int(self.cfg.right_frames)
+        use_agc = bool(self.cfg.use_agc)
+        if self.running and self._thread is not None and self._thread.is_alive():
+            with self._engine_cfg_lock:
+                self._pending_engine_cfg = (step_chunks, right_frames, use_agc)
+        elif self._engine is not None:
             self._engine.configure(
-                min_chunks=self.cfg.step_chunks,
-                right_frames=self.cfg.right_frames,
-                use_agc=self.cfg.use_agc,
+                min_chunks=step_chunks,
+                right_frames=right_frames,
+                use_agc=use_agc,
             )
-            if self.running and self._active_label:
-                ep_short = "GPU" if self._engine.active_provider == "CUDAExecutionProvider" else "CPU"
-                step_ms = int(self._engine.min_chunks) * 80
-                look_ms = int(self._engine.right_frames) * 10
-                self.state_changed.emit(
-                    "live",
-                    f"Listening: {self._active_label} ({ep_short} {step_ms}ms+{look_ms}ms, {self._active_block_ms}ms block{self._active_sp_tag})",
-                )
+        if self._engine is not None and self.running and self._active_label:
+            ep_short = "GPU" if self._engine.active_provider == "CUDAExecutionProvider" else "CPU"
+            step_ms = step_chunks * 80
+            look_ms = right_frames * 10
+            self.state_changed.emit(
+                "live",
+                f"Listening: {self._active_label} ({ep_short} {step_ms}ms+{look_ms}ms, {self._active_block_ms}ms block{self._active_sp_tag})",
+            )
 
     def _ensure_engine(self) -> ParakeetUnifiedEngine:
         if self._engine is not None and self._loaded_provider == self.cfg.provider:
@@ -755,6 +769,7 @@ class CaptureWorker(QObject):
                         daemon=True,
                         name="parakeet-speaker-loader",
                     )
+                    self._sp_load_thread = sp_load_thread
                     sp_load_thread.start()
             else:
                 sp_load_done.set()
@@ -837,6 +852,17 @@ class CaptureWorker(QObject):
                             r_rms_peak = -96.0
                             r_clips = 0
                             while not self._stop_evt.is_set():
+                                pending_cfg = None
+                                with self._engine_cfg_lock:
+                                    if self._pending_engine_cfg is not None:
+                                        pending_cfg = self._pending_engine_cfg
+                                        self._pending_engine_cfg = None
+                                if pending_cfg is not None:
+                                    engine.configure(
+                                        min_chunks=pending_cfg[0],
+                                        right_frames=pending_cfg[1],
+                                        use_agc=pending_cfg[2],
+                                    )
                                 raw = stream.read(frames, exception_on_overflow=False)
                                 pcm = np.frombuffer(raw, dtype=np.float32)
                                 if ch > 1:
@@ -1705,7 +1731,7 @@ class QtBridgeAdapter(QObject):
                 self._pending_futures.discard(fut)
 
     def get_config(self) -> OverlayConfig:
-        return self.ctrl.cfg
+        return OverlayConfig(**asdict(self.ctrl.cfg))
 
     def get_vram_mb(self) -> int:
         if self._cached_vram_mb is None:
@@ -1884,19 +1910,25 @@ class QtBridgeAdapter(QObject):
                 if not src or not tgt or src == tgt:
                     raise ValueError("distinct source_id and target_id are required")
                 ok = c.merge_speakers(src, tgt)
-                return {"ok": bool(ok)}
+                if not ok:
+                    return {"ok": False, "status": 400, "error": "Could not merge selected speakers."}
+                return {"ok": True}
             if action == "save_voiceprint":
                 sid = str(params.get("speaker_id") or "").strip()
                 if not sid:
                     raise ValueError("speaker_id is required")
                 ok = c.save_speaker_voiceprint(sid)
-                return {"ok": bool(ok)}
+                if not ok:
+                    return {"ok": False, "status": 400, "error": "Could not save voiceprint yet (needs speech or voiceprints.json error)."}
+                return {"ok": True}
             if action == "delete_voiceprint":
                 name = str(params.get("name") or "").strip()
                 if not name:
                     raise ValueError("name is required")
                 ok = c.delete_speaker_voiceprint(name)
-                return {"ok": bool(ok)}
+                if not ok:
+                    return {"ok": False, "status": 400, "error": f"Saved voiceprint {name!r} was not found."}
+                return {"ok": True}
             if action == "reset_speakers":
                 c.reset_speakers()
                 return {"ok": True}
@@ -1922,7 +1954,10 @@ class QtBridgeAdapter(QObject):
             if action == "save_replay_clip":
                 raw_sec = params.get("seconds")
                 sec_arg = int(raw_sec) if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) else None
-                return c.save_replay_clip(seconds=sec_arg)
+                res = c.save_replay_clip(seconds=sec_arg)
+                if isinstance(res, dict):
+                    res = {k: v for k, v in res.items() if k not in ("wav_path", "txt_path")}
+                return res
             if action == "apply_look_preset":
                 name = str(params.get("name") or "").strip()
                 if not apply_look_preset(c.cfg, name):
@@ -1941,9 +1976,9 @@ class QtBridgeAdapter(QObject):
 
 
 class OverlayApp(QObject):
-    transcript_refined = Signal(int, str)
-    transcript_translated = Signal(int, str, str)
-    speaker_polished = Signal(int, str)
+    transcript_refined = Signal(int, str, int)
+    transcript_translated = Signal(int, str, str, int)
+    speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
 
     def __init__(self, qapp: QApplication) -> None:
@@ -1962,7 +1997,7 @@ class OverlayApp(QObject):
             model_choice=self.cfg.speaker_model,
             provider=self.cfg.provider,
             use_vad=self.cfg.speaker_use_vad,
-            on_utterance_speaker=self.speaker_polished.emit,
+            on_utterance_speaker=lambda idx, sp, gen: self.speaker_polished.emit(idx, sp, gen),
             on_speaker_merged=self.speaker_merged.emit,
         )
         self.refiner = TranscriptRefiner(
@@ -1974,8 +2009,8 @@ class OverlayApp(QObject):
             dual_subtitles_enabled=self.cfg.dual_subtitles_enabled,
             target_language=self.cfg.target_language,
             dual_translator=self.cfg.dual_translator,
-            on_refined=self.transcript_refined.emit,
-            on_translated=self.transcript_translated.emit,
+            on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
+            on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             llm_translate_fn=self._translate_via_llm,
         )
         self._turn_start_seq: int = self.buffer.current_seq()
@@ -2147,6 +2182,8 @@ class OverlayApp(QObject):
                 "action": action,
                 "count": self.transcript.record_count,
                 "tail_line": tail[0] if tail else "",
+                "bound_filename": self.transcript.bound_filename,
+                "has_unsaved": self.transcript.has_unsaved,
             },
         )
 
@@ -2516,7 +2553,9 @@ class OverlayApp(QObject):
         return False
 
     def reset_speakers(self) -> None:
+        self.diarizer.clear_pending_utterances()
         self.diarizer.reset(keep_saved=True)
+        self._turn_spans.clear()
         self.buffer.clear()
         self._set_overlay_lines([])
         if self.settings_win and self.settings_win.isVisible():
@@ -2569,6 +2608,7 @@ class OverlayApp(QObject):
         """Open compact native Catch Me Up popup and mirror live recap stream to Web PWA without pausing."""
         w_min = max(1, min(30, int(window_min if window_min is not None else self.cfg.recap_window_min)))
         self._cancel_desktop_recap()
+        self.web_bridge._cancel_recap_job()
 
         if self._recap_dialog is None:
             self._recap_dialog = CatchMeUpDialog(
@@ -2690,6 +2730,7 @@ class OverlayApp(QObject):
 
     def clear_transcript(self) -> None:
         self.refiner.bump_epoch()
+        self.diarizer.clear_pending_utterances()
         self.transcript.clear()
         self._kw_tracker.reset()
         self._turn_spans.clear()
@@ -3108,14 +3149,15 @@ class OverlayApp(QObject):
         tgt_lang: str,
         cancel_evt: threading.Event | None = None,
     ) -> str:
+        cfg_snap = self.bridge_adapter.get_config()
         return translate_utterance_llm(
             text,
             source_lang=src_lang,
             target_lang=tgt_lang,
-            provider=self.cfg.summary_provider,
-            model=self.cfg.summary_model,
-            base_url=self.cfg.summary_base_url,
-            api_key_env=self.cfg.summary_api_key_env,
+            provider=cfg_snap.summary_provider,
+            model=cfg_snap.summary_model,
+            base_url=cfg_snap.summary_base_url,
+            api_key_env=cfg_snap.summary_api_key_env,
             keep_alive="5m",
             timeout=12.0,
             cancel_evt=cancel_evt,
@@ -3276,9 +3318,17 @@ class OverlayApp(QObject):
                             fallback_speaker=sp_label,
                             body_only=False,
                         )
+                if self.cfg.dual_subtitles_enabled and len(finalized) > 1:
+                    for earlier_idx, _earlier_line in finalized[:-1]:
+                        if earlier_idx >= 0:
+                            earlier_txt = self._get_turn_pass1_text(earlier_idx)
+                            if earlier_txt:
+                                self.refiner.submit_text_translation(earlier_idx, earlier_txt)
                 self._maybe_submit_refine(last_idx)
 
-    def _on_transcript_refined(self, entry_idx: int, polished_text: str) -> None:
+    def _on_transcript_refined(self, entry_idx: int, polished_text: str, job_epoch: int) -> None:
+        if job_epoch != self.refiner.current_epoch():
+            return
         updated = self.transcript.replace_entry_text(entry_idx, polished_text, self.cfg)
         if updated:
             if self.settings_win and self.settings_win.isVisible():
@@ -3307,7 +3357,9 @@ class OverlayApp(QObject):
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
                 self._render_buffer()
 
-    def _on_transcript_translated(self, entry_idx: int, translated_text: str, lang_code: str) -> None:
+    def _on_transcript_translated(self, entry_idx: int, translated_text: str, lang_code: str, job_epoch: int) -> None:
+        if job_epoch != self.refiner.current_epoch():
+            return
         if not self.cfg.dual_subtitles_enabled or not translated_text:
             return
         updated: str | None = None
@@ -3340,7 +3392,9 @@ class OverlayApp(QObject):
             if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
                 self._render_buffer()
 
-    def _on_speaker_polished(self, entry_idx: int, speaker_id: str) -> None:
+    def _on_speaker_polished(self, entry_idx: int, speaker_id: str, job_gen: int) -> None:
+        if job_gen != self.diarizer.eval_gen:
+            return
         if not self.cfg.speaker_id_enabled or not speaker_id:
             return
         if entry_idx in self._turn_spans:
@@ -3517,6 +3571,7 @@ class OverlayApp(QObject):
         self.worker.replay_buf.clear()
         self.worker.unload_engine()
         self.diarizer.unload()
+        self.refiner.stop()
         self.refiner.unload()
         self.transcript.force_flush(self.cfg, logging_enabled=bool(self.cfg.transcript_logging_enabled))
         self.transcript.close()

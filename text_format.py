@@ -272,7 +272,7 @@ def list_vocab_packs(packs_dir: Path = VOCAB_PACKS_DIR) -> list[VocabPackInfo]:
         if not p.is_file():
             continue
         try:
-            raw = p.read_text(encoding="utf-8")
+            raw = p.read_text(encoding="utf-8-sig")
         except Exception:
             continue
         title = ""
@@ -311,7 +311,7 @@ def load_vocab_pack_text(pack_id: str, packs_dir: Path = VOCAB_PACKS_DIR) -> str
         path = packs_dir / f"{pack_id.strip()}.vocab"
         if not path.is_file():
             return ""
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8-sig")
     except Exception:
         return ""
 
@@ -1321,6 +1321,11 @@ class TranscriptLogger:
         if not cleaned:
             return None
         rec = self._records[entry_index]
+        # Guard against severe Pass 2 truncation or runaway hallucination dropping Pass 1 words
+        old_words = len(rec.text.split())
+        new_words = len(cleaned.split())
+        if old_words >= 6 and (new_words < int(old_words * 0.35) or new_words > int(old_words * 3.5)):
+            return None
         if entry_index > 0:
             prev_rec = self._records[entry_index - 1]
             within_turn = (
@@ -1453,9 +1458,16 @@ class TranscriptLogger:
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(target.suffix + ".tmp")
-            with tmp.open("w", encoding="utf-8", newline="\n") as f:
-                f.write(payload)
-            tmp.replace(target)
+            try:
+                with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(payload)
+                tmp.replace(target)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
             if seq > self._disk_written_seq:
                 self._disk_written_seq = seq
 

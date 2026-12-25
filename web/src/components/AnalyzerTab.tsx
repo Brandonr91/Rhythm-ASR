@@ -19,6 +19,12 @@ interface AnalyzerTabProps {
   statusText: string;
   markdown: string;
   errorText: string;
+  speakerFocusId: string;
+  onSpeakerFocusIdChange: (id: string) => void;
+  isolateSpeaker: boolean;
+  onIsolateSpeakerChange: (v: boolean) => void;
+  customPrompt: string;
+  onCustomPromptChange: (v: string) => void;
   onPatchConfig: (patch: Partial<OverlayConfig>) => void;
   onStartAnalyze: (params: Record<string, unknown>) => Promise<void>;
   onCancelAnalyze: () => Promise<void>;
@@ -35,6 +41,12 @@ export function AnalyzerTab({
   statusText,
   markdown,
   errorText,
+  speakerFocusId,
+  onSpeakerFocusIdChange,
+  isolateSpeaker,
+  onIsolateSpeakerChange,
+  customPrompt,
+  onCustomPromptChange,
   onPatchConfig,
   onStartAnalyze,
   onCancelAnalyze,
@@ -42,28 +54,13 @@ export function AnalyzerTab({
 }: AnalyzerTabProps): React.ReactElement {
   const [ollamaInfo, setOllamaInfo] = useState<OllamaModelsResponse | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [speakerFocus, setSpeakerFocus] = useState("");
-  const [isolateSpeaker, setIsolateSpeaker] = useState(false);
-  const [customPrompt, setCustomPrompt] = useState("");
   const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
-  const [baseUrlDraft, setBaseUrlDraft] = useState(config.summary_base_url);
-  const [apiKeyEnvDraft, setApiKeyEnvDraft] = useState(config.summary_api_key_env);
-
-  useEffect(() => {
-    setBaseUrlDraft(config.summary_base_url);
-  }, [config.summary_base_url]);
-
-  useEffect(() => {
-    setApiKeyEnvDraft(config.summary_api_key_env);
-  }, [config.summary_api_key_env]);
 
   const refreshModels = useCallback(async () => {
     setLoadingModels(true);
     try {
       const res = await client.fetchOllamaModels({
         provider: config.summary_provider,
-        base_url: config.summary_base_url,
-        api_key_env: config.summary_api_key_env,
       });
       setOllamaInfo(res);
     } catch {
@@ -71,7 +68,7 @@ export function AnalyzerTab({
     } finally {
       setLoadingModels(false);
     }
-  }, [client, config.summary_api_key_env, config.summary_base_url, config.summary_provider]);
+  }, [client, config.summary_provider]);
 
   useEffect(() => {
     void refreshModels();
@@ -90,16 +87,17 @@ export function AnalyzerTab({
     onPatchConfig({ summary_modules: next });
   };
 
+  const resolvedSpeakerFocus =
+    speakers.find((sp) => sp.id === speakerFocusId)?.label || "";
+
   const handleGenerate = () => {
     void onStartAnalyze({
       provider: config.summary_provider,
       model: config.summary_model,
-      base_url: config.summary_base_url,
-      api_key_env: config.summary_api_key_env,
       fast_no_think: config.summary_fast_no_think,
       unload_asr_gpu: config.summary_unload_asr_gpu,
       modules: config.summary_modules,
-      speaker_focus: speakerFocus,
+      speaker_focus: resolvedSpeakerFocus,
       isolate_speaker: isolateSpeaker,
       custom_prompt: customPrompt,
     });
@@ -132,6 +130,17 @@ export function AnalyzerTab({
     <section className="panel" aria-label="Transcript analyzer">
       <h2 className="panel-heading">Transcript analyzer (local proxy)</h2>
 
+      <details className="an-backend-details">
+        <summary className="an-backend-summary">
+          <span>
+            LLM backend: <strong>{config.summary_provider}</strong> | Model:{" "}
+            <strong>{config.summary_model || "Not set"}</strong>
+          </span>
+          <span className="setting-sub" style={{ margin: 0 }}>
+            Configure backend &amp; VRAM options
+          </span>
+        </summary>
+        <div className="an-backend-body">
       <div className="setting-row">
         <div className="setting-meta">
           <label className="setting-label" htmlFor="an-provider">
@@ -214,47 +223,21 @@ export function AnalyzerTab({
         </div>
       </div>
 
-      {config.summary_provider !== "ollama" ? (
+      {ollamaInfo && !ollamaInfo.ok && ollamaInfo.error ? (
+        <div className="notice-bar notice-info" role="status">
+          Backend check: {ollamaInfo.error}
+        </div>
+      ) : null}
+
+      {config.summary_provider === "openai_compat" ? (
         <div className="setting-row">
           <div className="setting-meta">
-            <label className="setting-label" htmlFor="an-base-url">
-              Endpoint URL and API key env var
-            </label>
+            <span className="setting-label">Custom endpoint &amp; API key env var</span>
             <span className="setting-sub">
-              Optional http(s) base URL and environment variable name (never enter raw API keys)
+              Locked to Desktop Settings for local security. Active URL:{" "}
+              <code>{config.summary_base_url || "(not set)"}</code> | Env var:{" "}
+              <code>{config.summary_api_key_env || "(none)"}</code>
             </span>
-          </div>
-          <div className="setting-ctrl" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
-            <input
-              id="an-base-url"
-              className="input"
-              style={{ width: 210 }}
-              type="url"
-              value={baseUrlDraft}
-              onChange={(e) => setBaseUrlDraft(e.target.value)}
-              onBlur={() => {
-                if (baseUrlDraft !== config.summary_base_url) {
-                  onPatchConfig({ summary_base_url: baseUrlDraft });
-                }
-              }}
-              placeholder="http://127.0.0.1:1234/v1"
-            />
-            {config.summary_provider === "openai_compat" ? (
-              <input
-                aria-label="API key environment variable name"
-                className="input"
-                style={{ width: 170 }}
-                type="text"
-                value={apiKeyEnvDraft}
-                onChange={(e) => setApiKeyEnvDraft(e.target.value)}
-                onBlur={() => {
-                  if (apiKeyEnvDraft !== config.summary_api_key_env) {
-                    onPatchConfig({ summary_api_key_env: apiKeyEnvDraft });
-                  }
-                }}
-                placeholder="OPENAI_API_KEY"
-              />
-            ) : null}
           </div>
         </div>
       ) : null}
@@ -297,6 +280,8 @@ export function AnalyzerTab({
           <span className="switch-thumb" />
         </button>
       </div>
+        </div>
+      </details>
 
       <div className="section-block">
         <div
@@ -348,12 +333,12 @@ export function AnalyzerTab({
             <select
               id="an-speaker-focus"
               className="select"
-              value={speakerFocus}
-              onChange={(e) => setSpeakerFocus(e.target.value)}
+              value={speakerFocusId}
+              onChange={(e) => onSpeakerFocusIdChange(e.target.value)}
             >
               <option value="">All speakers</option>
               {speakers.map((sp) => (
-                <option key={sp.id} value={sp.label}>
+                <option key={sp.id} value={sp.id}>
                   {sp.label}
                 </option>
               ))}
@@ -369,13 +354,13 @@ export function AnalyzerTab({
               className="input"
               type="text"
               value={customPrompt}
-              onChange={(e) => setCustomPrompt(e.target.value)}
+              onChange={(e) => onCustomPromptChange(e.target.value)}
               placeholder="e.g. Summarize key disagreements and dates"
             />
           </div>
         </div>
 
-        {speakerFocus ? (
+        {resolvedSpeakerFocus ? (
           <div className="setting-row" style={{ marginTop: 8 }}>
             <div className="setting-meta">
               <span className="setting-label">Isolate focused speaker lines only</span>
@@ -386,7 +371,7 @@ export function AnalyzerTab({
               aria-label="Isolate focused speaker lines only"
               aria-checked={isolateSpeaker}
               className="switch-btn"
-              onClick={() => setIsolateSpeaker((v) => !v)}
+              onClick={() => onIsolateSpeakerChange(!isolateSpeaker)}
             >
               <span className="switch-thumb" />
             </button>
@@ -429,7 +414,7 @@ export function AnalyzerTab({
             ) : null}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div className="segmented" role="group" aria-label="Markdown display mode">
               <button
                 type="button"

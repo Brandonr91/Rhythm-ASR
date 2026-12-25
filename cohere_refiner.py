@@ -13,13 +13,17 @@ Zero PyTorch / Transformers dependencies:
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from cuda_env import configure_cuda_dlls, cuda_ort_providers
+
+logger = logging.getLogger("parakeet_cohere_refiner")
 
 SAMPLE_RATE = 16000
 N_FFT = 512
@@ -308,6 +312,8 @@ class CohereTranscribeOnnx:
         self._shrink_run_opts: Any = None
         self._call_count: int = 0
         self._shrink_next: bool = False
+        self._unloaded: bool = False
+        self._infer_lock = threading.Lock()
 
     @staticmethod
     def resolve_onnx_paths(model_dir: Path, precision: str) -> tuple[Path, Path] | None:
@@ -395,34 +401,61 @@ class CohereTranscribeOnnx:
                     else:
                         dec_kv_specs.append(spec)
 
-        self._enc = enc_sess
-        self._dec = dec_sess
-        self._tok = tok
-        self._prompt_ids = prompt_ids
-        self._enc_out_name = enc_out_name
-        self._enc_out_dtype = enc_out_dtype
-        self._dec_enc_dtype = dec_enc_dtype
-        self._kv_specs = kv_specs
-        self._dec_kv_specs = dec_kv_specs
-        self._enc_kv_specs = enc_kv_specs
-        self._ort = ort
-        self._shrink_run_opts = shrink_opts
-        self._call_count = 0
-        self._shrink_next = False
-        self.active_provider = enc_sess.get_providers()[0]
+        enc_ep = enc_sess.get_providers()[0]
+        dec_ep = dec_sess.get_providers()[0]
+        both_cuda = enc_ep == "CUDAExecutionProvider" and dec_ep == "CUDAExecutionProvider"
+        if self.requested_provider == "cuda" and not both_cuda:
+            logger.warning(
+                "Cohere Transcribe %s fell back from CUDA (encoder=%s, decoder=%s); using CPU decode path",
+                self.precision,
+                enc_ep,
+                dec_ep,
+            )
+        with self._infer_lock:
+            self._enc = enc_sess
+            self._dec = dec_sess
+            self._tok = tok
+            self._prompt_ids = prompt_ids
+            self._enc_out_name = enc_out_name
+            self._enc_out_dtype = enc_out_dtype
+            self._dec_enc_dtype = dec_enc_dtype
+            self._kv_specs = kv_specs
+            self._dec_kv_specs = dec_kv_specs
+            self._enc_kv_specs = enc_kv_specs
+            self._ort = ort
+            self._shrink_run_opts = shrink_opts if both_cuda else None
+            self._call_count = 0
+            self._shrink_next = False
+            self._unloaded = False
+            self.active_provider = "CUDAExecutionProvider" if both_cuda else enc_ep
 
     def unload(self) -> None:
-        self._enc = None
-        self._dec = None
-        self._tok = None
-        self._kv_specs = []
-        self._dec_kv_specs = []
-        self._enc_kv_specs = []
-        self._ort = None
-        self._shrink_run_opts = None
-        self._call_count = 0
-        self._shrink_next = False
-        self.active_provider = ""
+        with self._infer_lock:
+            self._unloaded = True
+            self._enc = None
+            self._dec = None
+            self._tok = None
+            self._kv_specs = []
+            self._dec_kv_specs = []
+            self._enc_kv_specs = []
+            self._ort = None
+            self._shrink_run_opts = None
+            self._call_count = 0
+            self._shrink_next = False
+            self.active_provider = ""
+
+    @staticmethod
+    def _has_repetition_loop(generated: list[int], min_repeats: int = 4, max_period: int = 4) -> bool:
+        """Detect degenerate greedy decode loops (e.g. AAAA or ABABABAB) to abort hallucinations."""
+        n = len(generated)
+        for period in range(1, max_period + 1):
+            need = period * min_repeats
+            if n < need:
+                continue
+            unit = generated[n - period :]
+            if all(generated[n - (k + 1) * period : n - k * period] == unit for k in range(1, min_repeats)):
+                return True
+        return False
 
     def _resolve_prompt_ids(self, language: str | None = None) -> list[int]:
         assert self._tok is not None
@@ -468,6 +501,9 @@ class CohereTranscribeOnnx:
             if next_id == eos_id or next_id == nospeech_id:
                 break
             generated.append(next_id)
+            if self._has_repetition_loop(generated):
+                logger.warning("Aborted Cohere CPU decode repetition loop (%d tokens)", len(generated))
+                return ""
             for idx, (in_name, _out_name, _h, _d, _dt) in enumerate(self._kv_specs, start=1):
                 kv_state[in_name] = outputs[idx]
             input_ids = np.array([[next_id]], dtype=np.int64)
@@ -588,6 +624,9 @@ class CohereTranscribeOnnx:
                 if next_id == eos_id or next_id == nospeech_id:
                     break
                 generated.append(next_id)
+                if self._has_repetition_loop(generated):
+                    logger.warning("Aborted Cohere CUDA decode repetition loop (%d tokens)", len(generated))
+                    return ""
                 dec_kv_ovs = list(step_outs[1:])
         finally:
             for io_b in (io_pong, io_ping, io_prefill, enc_io):
@@ -621,12 +660,19 @@ class CohereTranscribeOnnx:
         *,
         language: str | None = None,
     ) -> str:
-        if self._enc is None:
-            self.load()
         audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if audio.size == 0:
             return ""
-        pids = self._resolve_prompt_ids(language)
+        if self._enc is None and not self._unloaded:
+            self.load()
         chunks = _split_long_audio(audio)
-        parts = [self._recognize_chunk(c, prompt_ids=pids) for c in chunks]
-        return " ".join(p for p in parts if p).strip()
+        with self._infer_lock:
+            if self._enc is None or self._dec is None or self._tok is None:
+                return ""
+            pids = self._resolve_prompt_ids(language)
+            parts: list[str] = []
+            for ch in chunks:
+                txt = self._recognize_chunk(ch, prompt_ids=pids).strip()
+                if txt:
+                    parts.append(txt)
+            return " ".join(parts).strip()

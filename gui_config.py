@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from transcript_analyzer import default_summary_modules, normalize_summary_modules
+
+logger = logging.getLogger("parakeet_config")
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 VALID_UI_MODES = frozenset({"native_gui", "local_web", "hosted_pwa"})
@@ -463,9 +467,9 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
     if not path.is_file():
         return default_config_for_hardware()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
-            return OverlayConfig()
+            raise ValueError("config.json root must be a JSON object")
         valid = {f.name for f in fields(OverlayConfig)}
         filtered = {k: v for k, v in raw.items() if k in valid}
         if isinstance(filtered.get("model_preset"), str):
@@ -522,11 +526,34 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         if "web_bridge_allowed_origins" in filtered:
             filtered["web_bridge_allowed_origins"] = normalize_bridge_origins(filtered["web_bridge_allowed_origins"])
         return OverlayConfig(**filtered)
-    except Exception:
-        return OverlayConfig()
+    except Exception as exc:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+        try:
+            if not backup.exists():
+                backup.write_bytes(path.read_bytes())
+        except Exception:
+            pass
+        logger.warning(
+            "Could not parse %s (backed up to %s); falling back to hardware defaults: %s",
+            path.name,
+            backup.name,
+            exc,
+        )
+        return default_config_for_hardware()
 
 
 def save_config(cfg: OverlayConfig, path: Path = CONFIG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(cfg), indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(asdict(cfg), indent=2) + "\n"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise

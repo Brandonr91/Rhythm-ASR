@@ -117,7 +117,29 @@ export function SpeakersTab({
   const [sessionIgnored, setSessionIgnored] = useState<string[]>([]);
   const [sortMode, setSortMode] = useState<SpeakerSortMode>(() => loadSpeakerSortMode());
   const [mergingKey, setMergingKey] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const confirmResetTimerRef = useRef<number | null>(null);
   const mergingRef = useRef(false);
+
+  const handleResetClick = () => {
+    if (!confirmReset) {
+      setConfirmReset(true);
+      if (confirmResetTimerRef.current !== null) {
+        window.clearTimeout(confirmResetTimerRef.current);
+      }
+      confirmResetTimerRef.current = window.setTimeout(() => {
+        confirmResetTimerRef.current = null;
+        setConfirmReset(false);
+      }, 4000);
+      return;
+    }
+    if (confirmResetTimerRef.current !== null) {
+      window.clearTimeout(confirmResetTimerRef.current);
+      confirmResetTimerRef.current = null;
+    }
+    setConfirmReset(false);
+    void onAction("reset_speakers");
+  };
 
   const handleSortModeChange = (nextMode: SpeakerSortMode) => {
     setSortMode(nextMode);
@@ -447,9 +469,9 @@ export function SpeakersTab({
             <button
               className="btn btn-danger"
               type="button"
-              onClick={() => void onAction("reset_speakers")}
+              onClick={handleResetClick}
             >
-              Reset session speakers
+              {confirmReset ? "Confirm reset?" : "Reset session speakers"}
             </button>
           </div>
         </div>
@@ -515,6 +537,18 @@ export function SpeakersTab({
                       onChange={(e) =>
                         setRenameDrafts((prev) => ({ ...prev, [sp.id]: e.target.value }))
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && draft.trim()) {
+                          e.preventDefault();
+                          const clean = draft.trim();
+                          void onAction("rename_speaker", {
+                            speaker_id: sp.id,
+                            new_name: clean,
+                          }).then(() =>
+                            setRenameDrafts((prev) => ({ ...prev, [sp.id]: "" }))
+                          );
+                        }
+                      }}
                       placeholder="Rename speaker"
                     />
                     <button

@@ -177,16 +177,11 @@ class ParakeetUnifiedEngine:
         self.enc.run(None, {"audio_signal": warm, "length": np.array([warm_len], dtype=np.int64)})
         # Warm full feed -> STFT -> encoder -> decoder -> joiner path to eliminate cold-start spike
         self.reset()
-        prev_agc = self.use_agc
-        self.use_agc = False
-        try:
-            warm_samples = max(
-                int(SAMPLE_RATE * 0.25),
-                (self.min_chunks * SUB + self.right_frames + 1) * HOP + 512,
-            )
-            self.feed(np.zeros(warm_samples, dtype=np.float32), SAMPLE_RATE)
-        finally:
-            self.use_agc = prev_agc
+        warm_samples = max(
+            int(SAMPLE_RATE * 0.25),
+            (self.min_chunks * SUB + self.right_frames + 1) * HOP + 512,
+        )
+        self.feed(np.zeros(warm_samples, dtype=np.float32), SAMPLE_RATE, bypass_agc=True)
         self.reset()
 
         self._loaded = True
@@ -219,13 +214,13 @@ class ParakeetUnifiedEngine:
         self.last_token_t = 0.0
         self.has_words_in_phrase = False
 
-    def feed(self, pcm: np.ndarray, sample_rate: int = SAMPLE_RATE) -> StepResult:
+    def feed(self, pcm: np.ndarray, sample_rate: int = SAMPLE_RATE, *, bypass_agc: bool = False) -> StepResult:
         if pcm.ndim > 1:
             pcm = pcm.mean(axis=1)
         audio = pcm.astype(np.float32, copy=False)
         if sample_rate != SAMPLE_RATE and audio.size > 0:
             audio = soxr.resample(audio, sample_rate, SAMPLE_RATE).astype(np.float32, copy=False)
-        if self.use_agc and audio.size > 0:
+        if self.use_agc and not bypass_agc and audio.size > 0:
             audio = self.leveler.process(audio)
 
         self._extract_features(audio)
@@ -243,13 +238,8 @@ class ParakeetUnifiedEngine:
         return StepResult(committed=committed, pending=self.word, new_phrase=new_phrase)
 
     def flush(self) -> StepResult:
-        # Temporarily bypass AGC on trailing flush silence
-        prev_agc = self.use_agc
-        self.use_agc = False
-        try:
-            res = self.feed(np.zeros(int(SAMPLE_RATE * FLUSH_S), dtype=np.float32), SAMPLE_RATE)
-        finally:
-            self.use_agc = prev_agc
+        # Bypass AGC on trailing flush silence without mutating self.use_agc across threads
+        res = self.feed(np.zeros(int(SAMPLE_RATE * FLUSH_S), dtype=np.float32), SAMPLE_RATE, bypass_agc=True)
         committed = list(res.committed)
         if self.word:
             committed.append(self.word)

@@ -2,18 +2,15 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
 import { compileKeywordWatch, matchLogLineKeywords } from "../lib/keywordWatch";
 import { downloadQuoteCardPng, formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteCard";
-import type { SpeakerInfo, TranscriptItem } from "../types";
+import type { SpeakerInfo, TranscriptItem, UiTheme } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
 
 interface VirtualLogProps {
   client: BridgeClient;
+  theme: UiTheme;
   transcriptCount: number;
   transcriptRev: number;
   loggingEnabled: boolean;
-  replayBufferEnabled: boolean;
-  replayBufferSeconds: number;
-  recapWindowMin: number;
-  recapRunning: boolean;
   keywordWatchEnabled: boolean;
   keywordWatchTerms: string;
   boundFilename: string;
@@ -21,9 +18,8 @@ interface VirtualLogProps {
   speakers: SpeakerInfo[];
   onToggleLogging: () => void;
   onSaveTranscript: (filename: string) => void;
-  onSaveReplayClip: () => void;
-  onCatchMeUp: () => void;
   onClearTranscript: () => void;
+  onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -139,16 +135,41 @@ function renderHighlightedLine(
   spans: [number, number][],
   kwSpans: [number, number][],
   isActiveRow: boolean,
-  speakerColors: Map<string, string>
+  speakerColors: Map<string, string>,
+  isLightTheme: boolean,
+  onClickSpeaker?: (spLabel: string) => void
 ): React.ReactNode {
   const tsMatch = /^(\[\d{2}:\d{2}:\d{2}\]\s*)([^:\[\]\r\n]{1,48}:\s*)?(.*)$/.exec(line);
   const prefixLen = tsMatch ? tsMatch[1].length + (tsMatch[2] ? tsMatch[2].length : 0) : 0;
   const badgeRanges = findTranslationBadgeRanges(line, prefixLen);
 
+  const renderSpNode = (spRaw: string, key?: string): React.ReactNode => {
+    const spName = spRaw.replace(/:\s*$/, "");
+    const rawColor = spName ? speakerColors.get(spName) : undefined;
+    const color = rawColor ? (isLightTheme ? "var(--on-primary-container)" : rawColor) : undefined;
+    if (onClickSpeaker && spName) {
+      return (
+        <button
+          key={key}
+          type="button"
+          className="log-sp log-sp-btn"
+          style={color ? { color } : undefined}
+          title={`Rename, save voiceprint, or filter ${spName}`}
+          onClick={() => onClickSpeaker(spName)}
+        >
+          {spRaw}
+        </button>
+      );
+    }
+    return (
+      <span key={key} className="log-sp" style={color ? { color } : undefined}>
+        {spRaw}
+      </span>
+    );
+  };
+
   if (!spans.length && !kwSpans.length && tsMatch) {
     const [, ts, sp, body] = tsMatch;
-    const spName = sp ? sp.replace(/:\s*$/, "") : "";
-    const color = spName ? speakerColors.get(spName) : undefined;
     let bodyNode: React.ReactNode = body;
     if (badgeRanges.length > 0) {
       const bParts: React.ReactNode[] = [];
@@ -172,11 +193,7 @@ function renderHighlightedLine(
     return (
       <>
         <span className="log-ts tabular">{ts}</span>
-        {sp ? (
-          <span className="log-sp" style={color ? { color } : undefined}>
-            {sp}
-          </span>
-        ) : null}
+        {sp ? renderSpNode(sp) : null}
         <span>{bodyNode}</span>
       </>
     );
@@ -199,19 +216,13 @@ function renderHighlightedLine(
   if (tsMatch) {
     const [, ts, sp] = tsMatch;
     if (tagged.length > 0 && tagged[0].start >= prefixLen) {
-      const spName = sp ? sp.replace(/:\s*$/, "") : "";
-      const color = spName ? speakerColors.get(spName) : undefined;
       parts.push(
         <span key="p-ts" className="log-ts tabular">
           {ts}
         </span>
       );
       if (sp) {
-        parts.push(
-          <span key="p-sp" className="log-sp" style={color ? { color } : undefined}>
-            {sp}
-          </span>
-        );
+        parts.push(renderSpNode(sp, "p-sp"));
       }
       cursor = prefixLen;
     }
@@ -236,13 +247,10 @@ function renderHighlightedLine(
 
 export function VirtualLog({
   client,
+  theme,
   transcriptCount,
   transcriptRev,
   loggingEnabled,
-  replayBufferEnabled,
-  replayBufferSeconds,
-  recapWindowMin,
-  recapRunning,
   keywordWatchEnabled,
   keywordWatchTerms,
   boundFilename,
@@ -250,13 +258,12 @@ export function VirtualLog({
   speakers,
   onToggleLogging,
   onSaveTranscript,
-  onSaveReplayClip,
-  onCatchMeUp,
   onClearTranscript,
+  onAction,
   onNotify,
 }: VirtualLogProps): React.ReactElement {
   const [query, setQuery] = useState("");
-  const [speakerFilter, setSpeakerFilter] = useState("");
+  const [speakerFilterId, setSpeakerFilterId] = useState("");
   const [matchesOnly, setMatchesOnly] = useState(false);
   const [items, setItems] = useState<TranscriptItem[]>([]);
   const [matchItems, setMatchItems] = useState<TranscriptItem[]>([]);
@@ -268,6 +275,49 @@ export function VirtualLog({
   const [viewportHeight, setViewportHeight] = useState(430);
   const [viewportWidth, setViewportWidth] = useState(860);
   const [measureTick, setMeasureTick] = useState(0);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [inlineSpTarget, setInlineSpTarget] = useState<{ id: string; label: string } | null>(null);
+  const [inlineRenameDraft, setInlineRenameDraft] = useState("");
+
+  const confirmClearTimerRef = useRef<number | null>(null);
+  const isLightTheme = theme === "Light";
+
+  const speakerFilter = useMemo(() => {
+    if (!speakerFilterId) return "";
+    const found = speakers.find((s) => s.id === speakerFilterId);
+    return found ? found.label : speakerFilterId;
+  }, [speakerFilterId, speakers]);
+
+  const handleOpenInlineSpeaker = useCallback(
+    (spLabel: string) => {
+      const found = speakers.find((s) => s.label === spLabel || s.id === spLabel);
+      const id = found ? found.id : spLabel;
+      const label = found ? found.label : spLabel;
+      setInlineSpTarget({ id, label });
+      setInlineRenameDraft("");
+    },
+    [speakers]
+  );
+
+  const handleClearClick = () => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      if (confirmClearTimerRef.current !== null) {
+        window.clearTimeout(confirmClearTimerRef.current);
+      }
+      confirmClearTimerRef.current = window.setTimeout(() => {
+        confirmClearTimerRef.current = null;
+        setConfirmClear(false);
+      }, 4000);
+      return;
+    }
+    if (confirmClearTimerRef.current !== null) {
+      window.clearTimeout(confirmClearTimerRef.current);
+      confirmClearTimerRef.current = null;
+    }
+    setConfirmClear(false);
+    onClearTranscript();
+  };
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const sliceWrapRef = useRef<HTMLDivElement | null>(null);
@@ -714,34 +764,12 @@ export function VirtualLog({
           </button>
         </div>
 
-        <button
-          className="btn"
-          type="button"
-          disabled={recapRunning}
-          title={`3-bullet live recap of the last ${recapWindowMin} min without pausing (Ctrl+Alt+R)`}
-          onClick={onCatchMeUp}
-        >
-          {recapRunning ? "Recapping..." : `Catch Me Up (${recapWindowMin}m)`}
-        </button>
-        <button
-          className="btn"
-          type="button"
-          disabled={!replayBufferEnabled}
-          title={
-            replayBufferEnabled
-              ? `Save last ${replayBufferSeconds}s audio + transcript clip (Ctrl+Alt+K)`
-              : "Enable ShadowPlay RAM replay buffer in Settings first (Ctrl+Alt+K)"
-          }
-          onClick={onSaveReplayClip}
-        >
-          Save {replayBufferSeconds}s clip
-        </button>
         <button className="btn" type="button" onClick={copyRecent}>
           <IconCopy />
           Copy recent
         </button>
-        <button className="btn btn-danger" type="button" onClick={onClearTranscript}>
-          Clear
+        <button className="btn btn-danger" type="button" onClick={handleClearClick}>
+          {confirmClear ? "Confirm clear?" : "Clear"}
         </button>
       </div>
 
@@ -771,13 +799,16 @@ export function VirtualLog({
         <select
           className="select"
           aria-label="Filter by speaker"
-          value={speakerFilter}
-          onChange={(e) => setSpeakerFilter(e.target.value)}
+          value={speakerFilterId}
+          onChange={(e) => setSpeakerFilterId(e.target.value)}
           style={{ width: "auto", minWidth: 140 }}
         >
           <option value="">All speakers</option>
+          {speakerFilterId && !speakers.some((sp) => sp.id === speakerFilterId) ? (
+            <option value={speakerFilterId}>{speakerFilter}</option>
+          ) : null}
           {speakers.map((sp) => (
-            <option key={sp.id} value={sp.label}>
+            <option key={sp.id} value={sp.id}>
               {sp.label}
             </option>
           ))}
@@ -822,6 +853,84 @@ export function VirtualLog({
         </div>
       </div>
 
+      {inlineSpTarget ? (
+        <div className="inline-sp-bar" role="region" aria-label="Quick speaker actions">
+          <span className="inline-sp-label">
+            Speaker: <strong>{inlineSpTarget.label}</strong>
+          </span>
+          <input
+            className="input"
+            type="text"
+            style={{ width: 170, padding: "5px 9px", fontSize: "var(--text-sm)" }}
+            aria-label={`Rename ${inlineSpTarget.label}`}
+            value={inlineRenameDraft}
+            onChange={(e) => setInlineRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && inlineRenameDraft.trim()) {
+                e.preventDefault();
+                const clean = inlineRenameDraft.trim();
+                void onAction("rename_speaker", {
+                  speaker_id: inlineSpTarget.id,
+                  new_name: clean,
+                }).then(() => {
+                  setInlineSpTarget(null);
+                  setInlineRenameDraft("");
+                });
+              } else if (e.key === "Escape") {
+                setInlineSpTarget(null);
+              }
+            }}
+            placeholder="New name..."
+          />
+          <button
+            className="btn btn-primary"
+            type="button"
+            disabled={!inlineRenameDraft.trim()}
+            onClick={() => {
+              const clean = inlineRenameDraft.trim();
+              if (!clean) return;
+              void onAction("rename_speaker", {
+                speaker_id: inlineSpTarget.id,
+                new_name: clean,
+              }).then(() => {
+                setInlineSpTarget(null);
+                setInlineRenameDraft("");
+              });
+            }}
+          >
+            Rename
+          </button>
+          <button
+            className="btn"
+            type="button"
+            onClick={() => {
+              void onAction("save_voiceprint", { speaker_id: inlineSpTarget.id });
+              setInlineSpTarget(null);
+            }}
+          >
+            Save voiceprint
+          </button>
+          <button
+            className="btn"
+            type="button"
+            onClick={() => {
+              setSpeakerFilterId((cur) => (cur === inlineSpTarget.id ? "" : inlineSpTarget.id));
+              setInlineSpTarget(null);
+            }}
+          >
+            {speakerFilterId === inlineSpTarget.id ? "Clear filter" : "Filter log"}
+          </button>
+          <button
+            className="btn btn-ghost"
+            type="button"
+            aria-label="Close quick speaker bar"
+            onClick={() => setInlineSpTarget(null)}
+          >
+            Close
+          </button>
+        </div>
+      ) : null}
+
       <div
         ref={viewportRef}
         className="virtual-viewport"
@@ -860,7 +969,9 @@ export function VirtualLog({
                       item.spans,
                       kwHit.spans,
                       isActive,
-                      speakerColorMap
+                      speakerColorMap,
+                      isLightTheme,
+                      handleOpenInlineSpeaker
                     )}
                     {kwHit.terms.length > 0 ? (
                       <span

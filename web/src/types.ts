@@ -182,6 +182,8 @@ export interface StateSnapshot {
   model_presets: string[];
   vocab_packs: VocabPackMeta[];
   analysis_modules: AnalysisModuleMeta[];
+  analysis_running?: boolean;
+  recap_running?: boolean;
 }
 
 export interface TranscriptItem {

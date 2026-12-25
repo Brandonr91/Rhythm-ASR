@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -88,6 +88,7 @@ class TranscriptRefiner:
         self._tr_stop_evt = threading.Event()
         self._tr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
         self._gen: int = 0
         self._turn_epoch: int = 0
         self._epoch_cancel_evt = threading.Event()
@@ -155,17 +156,24 @@ class TranscriptRefiner:
             changed = True
         if source_language is not None:
             self.source_language = source_language.strip().lower() or "en"
+        dual_disabled_now = False
         if dual_subtitles_enabled is not None:
-            self.dual_subtitles_enabled = bool(dual_subtitles_enabled)
+            new_dual = bool(dual_subtitles_enabled)
+            if self.dual_subtitles_enabled and not new_dual:
+                dual_disabled_now = True
+            self.dual_subtitles_enabled = new_dual
         if target_language is not None:
             self.target_language = target_language.strip().lower() or "en"
         if dual_translator is not None:
             self.dual_translator = dual_translator.strip().lower() or "auto"
+        if dual_disabled_now:
+            self._stop_tr_worker()
         if changed:
             self.unload()
 
     def unload(self) -> None:
-        """Stop worker thread, drain pending jobs, and release the ONNX refiner session."""
+        """Stop worker thread, invalidate epoch, drain pending jobs, and release the ONNX refiner session."""
+        self.bump_epoch()
         with self._lock:
             self._gen += 1
             self._prewarm_pending = False
@@ -178,17 +186,18 @@ class TranscriptRefiner:
             except queue.Empty:
                 break
         prev = f"{self.active_model}/{self.active_precision}" if self.active_model else ""
-        with self._lock:
-            model = self._model
-            self._model = None
-            self.active_provider = ""
-            self.active_model = ""
-            self.active_precision = ""
-        if model is not None and hasattr(model, "unload"):
-            try:
-                model.unload()  # type: ignore[union-attr]
-            except Exception:
-                pass
+        with self._infer_lock:
+            with self._lock:
+                model = self._model
+                self._model = None
+                self.active_provider = ""
+                self.active_model = ""
+                self.active_precision = ""
+            if model is not None and hasattr(model, "unload"):
+                try:
+                    model.unload()  # type: ignore[union-attr]
+                except Exception:
+                    pass
         if prev:
             logger.info("Unloaded 2nd-pass refiner (%s)", prev)
 
@@ -280,7 +289,7 @@ class TranscriptRefiner:
             )
             runner.load()
             with self._lock:
-                if self._stop_evt.is_set() or gen != self._gen:
+                if (expected_gen is not None and self._stop_evt.is_set()) or gen != self._gen:
                     stale = True
                 else:
                     stale = False
@@ -294,7 +303,7 @@ class TranscriptRefiner:
             # Warm up GPU kernels on 1s dummy audio
             runner.recognize(np.zeros(16000, dtype=np.float32), sample_rate=16000)
             with self._lock:
-                if self._stop_evt.is_set() or gen != self._gen:
+                if (expected_gen is not None and self._stop_evt.is_set()) or gen != self._gen:
                     stale = True
                 else:
                     self._model = runner
@@ -324,6 +333,7 @@ class TranscriptRefiner:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = False
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
 
@@ -347,6 +357,24 @@ class TranscriptRefiner:
         )
         first_ep = providers[0]
         active_prov = first_ep[0] if isinstance(first_ep, tuple) else first_ep
+        inner_asr = getattr(loaded_model, "asr", loaded_model)
+        for sess_attr in ("_encoder", "_model", "_session", "_decoder"):
+            sess_obj = getattr(inner_asr, sess_attr, None)
+            if sess_obj is not None and hasattr(sess_obj, "get_providers"):
+                try:
+                    real_eps = sess_obj.get_providers()
+                    if real_eps:
+                        active_prov = str(real_eps[0])
+                        break
+                except Exception:
+                    pass
+        if self.requested_provider == "cuda" and active_prov != "CUDAExecutionProvider":
+            logger.warning(
+                "2nd-pass refiner %s (%s) fell back from CUDA to %s",
+                kind,
+                prec,
+                active_prov,
+            )
 
         # Warm up GPU kernels on 1s dummy audio
         dummy = np.zeros(16000, dtype=np.float32)
@@ -356,7 +384,7 @@ class TranscriptRefiner:
             loaded_model.recognize(dummy, sample_rate=16000)
 
         with self._lock:
-            if self._stop_evt.is_set() or gen != self._gen:
+            if (expected_gen is not None and self._stop_evt.is_set()) or gen != self._gen:
                 stale = True
             else:
                 self._model = loaded_model
@@ -410,22 +438,27 @@ class TranscriptRefiner:
             self.load()
         audio = pcm_16k.astype(np.float32, copy=False)
         src = (self.source_language or "en").strip().lower()
-        if self.active_model in ("cohere-2b", "cohere-nano"):
-            text = self._model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
-        elif self.active_model == "canary-1b":
-            c_src = (
-                ("unklang" if src == "auto" else src)
-                if self._canary_supports_lang(src)
-                else "en"
-            )
-            text = self._model.recognize(  # type: ignore[union-attr]
-                audio,
-                sample_rate=16000,
-                language=c_src,
-                target_language=c_src,
-            )
-        else:
-            text = self._model.recognize(audio, sample_rate=16000)  # type: ignore[union-attr]
+        with self._infer_lock:
+            model = self._model
+            active_m = self.active_model
+            if model is None:
+                return ""
+            if active_m in ("cohere-2b", "cohere-nano"):
+                text = model.recognize(audio, sample_rate=16000, language=src)  # type: ignore[union-attr]
+            elif active_m == "canary-1b":
+                c_src = (
+                    ("unklang" if src == "auto" else src)
+                    if self._canary_supports_lang(src)
+                    else "en"
+                )
+                text = model.recognize(  # type: ignore[union-attr]
+                    audio,
+                    sample_rate=16000,
+                    language=c_src,
+                    target_language=c_src,
+                )
+            else:
+                text = model.recognize(audio, sample_rate=16000)  # type: ignore[union-attr]
         return str(text).strip()
 
     def _can_try_canary_ast(self, pcm_16k: np.ndarray, hint_text: str = "") -> bool:
@@ -445,14 +478,18 @@ class TranscriptRefiner:
         tgt = (self.target_language or "en").strip().lower()
         c_src = "unklang" if src == "auto" else src
         audio = pcm_16k.astype(np.float32, copy=False)
-        ast_out = str(
-            self._model.recognize(  # type: ignore[union-attr]
-                audio,
-                sample_rate=16000,
-                language=c_src,
-                target_language=tgt,
-            )
-        ).strip()
+        with self._infer_lock:
+            model = self._model
+            if model is None or self.active_model != "canary-1b":
+                return "", ""
+            ast_out = str(
+                model.recognize(  # type: ignore[union-attr]
+                    audio,
+                    sample_rate=16000,
+                    language=c_src,
+                    target_language=tgt,
+                )
+            ).strip()
         if ast_out and ast_out.lower() != (polished_text or "").strip().lower():
             return ast_out, tgt
         return "", ""
@@ -558,8 +595,43 @@ class TranscriptRefiner:
 
     def stop(self) -> None:
         self.bump_epoch()
+        with self._lock:
+            self._gen += 1
         self._stop_refiner_worker()
         self._stop_tr_worker()
+
+    @staticmethod
+    def _accepts_extra_arg(cb: Callable[..., Any], target_argc: int) -> bool:
+        try:
+            params = list(inspect.signature(cb).parameters.values())
+        except (TypeError, ValueError):
+            return False
+        if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+            return True
+        pos_count = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        return pos_count >= target_argc
+
+    def _emit_refined(self, entry_idx: int, polished: str, job_epoch: int) -> None:
+        cb = self.on_refined
+        if cb is None:
+            return
+        if self._accepts_extra_arg(cb, 3):
+            cb(entry_idx, polished, job_epoch)  # type: ignore[call-arg]
+        else:
+            cb(entry_idx, polished)
+
+    def _emit_translated(self, entry_idx: int, translated: str, lang_code: str, job_epoch: int) -> None:
+        cb = self.on_translated
+        if cb is None:
+            return
+        if self._accepts_extra_arg(cb, 4):
+            cb(entry_idx, translated, lang_code, job_epoch)  # type: ignore[call-arg]
+        else:
+            cb(entry_idx, translated, lang_code)
 
     def prewarm_async(self) -> bool:
         """Queue an asynchronous background load/warmup on the refiner thread so sentence #1 is instant."""
@@ -690,7 +762,7 @@ class TranscriptRefiner:
                     and job_epoch == self.current_epoch()
                     and self.on_translated is not None
                 ):
-                    self.on_translated(entry_idx, translated, tgt_lang)
+                    self._emit_translated(entry_idx, translated, tgt_lang, job_epoch)
             except InterruptedError:
                 pass
             except Exception as tr_exc:
@@ -722,12 +794,40 @@ class TranscriptRefiner:
                 continue
             try:
                 t0 = time.perf_counter()
-                polished = self.refine_audio(pcm_16k)
+                polished = ""
+                try:
+                    polished = self.refine_audio(pcm_16k)
+                except Exception as ref_exc:
+                    logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, ref_exc)
+                    if self.on_telemetry is not None:
+                        try:
+                            self.on_telemetry(
+                                "refiner_error",
+                                {
+                                    "entry_idx": int(entry_idx),
+                                    "trimmed_s": round(float(pcm_16k.size) / 16000.0, 2),
+                                    "error": str(ref_exc)[:200],
+                                },
+                            )
+                        except Exception:
+                            pass
                 infer_ms = (time.perf_counter() - t0) * 1000.0
                 if self._stop_evt.is_set() or cancel_evt.is_set() or job_epoch != self.current_epoch():
                     continue
+                # Guard against severe Pass 2 truncation or runaway hallucination vs. Pass 1
+                if polished and pass1_text:
+                    p1_words = len(pass1_text.split())
+                    p2_words = len(polished.split())
+                    if p1_words >= 6 and (p2_words < int(p1_words * 0.35) or p2_words > int(p1_words * 3.5)):
+                        logger.warning(
+                            "Rejected Pass 2 outlier for entry %d (pass1=%d words, pass2=%d words); keeping Pass 1",
+                            entry_idx,
+                            p1_words,
+                            p2_words,
+                        )
+                        polished = ""
                 if polished and self.on_refined:
-                    self.on_refined(entry_idx, polished)
+                    self._emit_refined(entry_idx, polished, job_epoch)
                 tr_source_text = polished or pass1_text
                 if tr_source_text and self.dual_subtitles_enabled and self.on_translated is not None:
                     mode = (self.dual_translator or "auto").strip().lower()
@@ -744,7 +844,7 @@ class TranscriptRefiner:
                                 and not cancel_evt.is_set()
                                 and job_epoch == self.current_epoch()
                             ):
-                                self.on_translated(entry_idx, ast_out, tgt_code)
+                                self._emit_translated(entry_idx, ast_out, tgt_code, job_epoch)
                                 handled_ast = True
                         except Exception as tr_exc:
                             logger.debug(

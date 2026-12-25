@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -612,8 +613,11 @@ class SpeakerDiarizer:
         self._after_pause: bool = True
 
         # Dedicated background thread handling both live speaker eval and Pass 2 utterance polish
+        self._load_lock = threading.Lock()
         self._sess_lock = threading.Lock()
         self._vad_lock = threading.Lock()
+        self._vp_file_lock = threading.Lock()
+        self._saved_names_cache: list[str] | None = None
         self._eval_lock = threading.Lock()
         self._eval_evt = threading.Event()
         self._eval_stop = threading.Event()
@@ -685,6 +689,10 @@ class SpeakerDiarizer:
                     self._vad_ready = self.vad.load()
 
     def load(self) -> float:
+        with self._load_lock:
+            return self._load_locked()
+
+    def _load_locked(self) -> float:
         target_path = self._resolve_model_path(self.model_choice)
         if not target_path.is_file():
             target_path = self.model_path
@@ -726,6 +734,12 @@ class SpeakerDiarizer:
         providers = cuda_ort_providers() if want_gpu else ["CPUExecutionProvider"]
         sess = ort.InferenceSession(str(target_path), opts, providers=providers)
         active_prov = sess.get_providers()[0]
+        if want_gpu and active_prov != "CUDAExecutionProvider":
+            logger.warning(
+                "Speaker model %s fell back from CUDA to %s",
+                target_path.name,
+                active_prov,
+            )
         inp_meta = sess.get_inputs()[0]
         in_name = inp_meta.name
         out_name = sess.get_outputs()[0].name
@@ -778,10 +792,19 @@ class SpeakerDiarizer:
             self._profiles_model = target_path.name
 
         with self._vad_lock:
+            with self._lock:
+                stale = load_gen != self._load_gen
+            if stale:
+                self._vad_ready = False
+                return 0.0
             if self.use_vad and self.vad.is_available():
                 self._vad_ready = self.vad.load()
             else:
                 self._vad_ready = False
+
+        with self._lock:
+            if load_gen != self._load_gen:
+                return 0.0
 
         self.load_saved_voiceprints()
         self._start_eval_worker()
@@ -807,6 +830,18 @@ class SpeakerDiarizer:
                 target=self._eval_loop, daemon=True, name="parakeet-speaker-eval"
             )
             self._eval_thread.start()
+
+    @property
+    def eval_gen(self) -> int:
+        with self._lock:
+            return self._eval_gen
+
+    def clear_pending_utterances(self) -> None:
+        """Invalidate queued Pass 2 utterance speaker-polish jobs across clear/reset."""
+        with self._lock:
+            self._eval_gen += 1
+        with self._eval_lock:
+            self._utt_q.clear()
 
     def _stop_eval_worker(self) -> None:
         with self._eval_lock:
@@ -891,8 +926,23 @@ class SpeakerDiarizer:
                 entry_idx, utt_pcm, job_gen = utt_job
                 try:
                     sp_id = self.identify_utterance(utt_pcm, expected_gen=job_gen)
-                    if sp_id and self.on_utterance_speaker is not None:
-                        self.on_utterance_speaker(entry_idx, sp_id)
+                    cb = self.on_utterance_speaker
+                    if sp_id and cb is not None:
+                        pass_gen = False
+                        try:
+                            params = list(inspect.signature(cb).parameters.values())
+                            pos_count = sum(
+                                1
+                                for p in params
+                                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                            )
+                            pass_gen = pos_count >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                        except (TypeError, ValueError):
+                            pass_gen = False
+                        if pass_gen:
+                            cb(entry_idx, sp_id, job_gen)  # type: ignore[call-arg]
+                        else:
+                            cb(entry_idx, sp_id)
                 except Exception as exc:
                     logger.debug("Async Pass 2 speaker polish skipped for entry %d: %s", entry_idx, exc)
                 continue
@@ -995,21 +1045,31 @@ class SpeakerDiarizer:
         parts.append("}")
         payload = "\n".join(parts) + "\n"
         tmp = self.voiceprints_path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-        tmp.replace(self.voiceprints_path)
+        try:
+            self.voiceprints_path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+            tmp.replace(self.voiceprints_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
 
     # -- persistent saved voiceprints --------------------------------------------------
     def load_saved_voiceprints(self) -> int:
         if not self.voiceprints_path.is_file() or self.emb_dim <= 0:
             return 0
         try:
-            data = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
+            data = json.loads(self.voiceprints_path.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             logger.warning("Could not read voiceprints.json: %s", exc)
             return 0
         if not isinstance(data, dict):
             return 0
+        with self._vp_file_lock:
+            self._saved_names_cache = sorted(str(k) for k in data.keys())
 
         loaded = 0
         with self._lock:
@@ -1053,44 +1113,67 @@ class SpeakerDiarizer:
             prof.seen_in_session = True
             vecs = [[round(float(x), 6) for x in ex] for ex in prof.exemplars[: self.MAX_EXEMPLARS]]
 
-        data: dict = {}
-        if self.voiceprints_path.is_file():
-            try:
-                raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
+        with self._vp_file_lock:
+            data: dict = {}
+            if self.voiceprints_path.is_file():
+                try:
+                    raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8-sig"))
+                    if not isinstance(raw, dict):
+                        raise ValueError("voiceprints.json root must be a JSON object")
                     data = raw
-            except Exception:
-                data = {}
-        data[name] = {
-            "model": self.active_model_name,
-            "dim": self.emb_dim,
-            "exemplars": vecs,
-        }
-        self._write_voiceprints_json(data)
+                except Exception as exc:
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    backup = self.voiceprints_path.with_name(f"{self.voiceprints_path.name}.corrupt.{stamp}")
+                    try:
+                        backup.write_bytes(self.voiceprints_path.read_bytes())
+                    except Exception:
+                        pass
+                    logger.error(
+                        "Refusing to overwrite unreadable voiceprints.json (backed up to %s): %s",
+                        backup.name,
+                        exc,
+                    )
+                    raise RuntimeError(
+                        f"Could not read existing voiceprints.json; backed up to {backup.name} to prevent data loss."
+                    ) from exc
+            data[name] = {
+                "model": self.active_model_name,
+                "dim": self.emb_dim,
+                "exemplars": vecs,
+            }
+            self._write_voiceprints_json(data)
+            self._saved_names_cache = sorted(str(k) for k in data.keys())
         return name
 
     def list_saved_voiceprints(self) -> list[str]:
-        if not self.voiceprints_path.is_file():
+        with self._vp_file_lock:
+            if self._saved_names_cache is not None:
+                return list(self._saved_names_cache)
+            if not self.voiceprints_path.is_file():
+                self._saved_names_cache = []
+                return []
+            try:
+                raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    self._saved_names_cache = sorted(str(k) for k in raw.keys())
+                    return list(self._saved_names_cache)
+            except Exception:
+                pass
             return []
-        try:
-            raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return sorted(raw.keys())
-        except Exception:
-            pass
-        return []
 
     def delete_voiceprint(self, name: str) -> bool:
-        if not self.voiceprints_path.is_file():
-            return False
-        try:
-            raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or name not in raw:
+        with self._vp_file_lock:
+            if not self.voiceprints_path.is_file():
                 return False
-            del raw[name]
-            self._write_voiceprints_json(raw)
-        except Exception:
-            return False
+            try:
+                raw = json.loads(self.voiceprints_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw, dict) or name not in raw:
+                    return False
+                del raw[name]
+                self._write_voiceprints_json(raw)
+                self._saved_names_cache = sorted(str(k) for k in raw.keys())
+            except Exception:
+                return False
         with self._lock:
             for idx, p in enumerate(list(self._profiles)):
                 lbl = self._custom_names.get(p.speaker_id, p.speaker_id)
