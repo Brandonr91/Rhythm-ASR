@@ -1,8 +1,12 @@
 import React from "react";
 
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  onJumpTimestamp?: (ts: string) => void
+): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[\d{2}:\d{2}:\d{2}\])/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let part = 0;
@@ -19,6 +23,26 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       nodes.push(<em key={k}>{token.slice(1, -1)}</em>);
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(<code key={k}>{token.slice(1, -1)}</code>);
+    } else if (/^\[\d{2}:\d{2}:\d{2}\]$/.test(token)) {
+      if (onJumpTimestamp) {
+        nodes.push(
+          <button
+            key={k}
+            type="button"
+            className="md-ts-btn tabular"
+            title={`Jump to ${token} in Transcript`}
+            onClick={() => onJumpTimestamp(token)}
+          >
+            {token}
+          </button>
+        );
+      } else {
+        nodes.push(
+          <span key={k} className="tabular">
+            {token}
+          </span>
+        );
+      }
     } else if (token.startsWith("[")) {
       const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
       if (m) {
@@ -59,8 +83,10 @@ function isTableDivider(line: string): boolean {
  */
 export const MarkdownView = React.memo(function MarkdownView({
   markdown,
+  onJumpTimestamp,
 }: {
   markdown: string;
+  onJumpTimestamp?: (ts: string) => void;
 }): React.ReactElement {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
@@ -97,7 +123,7 @@ export const MarkdownView = React.memo(function MarkdownView({
     const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
     if (hMatch) {
       const level = hMatch[1].length;
-      const content = renderInline(hMatch[2], `h-${blockId}`);
+      const content = renderInline(hMatch[2], `h-${blockId}`, onJumpTimestamp);
       if (level === 1) {
         blocks.push(<h2 key={`b-${blockId++}`} className="md-h1">{content}</h2>);
       } else if (level === 2) {
@@ -125,7 +151,7 @@ export const MarkdownView = React.memo(function MarkdownView({
             <thead>
               <tr>
                 {headers.map((h, ci) => (
-                  <th key={`${k}-h-${ci}`}>{renderInline(h, `${k}-h-${ci}`)}</th>
+                  <th key={`${k}-h-${ci}`}>{renderInline(h, `${k}-h-${ci}`, onJumpTimestamp)}</th>
                 ))}
               </tr>
             </thead>
@@ -134,7 +160,7 @@ export const MarkdownView = React.memo(function MarkdownView({
                 <tr key={`${k}-r-${ri}`}>
                   {headers.map((_, ci) => (
                     <td key={`${k}-r-${ri}-c-${ci}`}>
-                      {renderInline(r[ci] ?? "", `${k}-r-${ri}-c-${ci}`)}
+                      {renderInline(r[ci] ?? "", `${k}-r-${ri}-c-${ci}`, onJumpTimestamp)}
                     </td>
                   ))}
                 </tr>
@@ -155,7 +181,7 @@ export const MarkdownView = React.memo(function MarkdownView({
       }
       blocks.push(
         <blockquote key={`b-${blockId++}`} className="md-quote">
-          {renderInline(quoteLines.join(" "), `q-${blockId}`)}
+          {renderInline(quoteLines.join(" "), `q-${blockId}`, onJumpTimestamp)}
         </blockquote>
       );
       continue;
@@ -172,7 +198,7 @@ export const MarkdownView = React.memo(function MarkdownView({
       blocks.push(
         <ul key={k} className="md-list">
           {items.map((it, idx) => (
-            <li key={`${k}-${idx}`}>{renderInline(it, `${k}-${idx}`)}</li>
+            <li key={`${k}-${idx}`}>{renderInline(it, `${k}-${idx}`, onJumpTimestamp)}</li>
           ))}
         </ul>
       );
@@ -190,7 +216,7 @@ export const MarkdownView = React.memo(function MarkdownView({
       blocks.push(
         <ol key={k} className="md-list">
           {items.map((it, idx) => (
-            <li key={`${k}-${idx}`}>{renderInline(it, `${k}-${idx}`)}</li>
+            <li key={`${k}-${idx}`}>{renderInline(it, `${k}-${idx}`, onJumpTimestamp)}</li>
           ))}
         </ol>
       );
@@ -218,7 +244,7 @@ export const MarkdownView = React.memo(function MarkdownView({
     }
     blocks.push(
       <p key={`b-${blockId++}`} className="md-p">
-        {renderInline(para.join(" "), `p-${blockId}`)}
+        {renderInline(para.join(" "), `p-${blockId}`, onJumpTimestamp)}
       </p>
     );
   }

@@ -28,6 +28,7 @@ interface AnalyzerTabProps {
   onPatchConfig: (patch: Partial<OverlayConfig>) => void;
   onStartAnalyze: (params: Record<string, unknown>) => Promise<void>;
   onCancelAnalyze: () => Promise<void>;
+  onJumpToTimestamp?: (ts: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -50,6 +51,7 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
   onPatchConfig,
   onStartAnalyze,
   onCancelAnalyze,
+  onJumpToTimestamp,
   onNotify,
 }: AnalyzerTabProps): React.ReactElement {
   const [ollamaInfo, setOllamaInfo] = useState<OllamaModelsResponse | null>(null);
@@ -321,9 +323,12 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
         <div className="module-grid">
           {modulesMeta.map((m) => {
             const checked = Boolean(config.summary_modules[m.key]);
+            const modId = `an-mod-${m.key}`;
             return (
-              <label key={m.key} className="module-check" data-checked={checked ? "true" : "false"}>
+              <label key={m.key} htmlFor={modId} className="module-check" data-checked={checked ? "true" : "false"}>
                 <input
+                  id={modId}
+                  name={modId}
                   type="checkbox"
                   checked={checked}
                   onChange={() => toggleModule(m.key)}
@@ -344,6 +349,7 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
             </label>
             <select
               id="an-speaker-focus"
+              name="an-speaker-focus"
               className="select"
               value={speakerFocusId}
               onChange={(e) => onSpeakerFocusIdChange(e.target.value)}
@@ -363,6 +369,7 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
             </label>
             <input
               id="an-custom-prompt"
+              name="an-custom-prompt"
               className="input"
               type="text"
               value={customPrompt}
@@ -468,7 +475,7 @@ export const AnalyzerTab = React.memo(function AnalyzerTab({
                 : "Select any modules above and click Generate analysis to stream results here."}
             </p>
           ) : viewMode === "rendered" ? (
-            <MarkdownView markdown={markdown} />
+            <MarkdownView markdown={markdown} onJumpTimestamp={onJumpToTimestamp} />
           ) : (
             <pre className="md-pre" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
               {markdown}

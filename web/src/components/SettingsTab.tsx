@@ -4,6 +4,7 @@ import {
   parseKeywordWatchTerms,
   setBrowserKeywordNotifyPref,
 } from "../lib/keywordWatch";
+import { SPEAKER_MODEL_OPTIONS } from "../lib/speakerModels";
 import type { OverlayConfig, UiMode, VocabPackMeta } from "../types";
 
 interface SettingsTabProps {
@@ -11,6 +12,7 @@ interface SettingsTabProps {
   lookPresets: string[];
   modelPresets: string[];
   devices: string[];
+  activeDeviceLabel?: string;
   vocabPacks: VocabPackMeta[];
   bridgeUrl: string;
   onPatchConfig: (patch: Partial<OverlayConfig>) => void;
@@ -127,9 +129,16 @@ function NumericConfigInput({
     }
   };
 
+  const resolvedName =
+    id ||
+    (ariaLabel
+      ? `cfg-${ariaLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`
+      : undefined);
+
   return (
     <input
-      id={id}
+      id={id || resolvedName}
+      name={resolvedName}
       aria-label={ariaLabel}
       className="input tabular"
       type="number"
@@ -155,6 +164,7 @@ export const SettingsTab = React.memo(function SettingsTab({
   lookPresets,
   modelPresets,
   devices,
+  activeDeviceLabel,
   vocabPacks,
   bridgeUrl,
   onPatchConfig,
@@ -522,11 +532,16 @@ export const SettingsTab = React.memo(function SettingsTab({
           <div className="setting-ctrl setting-ctrl-wide">
             <select
               id="set-device"
+              name="set-device"
               className="select"
               value={config.device}
               onChange={(e) => onPatchConfig({ device: e.target.value })}
             >
-              <option value="">Windows Default Output</option>
+              <option value="">
+                {activeDeviceLabel && !config.device
+                  ? `Default: ${activeDeviceLabel}`
+                  : "Windows Default Output"}
+              </option>
               {devices.map((d) => (
                 <option key={d} value={d}>
                   {d}
@@ -749,7 +764,7 @@ export const SettingsTab = React.memo(function SettingsTab({
           <div className="setting-meta">
             <span className="setting-label">Retroactive overlay polish</span>
             <span className="setting-sub">
-              Updates finished sentences live on the desktop overlay and web caption card
+              Refines finished sentences in place on the desktop overlay and web caption preview
             </span>
           </div>
           <button
@@ -1221,15 +1236,17 @@ export const SettingsTab = React.memo(function SettingsTab({
           <div className="setting-ctrl setting-ctrl-wide">
             <select
               id="sp-model-sel"
+              name="sp-model-sel"
               className="select"
               disabled={!config.speaker_id_enabled}
-              value={config.speaker_model}
+              value={config.speaker_model || "redimnet2_plus"}
               onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
             >
-              <option value="redimnet2_plus">ReDimNet2+ (GPU, X Spaces default)</option>
-              <option value="redimnet2_b6">ReDimNet2-B6 (GPU, studio)</option>
-              <option value="resnet293">ResNet293-LM (GPU)</option>
-              <option value="campplus">CAM++ (CPU lightweight)</option>
+              {SPEAKER_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </div>
         </div>
@@ -1266,8 +1283,12 @@ export const SettingsTab = React.memo(function SettingsTab({
         <div className="setting-row">
           <div className="setting-meta">
             <label className="setting-label" htmlFor="sp-max">
-              Maximum session speakers (2 to 50)
+              Maximum guest speakers (2 to 50)
             </label>
+            <span className="setting-sub">
+              Active unnamed guest slots before LRU recycling (saved voiceprints never count
+              against this cap; guest IDs keep incrementing after merges or recycles)
+            </span>
           </div>
           <div className="setting-ctrl">
             <NumericConfigInput
@@ -1286,6 +1307,9 @@ export const SettingsTab = React.memo(function SettingsTab({
         <div className="setting-row">
           <div className="setting-meta">
             <span className="setting-label">Silero VAD + overlap guard</span>
+            <span className="setting-sub">
+              Skips silence and overlapping crosstalk so voice profiles stay clean and unblended
+            </span>
           </div>
           <button
             type="button"
@@ -1351,8 +1375,8 @@ export const SettingsTab = React.memo(function SettingsTab({
               <div className="setting-meta">
                 <span className="setting-label">Adaptive Score Normalization (AS-Norm)</span>
                 <span className="setting-sub">
-                  Top-K imposter cohort calibration across mixed mics and X Spaces codecs when
-                  local cohort is present
+                  Balances voice similarity scores across mixed mics and X Spaces audio when a
+                  local calibration cohort is installed
                 </span>
               </div>
               <button
@@ -1479,7 +1503,8 @@ export const SettingsTab = React.memo(function SettingsTab({
               <div className="setting-meta">
                 <span className="setting-label">Strict CUDA fail-closed guard</span>
                 <span className="setting-sub">
-                  Prevents silent CPU speaker-model fallback when engine provider is set to CUDA
+                  Stops instead of silently falling back to slow CPU speaker ID when GPU mode is
+                  selected
                 </span>
               </div>
               <button
@@ -1530,9 +1555,12 @@ export const SettingsTab = React.memo(function SettingsTab({
         <div className="module-grid">
           {vocabPacks.map((pk) => {
             const active = config.enabled_vocab_packs.includes(pk.pack_id);
+            const pkId = `set-vocab-pack-${pk.pack_id}`;
             return (
-              <label key={pk.pack_id} className="module-check" data-checked={active ? "true" : "false"}>
+              <label key={pk.pack_id} htmlFor={pkId} className="module-check" data-checked={active ? "true" : "false"}>
                 <input
+                  id={pkId}
+                  name={pkId}
                   type="checkbox"
                   checked={active}
                   onChange={() => toggleVocabPack(pk.pack_id)}
@@ -1747,7 +1775,7 @@ export const SettingsTab = React.memo(function SettingsTab({
           <div className="setting-meta">
             <span className="setting-label">Extended soak metrics (1h+ runs)</span>
             <span className="setting-sub">
-              Emits 5-min queue, WebSocket drop, and speaker watermarks with automatic 50 MB JSONL rotation
+              Logs 5-minute health watermarks for multi-hour runs with automatic 50 MB log rotation
             </span>
           </div>
           <button

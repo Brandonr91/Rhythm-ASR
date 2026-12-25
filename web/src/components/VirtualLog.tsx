@@ -5,6 +5,19 @@ import { formatQuoteMarkdown, parseTranscriptLine } from "../lib/quoteText";
 import type { SpeakerInfo, TranscriptDelta, TranscriptItem, UiTheme } from "../types";
 import { IconCopy, IconSearch } from "./Icons";
 
+export interface VirtualLogViewCache {
+  items: TranscriptItem[];
+  matchItems: TranscriptItem[];
+  sessionTotal: number;
+  activeMatchPos: number;
+  followBottom: boolean;
+  scrollTop: number;
+  viewportWidth: number;
+  rev: number;
+  deltaSeq: number;
+  queryKey: string;
+}
+
 interface VirtualLogProps {
   client: BridgeClient;
   theme: UiTheme;
@@ -18,6 +31,14 @@ interface VirtualLogProps {
   boundFilename: string;
   hasUnsaved: boolean;
   speakers: SpeakerInfo[];
+  query: string;
+  onQueryChange: (q: string) => void;
+  speakerFilterId: string;
+  onSpeakerFilterIdChange: (id: string) => void;
+  matchesOnly: boolean;
+  onMatchesOnlyChange: (v: boolean) => void;
+  viewCacheRef: React.MutableRefObject<VirtualLogViewCache | null>;
+  onOpenSpeakerInTab?: (speakerId: string, openMerge?: boolean) => void;
   onToggleLogging: () => void;
   onSaveTranscript: (filename: string) => void;
   onClearTranscript: () => void;
@@ -260,45 +281,66 @@ export const VirtualLog = React.memo(function VirtualLog({
   boundFilename,
   hasUnsaved,
   speakers,
+  query,
+  onQueryChange,
+  speakerFilterId,
+  onSpeakerFilterIdChange,
+  matchesOnly,
+  onMatchesOnlyChange,
+  viewCacheRef,
+  onOpenSpeakerInTab,
   onToggleLogging,
   onSaveTranscript,
   onClearTranscript,
   onAction,
   onNotify,
 }: VirtualLogProps): React.ReactElement {
-  const [query, setQuery] = useState("");
-  const [speakerFilterId, setSpeakerFilterId] = useState("");
-  const [matchesOnly, setMatchesOnly] = useState(false);
-  const [items, setItems] = useState<TranscriptItem[]>([]);
-  const [matchItems, setMatchItems] = useState<TranscriptItem[]>([]);
-  const [sessionTotal, setSessionTotal] = useState(transcriptCount);
-  const [activeMatchPos, setActiveMatchPos] = useState(0);
-  const [followBottom, setFollowBottom] = useState(true);
-  const [saveName, setSaveName] = useState(boundFilename || "");
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(430);
-  const [viewportWidth, setViewportWidth] = useState(860);
-  const [measureTick, setMeasureTick] = useState(0);
-  const [confirmClear, setConfirmClear] = useState(false);
-  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
-  const [inlineSpTarget, setInlineSpTarget] = useState<{ id: string; label: string } | null>(null);
-  const [inlineRenameDraft, setInlineRenameDraft] = useState("");
-
-  const confirmClearTimerRef = useRef<number | null>(null);
-  const isLightTheme = theme === "Light";
-
   const speakerFilter = useMemo(() => {
     if (!speakerFilterId) return "";
     const found = speakers.find((s) => s.id === speakerFilterId);
     return found ? found.label : speakerFilterId;
   }, [speakerFilterId, speakers]);
 
+  const currentQueryKey = `${query.trim().toLowerCase()}|${speakerFilter}|${matchesOnly ? "1" : "0"}`;
+  const initCache =
+    viewCacheRef.current && viewCacheRef.current.queryKey === currentQueryKey
+      ? viewCacheRef.current
+      : null;
+
+  const [items, setItems] = useState<TranscriptItem[]>(() => (initCache ? initCache.items : []));
+  const [matchItems, setMatchItems] = useState<TranscriptItem[]>(() =>
+    initCache ? initCache.matchItems : []
+  );
+  const [sessionTotal, setSessionTotal] = useState(() =>
+    initCache ? initCache.sessionTotal : transcriptCount
+  );
+  const [activeMatchPos, setActiveMatchPos] = useState(() =>
+    initCache ? initCache.activeMatchPos : 0
+  );
+  const [followBottom, setFollowBottom] = useState(() =>
+    initCache ? initCache.followBottom : !query.trim()
+  );
+  const [saveName, setSaveName] = useState(boundFilename || "");
+  const [scrollTop, setScrollTop] = useState(() => (initCache ? initCache.scrollTop : 0));
+  const [viewportHeight, setViewportHeight] = useState(430);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    initCache && initCache.viewportWidth > 0 ? initCache.viewportWidth : 860
+  );
+  const [measureTick, setMeasureTick] = useState(0);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(() => Boolean(query.trim() || speakerFilterId));
+  const [inlineSpTarget, setInlineSpTarget] = useState<{ id: string; label: string; isActive: boolean } | null>(null);
+  const [inlineRenameDraft, setInlineRenameDraft] = useState("");
+
+  const confirmClearTimerRef = useRef<number | null>(null);
+  const isLightTheme = theme === "Light";
+
   const handleOpenInlineSpeaker = useCallback(
     (spLabel: string) => {
       const found = speakers.find((s) => s.label === spLabel || s.id === spLabel);
       const id = found ? found.id : spLabel;
       const label = found ? found.label : spLabel;
-      setInlineSpTarget({ id, label });
+      setInlineSpTarget({ id, label, isActive: Boolean(found) });
       setInlineRenameDraft("");
     },
     [speakers]
@@ -330,26 +372,66 @@ export const VirtualLog = React.memo(function VirtualLog({
   const preSearchFollowRef = useRef(true);
   const fetchSeqRef = useRef(0);
   const fetchAbortRef = useRef<AbortController | null>(null);
-  const hasLoadedInitialRef = useRef(false);
-  const itemsAreContiguousRef = useRef(true);
-  const lastAppliedDeltaSeqRef = useRef(0);
+  const hasLoadedInitialRef = useRef(Boolean(initCache && initCache.items.length > 0));
+  const itemsAreContiguousRef = useRef(Boolean(!query.trim() && !speakerFilter));
+  const lastAppliedDeltaSeqRef = useRef(initCache ? initCache.deltaSeq : 0);
+  const skipInitialFetchRef = useRef(
+    Boolean(
+      initCache &&
+        initCache.rev === transcriptRev &&
+        initCache.deltaSeq === (lastDelta?.seq ?? 0) &&
+        initCache.items.length > 0
+    )
+  );
+  const pendingRestoreScrollRef = useRef<number | null>(
+    initCache && !initCache.followBottom ? initCache.scrollTop : null
+  );
   const transcriptCountRef = useRef(transcriptCount);
-  const activeMatchPosRef = useRef(0);
+  const activeMatchPosRef = useRef(initCache ? initCache.activeMatchPos : 0);
   const pendingScrollEntryRef = useRef<number | null>(null);
   const pendingAlignEntryRef = useRef<number | null>(null);
-  const lastAutoScrollKeyRef = useRef("");
-  const followBottomRef = useRef(true);
-  const queryRef = useRef("");
+  const lastAutoScrollKeyRef = useRef(initCache && query.trim() ? currentQueryKey : "");
+  const followBottomRef = useRef(initCache ? initCache.followBottom : !query.trim());
+  const queryRef = useRef(query);
   const suppressFollowCheckRef = useRef(false);
   const suppressRafRef = useRef<number | null>(null);
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
-  const lastMeasuredWidthRef = useRef(860);
+  const lastMeasuredWidthRef = useRef(
+    initCache && initCache.viewportWidth > 0 ? initCache.viewportWidth : 860
+  );
+  const seenHistoricalSpeakersRef = useRef<Map<string, string>>(new Map());
 
   // Sync refs synchronously so pre-paint ResizeObserver callbacks never read stale state
   activeMatchPosRef.current = activeMatchPos;
   followBottomRef.current = followBottom;
   queryRef.current = query;
   transcriptCountRef.current = transcriptCount;
+
+  useEffect(() => {
+    viewCacheRef.current = {
+      items,
+      matchItems,
+      sessionTotal,
+      activeMatchPos,
+      followBottom,
+      scrollTop,
+      viewportWidth,
+      rev: transcriptRev,
+      deltaSeq: lastAppliedDeltaSeqRef.current,
+      queryKey: currentQueryKey,
+    };
+  }, [
+    activeMatchPos,
+    currentQueryKey,
+    followBottom,
+    items,
+    matchItems,
+    scrollTop,
+    sessionTotal,
+    transcriptRev,
+    viewCacheRef,
+    viewportWidth,
+  ]);
 
   const scrollToBottomPinned = useCallback((el: HTMLDivElement) => {
     pendingAlignEntryRef.current = null;
@@ -531,6 +613,10 @@ export const VirtualLog = React.memo(function VirtualLog({
   );
 
   useEffect(() => {
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
     const timer = window.setTimeout(() => {
       void fetchWindow();
     }, query ? 90 : 20);
@@ -658,6 +744,22 @@ export const VirtualLog = React.memo(function VirtualLog({
   );
 
   useEffect(() => {
+    if (pendingRestoreScrollRef.current !== null && viewportRef.current && items.length > 0) {
+      const targetTop = pendingRestoreScrollRef.current;
+      pendingRestoreScrollRef.current = null;
+      const el = viewportRef.current;
+      suppressFollowCheckRef.current = true;
+      el.scrollTop = targetTop;
+      setScrollTop(targetTop);
+      if (suppressRafRef.current !== null) {
+        window.cancelAnimationFrame(suppressRafRef.current);
+      }
+      suppressRafRef.current = window.requestAnimationFrame(() => {
+        suppressRafRef.current = null;
+        suppressFollowCheckRef.current = false;
+      });
+      return;
+    }
     if (pendingScrollEntryRef.current !== null) {
       const target = pendingScrollEntryRef.current;
       if (scrollToEntryIndex(target)) {
@@ -731,7 +833,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       setFollowBottom(preSearchFollowRef.current);
     }
     queryRef.current = nextVal;
-    setQuery(nextVal);
+    onQueryChange(nextVal);
     setActiveMatchPos(0);
   };
 
@@ -828,7 +930,13 @@ export const VirtualLog = React.memo(function VirtualLog({
         setScrollTop(desiredTop);
       }
       pendingAlignEntryRef.current = null;
-    } else if (vp && !followBottomRef.current && alignTarget === null && Math.abs(deltaAbove) > 0.5) {
+    } else if (
+      vp &&
+      !followBottomRef.current &&
+      alignTarget === null &&
+      pendingRestoreScrollRef.current === null &&
+      Math.abs(deltaAbove) > 0.5
+    ) {
       const nextTop = Math.max(0, vp.scrollTop + deltaAbove);
       vp.scrollTop = nextTop;
       setScrollTop(nextTop);
@@ -844,6 +952,34 @@ export const VirtualLog = React.memo(function VirtualLog({
       setMeasureTick((t) => t + 1);
     }
   }, [firstVis, slice, viewportWidth]);
+
+  const historicalSpeakers = useMemo(() => {
+    const activeNames = new Set<string>();
+    for (const sp of speakers) {
+      activeNames.add(sp.label.trim().toLowerCase());
+      activeNames.add(sp.id.trim().toLowerCase());
+    }
+    const seen = seenHistoricalSpeakersRef.current;
+    if (sessionTotal === 0) {
+      seen.clear();
+    }
+    for (const it of items) {
+      const spName = parseTranscriptLine(it.line).speaker.trim();
+      if (!spName) continue;
+      const low = spName.toLowerCase();
+      if (!seen.has(low)) {
+        seen.set(low, spName);
+      }
+    }
+    const out: string[] = [];
+    for (const [low, spName] of seen.entries()) {
+      if (!activeNames.has(low)) {
+        out.push(spName);
+      }
+    }
+    out.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    return out;
+  }, [items, sessionTotal, speakers]);
 
   const visiblePendingLine = useMemo(() => {
     if (!loggingEnabled || !pendingLine || query.trim()) return "";
@@ -888,6 +1024,8 @@ export const VirtualLog = React.memo(function VirtualLog({
 
         <div style={{ display: "flex", gap: 8, flex: "1 1 220px", minWidth: 0 }}>
           <input
+            id="log-filename"
+            name="log-filename"
             className="input"
             type="text"
             aria-label="Transcript filename"
@@ -918,6 +1056,8 @@ export const VirtualLog = React.memo(function VirtualLog({
           <IconSearch />
           <input
             ref={searchInputRef}
+            id="log-search"
+            name="log-search"
             className="input"
             type="search"
             aria-label="Search full session transcript"
@@ -937,35 +1077,52 @@ export const VirtualLog = React.memo(function VirtualLog({
         </div>
 
         <select
+          id="log-speaker-filter"
+          name="log-speaker-filter"
           className="select"
           aria-label="Filter by speaker"
           value={speakerFilterId}
-          onChange={(e) => setSpeakerFilterId(e.target.value)}
+          onChange={(e) => onSpeakerFilterIdChange(e.target.value)}
           style={{ width: "auto", minWidth: 140, maxWidth: "100%" }}
         >
           <option value="">All speakers</option>
-          {speakerFilterId && !speakers.some((sp) => sp.id === speakerFilterId) ? (
+          {speakerFilterId &&
+          !speakers.some((sp) => sp.id === speakerFilterId) &&
+          !historicalSpeakers.includes(speakerFilterId) ? (
             <option value={speakerFilterId}>{speakerFilter}</option>
           ) : null}
-          {speakers.map((sp) => (
-            <option key={sp.id} value={sp.id}>
-              {sp.label}
-            </option>
-          ))}
+          {speakers.length > 0 ? (
+            <optgroup label="Active session speakers">
+              {speakers.map((sp) => (
+                <option key={sp.id} value={sp.id}>
+                  {sp.label}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+          {historicalSpeakers.length > 0 ? (
+            <optgroup label="Earlier in transcript">
+              {historicalSpeakers.map((spName) => (
+                <option key={`hist::${spName}`} value={spName}>
+                  {spName}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
         </select>
 
         <div className="segmented" role="group" aria-label="Search display mode">
           <button
             type="button"
             aria-pressed={!matchesOnly}
-            onClick={() => setMatchesOnly(false)}
+            onClick={() => onMatchesOnlyChange(false)}
           >
             Context
           </button>
           <button
             type="button"
             aria-pressed={matchesOnly}
-            onClick={() => setMatchesOnly(true)}
+            onClick={() => onMatchesOnlyChange(true)}
           >
             Filter
           </button>
@@ -994,68 +1151,101 @@ export const VirtualLog = React.memo(function VirtualLog({
       </div>
       </div>
 
+      <div className="virtual-viewport-wrap">
       {inlineSpTarget ? (
         <div className="inline-sp-bar" role="region" aria-label="Quick speaker actions">
           <span className="inline-sp-label">
             Speaker: <strong>{inlineSpTarget.label}</strong>
           </span>
-          <input
-            className="input"
-            type="text"
-            style={{ width: 170, padding: "5px 9px", fontSize: "var(--text-sm)" }}
-            aria-label={`Rename ${inlineSpTarget.label}`}
-            value={inlineRenameDraft}
-            onChange={(e) => setInlineRenameDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && inlineRenameDraft.trim()) {
-                e.preventDefault();
-                const clean = inlineRenameDraft.trim();
-                void onAction("rename_speaker", {
-                  speaker_id: inlineSpTarget.id,
-                  new_name: clean,
-                }).then(() => {
+          {inlineSpTarget.isActive ? (
+            <>
+              <input
+                id="inline-sp-rename"
+                name="inline-sp-rename"
+                className="input"
+                type="text"
+                style={{ width: 160, padding: "5px 9px", fontSize: "var(--text-sm)" }}
+                aria-label={`Rename ${inlineSpTarget.label}`}
+                value={inlineRenameDraft}
+                onChange={(e) => setInlineRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && inlineRenameDraft.trim()) {
+                    e.preventDefault();
+                    const clean = inlineRenameDraft.trim();
+                    void onAction("rename_speaker", {
+                      speaker_id: inlineSpTarget.id,
+                      new_name: clean,
+                    }).then(() => {
+                      setInlineSpTarget(null);
+                      setInlineRenameDraft("");
+                    });
+                  } else if (e.key === "Escape") {
+                    setInlineSpTarget(null);
+                  }
+                }}
+                placeholder="New name..."
+              />
+              <button
+                className="btn btn-primary"
+                type="button"
+                disabled={!inlineRenameDraft.trim()}
+                onClick={() => {
+                  const clean = inlineRenameDraft.trim();
+                  if (!clean) return;
+                  void onAction("rename_speaker", {
+                    speaker_id: inlineSpTarget.id,
+                    new_name: clean,
+                  }).then(() => {
+                    setInlineSpTarget(null);
+                    setInlineRenameDraft("");
+                  });
+                }}
+              >
+                Rename
+              </button>
+              <button
+                className="btn"
+                type="button"
+                onClick={() => {
+                  void onAction("save_voiceprint", { speaker_id: inlineSpTarget.id });
                   setInlineSpTarget(null);
-                  setInlineRenameDraft("");
-                });
-              } else if (e.key === "Escape") {
-                setInlineSpTarget(null);
-              }
-            }}
-            placeholder="New name..."
-          />
-          <button
-            className="btn btn-primary"
-            type="button"
-            disabled={!inlineRenameDraft.trim()}
-            onClick={() => {
-              const clean = inlineRenameDraft.trim();
-              if (!clean) return;
-              void onAction("rename_speaker", {
-                speaker_id: inlineSpTarget.id,
-                new_name: clean,
-              }).then(() => {
-                setInlineSpTarget(null);
-                setInlineRenameDraft("");
-              });
-            }}
-          >
-            Rename
-          </button>
-          <button
-            className="btn"
-            type="button"
-            onClick={() => {
-              void onAction("save_voiceprint", { speaker_id: inlineSpTarget.id });
-              setInlineSpTarget(null);
-            }}
-          >
-            Save voiceprint
-          </button>
+                }}
+              >
+                Save voiceprint
+              </button>
+              {onOpenSpeakerInTab ? (
+                <>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => {
+                      onOpenSpeakerInTab(inlineSpTarget.id, true);
+                      setInlineSpTarget(null);
+                    }}
+                  >
+                    Merge...
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => {
+                      onOpenSpeakerInTab(inlineSpTarget.id, false);
+                      setInlineSpTarget(null);
+                    }}
+                  >
+                    View in Speakers
+                  </button>
+                </>
+              ) : null}
+            </>
+          ) : null}
           <button
             className="btn"
             type="button"
             onClick={() => {
-              setSpeakerFilterId((cur) => (cur === inlineSpTarget.id ? "" : inlineSpTarget.id));
+              onSpeakerFilterIdChange(
+                speakerFilterId === inlineSpTarget.id ? "" : inlineSpTarget.id
+              );
               setInlineSpTarget(null);
             }}
           >
@@ -1071,8 +1261,6 @@ export const VirtualLog = React.memo(function VirtualLog({
           </button>
         </div>
       ) : null}
-
-      <div className="virtual-viewport-wrap">
       <div
         ref={viewportRef}
         className="virtual-viewport"

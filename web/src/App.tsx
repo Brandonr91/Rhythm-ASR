@@ -3,7 +3,7 @@ import { maybeFireBrowserKeywordNotification } from "./lib/keywordWatch";
 import { MarkdownView } from "./lib/markdown";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
-import { VirtualLog } from "./components/VirtualLog";
+import { VirtualLog, type VirtualLogViewCache } from "./components/VirtualLog";
 
 const LazyAnalyzerTab = React.lazy(() =>
   import("./components/AnalyzerTab").then((m) => ({ default: m.AnalyzerTab }))
@@ -153,6 +153,16 @@ export function App(): React.ReactElement {
   const [localTheme, setLocalTheme] = useState<UiTheme>("Dark");
   const [showWizard, setShowWizard] = useState(false);
   const [toast, setToast] = useState("");
+
+  // Transcript search/filter/scroll persistence across tab switches (#22)
+  const [logQuery, setLogQuery] = useState("");
+  const [logSpeakerFilterId, setLogSpeakerFilterId] = useState("");
+  const [logMatchesOnly, setLogMatchesOnly] = useState(false);
+  const logViewCacheRef = useRef<VirtualLogViewCache | null>(null);
+  const [speakerFocusReq, setSpeakerFocusReq] = useState<{
+    focusId?: string;
+    mergeId?: string;
+  }>({});
 
   // Analyzer live WS stream & form state (persists across tab switches)
   const [anRunning, setAnRunning] = useState(false);
@@ -871,6 +881,10 @@ export function App(): React.ReactElement {
     setCaptions([]);
     setPendingTranscriptLine("");
     setTranscriptDelta(null);
+    logViewCacheRef.current = null;
+    setLogQuery("");
+    setLogSpeakerFilterId("");
+    setLogMatchesOnly(false);
     resetAnChunks();
     setAnRunning(false);
     setAnStatus("");
@@ -988,6 +1002,29 @@ export function App(): React.ReactElement {
     const ok = await copyTextToClipboard(text);
     notify(ok ? "Copied Catch Me Up recap to clipboard." : "Could not access clipboard.");
   }, [notify, recapMarkdown]);
+
+  const handleJumpToTimestamp = useCallback(
+    (ts: string) => {
+      logViewCacheRef.current = null;
+      setLogSpeakerFilterId("");
+      setLogMatchesOnly(false);
+      setLogQuery(ts);
+      navigateTab("transcript");
+    },
+    [navigateTab]
+  );
+
+  const handleOpenSpeakerInTab = useCallback(
+    (speakerId: string, openMerge?: boolean) => {
+      setSpeakerFocusReq(openMerge ? { mergeId: speakerId } : { focusId: speakerId });
+      navigateTab("speakers");
+    },
+    [navigateTab]
+  );
+
+  const handleClearSpeakerFocus = useCallback(() => {
+    setSpeakerFocusReq({});
+  }, []);
 
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
 
@@ -1311,6 +1348,20 @@ export function App(): React.ReactElement {
                 </span>
                 <div className="caption-actions">
                   <button
+                    className={snapshot.config.dual_subtitles_enabled ? "btn btn-primary" : "btn"}
+                    type="button"
+                    title="Toggle live dual-language subtitles"
+                    onClick={() =>
+                      void handlePatchConfig({
+                        dual_subtitles_enabled: !snapshot.config.dual_subtitles_enabled,
+                      })
+                    }
+                  >
+                    {snapshot.config.dual_subtitles_enabled
+                      ? `Translate: ${(snapshot.config.target_language || "en").toUpperCase()}`
+                      : "Translate: OFF"}
+                  </button>
+                  <button
                     className="btn caption-desktop-btn"
                     type="button"
                     onClick={() => void handleAction("locate_box")}
@@ -1491,7 +1542,10 @@ export function App(): React.ReactElement {
                     <p className="recap-drawer-error">{recapError}</p>
                   ) : recapMarkdown ? (
                     <div className="recap-drawer-body">
-                      <MarkdownView markdown={recapMarkdown} />
+                      <MarkdownView
+                        markdown={recapMarkdown}
+                        onJumpTimestamp={handleJumpToTimestamp}
+                      />
                     </div>
                   ) : (
                     <p className="recap-drawer-meta recap-empty-hint" style={{ margin: "6px 0 0" }}>
@@ -1526,6 +1580,14 @@ export function App(): React.ReactElement {
                 boundFilename={snapshot.bound_filename}
                 hasUnsaved={snapshot.has_unsaved}
                 speakers={snapshot.speakers}
+                query={logQuery}
+                onQueryChange={setLogQuery}
+                speakerFilterId={logSpeakerFilterId}
+                onSpeakerFilterIdChange={setLogSpeakerFilterId}
+                matchesOnly={logMatchesOnly}
+                onMatchesOnlyChange={setLogMatchesOnly}
+                viewCacheRef={logViewCacheRef}
+                onOpenSpeakerInTab={handleOpenSpeakerInTab}
                 onToggleLogging={handleToggleLogging}
                 onSaveTranscript={handleSaveTranscript}
                 onClearTranscript={handleClearTranscript}
@@ -1549,6 +1611,9 @@ export function App(): React.ReactElement {
                   savedVoiceprints={snapshot.saved_voiceprints}
                   savedVoiceprintsMeta={snapshot.saved_voiceprints_meta}
                   config={snapshot.config}
+                  focusSpeakerId={speakerFocusReq.focusId}
+                  openMergeSpeakerId={speakerFocusReq.mergeId}
+                  onClearSpeakerFocus={handleClearSpeakerFocus}
                   onAction={handleAction}
                   onPatchConfig={handlePatchConfigVoid}
                 />
@@ -1584,6 +1649,7 @@ export function App(): React.ReactElement {
                   onPatchConfig={handlePatchConfigVoid}
                   onStartAnalyze={handleStartAnalyze}
                   onCancelAnalyze={handleCancelAnalyze}
+                  onJumpToTimestamp={handleJumpToTimestamp}
                   onNotify={notify}
                 />
               </React.Suspense>
@@ -1604,6 +1670,7 @@ export function App(): React.ReactElement {
                   lookPresets={snapshot.look_presets || []}
                   modelPresets={snapshot.model_presets || []}
                   devices={topbarDevices}
+                  activeDeviceLabel={topbarStatus.activeDeviceLabel}
                   vocabPacks={snapshot.vocab_packs || []}
                   bridgeUrl={bridgeUrl}
                   onPatchConfig={handlePatchConfigVoid}

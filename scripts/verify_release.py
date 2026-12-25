@@ -1518,8 +1518,11 @@ def _test_pwa_static_bundle() -> None:
     css_txt = "\n".join(
         p.read_text(encoding="utf-8") for p in (dist_dir / "assets").glob("*.css")
     )
-    for req_css in ("scrollbar-gutter:stable", "jump-latest-btn", "log-live-dock", "min-height:44px", "--btn-disabled-fg"):
-        assert req_css in css_txt.replace(" ", ""), f"Missing #21 responsive/a11y CSS rule: {req_css}"
+    for req_css in ("scrollbar-gutter:stable", "jump-latest-btn", "log-live-dock", "min-height:44px", "--btn-disabled-fg", "merge-picker-list", "md-ts-btn"):
+        assert req_css in css_txt.replace(" ", ""), f"Missing #21/#22 responsive/a11y/workflow CSS rule: {req_css}"
+    speakers_src = (REPO_ROOT / "web" / "src" / "components" / "SpeakersTab.tsx").read_text(encoding="utf-8")
+    assert "merge-select" not in speakers_src, "SpeakersTab must use shared merge picker instead of O(N^2) per-row <select> lists (#22)"
+    assert "SPEAKER_MODEL_OPTIONS" in speakers_src, "SpeakersTab must share SPEAKER_MODEL_OPTIONS with SettingsTab (#22)"
 
     total_raw = 0
     total_gz = 0
@@ -3235,10 +3238,12 @@ def _test_speaker_confidence_automerge_v2() -> None:
     sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
     st_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
     spk_src = (REPO_ROOT / "web" / "src" / "components" / "SpeakersTab.tsx").read_text(encoding="utf-8")
+    sm_src = (REPO_ROOT / "web" / "src" / "lib" / "speakerModels.ts").read_text(encoding="utf-8")
     ws_src = (REPO_ROOT / "installer" / "WebSetup" / "Program.cs").read_text(encoding="utf-8")
     assert '"redimnet2_plus"' in sw_src and 'or "redimnet2_plus"' in sw_src
-    assert 'value="redimnet2_plus"' in st_src
-    assert 'value="redimnet2_plus"' in spk_src and '|| "redimnet2_plus"' in spk_src
+    assert 'value: "redimnet2_plus"' in sm_src
+    assert "SPEAKER_MODEL_OPTIONS" in st_src
+    assert "SPEAKER_MODEL_OPTIONS" in spk_src and '|| "redimnet2_plus"' in spk_src
     assert 'cfg["speaker_model"] = "redimnet2_plus";' in ws_src
 
     # NIST DER (0.25 s collar, overlap included) and chrF++ mathematical sanity checks

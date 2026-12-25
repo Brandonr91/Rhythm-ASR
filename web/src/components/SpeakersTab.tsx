@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { SPEAKER_MODEL_OPTIONS, speakerModelShortLabel } from "../lib/speakerModels";
 import type {
   MergeCandidate,
   OverlayConfig,
@@ -11,6 +12,9 @@ interface SpeakersTabProps {
   savedVoiceprints: string[];
   savedVoiceprintsMeta?: SavedVoiceprintMeta[];
   config: OverlayConfig;
+  focusSpeakerId?: string;
+  openMergeSpeakerId?: string;
+  onClearSpeakerFocus?: () => void;
   onAction: (action: string, params?: Record<string, unknown>) => Promise<void>;
   onPatchConfig?: (patch: Partial<OverlayConfig>) => void;
 }
@@ -100,15 +104,6 @@ function getConfidenceThresholds(
   };
 }
 
-function speakerModelLabel(choice: string): string {
-  const low = (choice || "").trim().toLowerCase();
-  if (low === "redimnet2_plus") return "ReDimNet2+ (LMFT)";
-  if (low === "redimnet2_b6") return "ReDimNet2-B6";
-  if (low === "resnet293") return "ResNet293-LM";
-  if (low === "campplus") return "CAM++ (CPU)";
-  return choice || "ReDimNet2+ (LMFT)";
-}
-
 function classifyConfidence(
   similarity: number,
   highFloor: number,
@@ -129,11 +124,15 @@ export const SpeakersTab = React.memo(function SpeakersTab({
   savedVoiceprints,
   savedVoiceprintsMeta,
   config,
+  focusSpeakerId,
+  openMergeSpeakerId,
+  onClearSpeakerFocus,
   onAction,
   onPatchConfig,
 }: SpeakersTabProps): React.ReactElement {
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
-  const [mergeTargets, setMergeTargets] = useState<Record<string, string>>({});
+  const [mergePickerSpeakerId, setMergePickerSpeakerId] = useState<string | null>(null);
+  const [mergePickerQuery, setMergePickerQuery] = useState("");
   const [preferredSourceByPair, setPreferredSourceByPair] = useState<Record<string, string>>({});
   const [persistedIgnored, setPersistedIgnored] = useState<string[]>(() =>
     loadPersistedIgnoredPairs()
@@ -144,6 +143,31 @@ export const SpeakersTab = React.memo(function SpeakersTab({
   const [confirmReset, setConfirmReset] = useState(false);
   const confirmResetTimerRef = useRef<number | null>(null);
   const mergingRef = useRef(false);
+
+  useEffect(() => {
+    if (openMergeSpeakerId && speakers.some((s) => s.id === openMergeSpeakerId)) {
+      setMergePickerSpeakerId(openMergeSpeakerId);
+      setMergePickerQuery("");
+      onClearSpeakerFocus?.();
+    } else if (focusSpeakerId) {
+      const el = document.getElementById(`speaker-row-${focusSpeakerId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      onClearSpeakerFocus?.();
+    }
+  }, [focusSpeakerId, onClearSpeakerFocus, openMergeSpeakerId, speakers]);
+
+  useEffect(() => {
+    if (!mergePickerSpeakerId) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMergePickerSpeakerId(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [mergePickerSpeakerId]);
 
   useEffect(() => {
     return () => {
@@ -163,7 +187,7 @@ export const SpeakersTab = React.memo(function SpeakersTab({
       confirmResetTimerRef.current = window.setTimeout(() => {
         confirmResetTimerRef.current = null;
         setConfirmReset(false);
-      }, 4000);
+      }, 8000);
       return;
     }
     if (confirmResetTimerRef.current !== null) {
@@ -361,11 +385,36 @@ export const SpeakersTab = React.memo(function SpeakersTab({
     setMergingKey(key);
     try {
       await onAction("merge_speakers", { source_id: sourceId, target_id: targetId });
+      setMergePickerSpeakerId((cur) => (cur === sourceId ? null : cur));
     } finally {
       mergingRef.current = false;
       setMergingKey(null);
     }
   };
+
+  const mergePickerSpeaker = useMemo(
+    () => (mergePickerSpeakerId ? speakers.find((s) => s.id === mergePickerSpeakerId) ?? null : null),
+    [mergePickerSpeakerId, speakers]
+  );
+
+  const mergePickerCandidates = useMemo<MergeCandidate[]>(() => {
+    if (!mergePickerSpeaker) return [];
+    const base: MergeCandidate[] = Array.isArray(mergePickerSpeaker.merge_candidates)
+      ? mergePickerSpeaker.merge_candidates
+      : speakers
+          .filter((o) => o.id !== mergePickerSpeaker.id)
+          .map((o) => ({
+            id: o.id,
+            label: o.label,
+            similarity: -1,
+            is_saved: false,
+          }));
+    const q = mergePickerQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (c) => c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
+    );
+  }, [mergePickerQuery, mergePickerSpeaker, speakers]);
 
   return (
     <section className="panel" aria-label="Speakers and voiceprints">
@@ -541,22 +590,20 @@ export const SpeakersTab = React.memo(function SpeakersTab({
                     }));
 
               const draft = renameDrafts[sp.id] ?? "";
-              const savedChoice = mergeTargets[sp.id];
-              const selectedCand =
-                candidates.find((c) => c.id === savedChoice) ?? candidates[0] ?? null;
-              const target = selectedCand?.id ?? "";
+              const topCand = candidates[0] ?? null;
               const hasSim = Boolean(
-                selectedCand &&
-                  Number.isFinite(selectedCand.similarity) &&
-                  selectedCand.similarity >= 0
+                topCand &&
+                  Number.isFinite(topCand.similarity) &&
+                  topCand.similarity >= 0
               );
-              const selectedPct = hasSim ? formatSimilarityPct(selectedCand!.similarity) : 0;
-              const selectedTier: ConfidenceTier = hasSim
-                ? classifyConfidence(selectedCand!.similarity, highFloor, possibleFloor)
+              const topPct = hasSim ? formatSimilarityPct(topCand!.similarity) : 0;
+              const topTier: ConfidenceTier = hasSim
+                ? classifyConfidence(topCand!.similarity, highFloor, possibleFloor)
                 : "low";
+              const safeId = sp.id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
               return (
-                <div key={sp.id} className="speaker-item">
+                <div key={sp.id} id={`speaker-row-${sp.id}`} className="speaker-item">
                   <div className="speaker-identity">
                     <span
                       className="speaker-swatch"
@@ -574,6 +621,8 @@ export const SpeakersTab = React.memo(function SpeakersTab({
 
                   <div className="speaker-actions">
                     <input
+                      id={`sp-rename-${safeId}`}
+                      name={`sp-rename-${safeId}`}
                       className="input"
                       type="text"
                       style={{ width: 165 }}
@@ -616,45 +665,26 @@ export const SpeakersTab = React.memo(function SpeakersTab({
 
                     {candidates.length > 0 ? (
                       <div className="merge-group">
-                        <select
-                          className="select merge-select tabular"
-                          aria-label={`Merge ${sp.label} into`}
-                          value={target}
-                          onChange={(e) =>
-                            setMergeTargets((prev) => ({ ...prev, [sp.id]: e.target.value }))
-                          }
-                        >
-                          {candidates.map((c) => {
-                            const namePart = c.is_saved ? `${c.label} (saved)` : c.label;
-                            const optText =
-                              Number.isFinite(c.similarity) && c.similarity >= 0
-                                ? `${formatSimilarityPct(c.similarity)}% · ${namePart}`
-                                : namePart;
-                            return (
-                              <option key={c.id} value={c.id}>
-                                {optText}
-                              </option>
-                            );
-                          })}
-                        </select>
-
-                        {hasSim ? (
+                        {hasSim && topCand ? (
                           <span
                             className="conf-pill tabular"
-                            data-tier={selectedTier}
-                            title={`Voice similarity: ${selectedPct}% (${selectedTier} match)`}
+                            data-tier={topTier}
+                            title={`Top match: ${topCand.label} (${topPct}% similarity)`}
                           >
-                            {selectedPct}%
+                            Top: {topPct}%
                           </span>
                         ) : null}
 
                         <button
                           className="btn"
                           type="button"
-                          disabled={!target || mergingKey !== null}
-                          onClick={() => void executeMerge(`row::${sp.id}`, sp.id, target)}
+                          disabled={mergingKey !== null}
+                          onClick={() => {
+                            setMergePickerSpeakerId(sp.id);
+                            setMergePickerQuery("");
+                          }}
                         >
-                          Merge
+                          Merge...
                         </button>
                       </div>
                     ) : null}
@@ -687,7 +717,7 @@ export const SpeakersTab = React.memo(function SpeakersTab({
         >
           <div>
             <h3 className="section-title" style={{ margin: 0 }}>
-              Saved voiceprints ({speakerModelLabel(config.speaker_model)})
+              Saved voiceprints ({speakerModelShortLabel(config.speaker_model)})
             </h3>
             <p className="setting-sub" style={{ margin: "3px 0 0" }}>
               Vectors are version-isolated per embedding model so B6 and ReDimNet2+ profiles never
@@ -697,16 +727,19 @@ export const SpeakersTab = React.memo(function SpeakersTab({
           {onPatchConfig ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <select
+                id="sp-saved-model"
+                name="sp-saved-model"
                 className="select"
                 aria-label="Speaker embedding model"
-                style={{ width: 205 }}
+                style={{ width: 250 }}
                 value={config.speaker_model || "redimnet2_plus"}
                 onChange={(e) => onPatchConfig({ speaker_model: e.target.value })}
               >
-                <option value="redimnet2_plus">ReDimNet2+ (Default LMFT GPU)</option>
-                <option value="redimnet2_b6">ReDimNet2-B6 (Studio GPU)</option>
-                <option value="resnet293">ResNet293-LM (GPU)</option>
-                <option value="campplus">CAM++ (CPU 0-VRAM)</option>
+                {SPEAKER_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
           ) : null}
@@ -757,6 +790,95 @@ export const SpeakersTab = React.memo(function SpeakersTab({
           </div>
         )}
       </div>
+
+      {mergePickerSpeaker ? (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="merge-picker-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMergePickerSpeakerId(null);
+          }}
+        >
+          <div className="modal-sheet merge-picker-sheet">
+            <div className="suggested-head" style={{ marginBottom: 10 }}>
+              <div>
+                <h3 id="merge-picker-title" className="panel-heading" style={{ margin: 0 }}>
+                  Merge {mergePickerSpeaker.label} into...
+                </h3>
+                <p className="setting-sub" style={{ margin: "3px 0 0" }}>
+                  Choose the target speaker or saved voiceprint to absorb {mergePickerSpeaker.label}.
+                </p>
+              </div>
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={() => setMergePickerSpeakerId(null)}
+              >
+                Close
+              </button>
+            </div>
+
+            <input
+              id="merge-picker-search"
+              name="merge-picker-search"
+              className="input"
+              type="search"
+              aria-label="Filter merge targets"
+              value={mergePickerQuery}
+              onChange={(e) => setMergePickerQuery(e.target.value)}
+              placeholder="Filter speakers or saved voiceprints..."
+              style={{ marginBottom: 10 }}
+            />
+
+            <div className="merge-picker-list">
+              {mergePickerCandidates.length === 0 ? (
+                <p style={{ margin: "8px 0", color: "var(--text-muted)" }}>
+                  No matching target speakers.
+                </p>
+              ) : (
+                mergePickerCandidates.map((cand) => {
+                  const hasSim = Number.isFinite(cand.similarity) && cand.similarity >= 0;
+                  const pct = hasSim ? formatSimilarityPct(cand.similarity) : 0;
+                  const tier: ConfidenceTier = hasSim
+                    ? classifyConfidence(cand.similarity, highFloor, possibleFloor)
+                    : "low";
+                  return (
+                    <div key={cand.id} className="merge-picker-row">
+                      <div className="merge-picker-target">
+                        {hasSim ? (
+                          <span className="conf-pill tabular" data-tier={tier}>
+                            {pct}%
+                          </span>
+                        ) : null}
+                        <span style={{ fontWeight: 600 }}>
+                          {cand.label}
+                          {cand.is_saved ? " (saved)" : ""}
+                        </span>
+                      </div>
+                      <button
+                        className="btn btn-primary"
+                        type="button"
+                        disabled={mergingKey !== null}
+                        onClick={() =>
+                          void executeMerge(
+                            `picker::${mergePickerSpeaker.id}::${cand.id}`,
+                            mergePickerSpeaker.id,
+                            cand.id
+                          )
+                        }
+                      >
+                        Merge
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 });
