@@ -535,6 +535,7 @@ def stage_4_unit_regressions() -> None:
     _test_ml_opt_batch3_translator()
     _test_ml_opt_batch4_pass1_cleanup()
     _test_ml_opt_batch5_pass2_cohere()
+    _test_speaker_confidence_automerge_v2()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2840,6 +2841,126 @@ def _test_ml_opt_batch5_pass2_cohere() -> None:
         trim_n = cr.CohereTranscribeOnnx._repetition_loop_trim_len(seq_with_prefix)
         assert trim_n == 24 and (len(seq_with_prefix) - trim_n) == 6
         assert cr.CohereTranscribeOnnx._has_repetition_loop(loop_unit * 4) is True
+
+
+def _test_speaker_confidence_automerge_v2() -> None:
+    if importlib.util.find_spec("numpy") is None:
+        return
+    import numpy as np
+    import speaker_id as sp
+    import build_asnorm_cohort as bac
+
+    # 1. Extended 4.5s clean-speech buffer & 6.0s segmentation window
+    assert abs(sp.SpeakerDiarizer.MAX_BUF_S - 4.5) < 1e-6
+    assert abs(sp.SpeakerDiarizer.MAX_SEG_BUF_S - 6.0) < 1e-6
+
+    def _unit(vals: list[float], dim: int = 32) -> np.ndarray:
+        v = np.zeros(dim, dtype=np.float32)
+        for idx, val in enumerate(vals):
+            v[idx] = float(val)
+        return (v / float(np.linalg.norm(v))).astype(np.float32)
+
+    # 2. Self-healing cold-start outlier eviction + diversity-preserving farthest-first pruning
+    bad_cold = _unit([0.0, 1.0, 0.0, 0.0])  # orthogonal noisy glitch exemplar (0.75 <= q < 0.82)
+    clean_a = _unit([1.0, 0.0, 0.45, 0.0])
+    clean_b = _unit([1.0, 0.0, -0.45, 0.35])
+    clean_c = _unit([1.0, 0.0, 0.05, -0.50])
+    p_heal = sp.SpeakerProfile("Speaker 1", exemplars=[bad_cold], qualities=[0.76], saved=False)
+    p_heal.maybe_add_exemplar(clean_a, max_exemplars=8, quality=0.88)
+    p_heal.maybe_add_exemplar(clean_b, max_exemplars=8, quality=0.90)
+    p_heal.maybe_add_exemplar(clean_c, max_exemplars=8, quality=0.91)
+    assert len(p_heal.exemplars) == 3, f"Expected noisy cold-start outlier evicted at 4th exemplar, got {len(p_heal.exemplars)}"
+    assert all(float(np.dot(ex, bad_cold)) < 0.15 for ex in p_heal.exemplars)
+    assert p_heal.centroid is not None and float(np.dot(p_heal.centroid, _unit([1.0, 0.0]))) > 0.96
+
+    # 3. Saved-voiceprint RAM-only session channel adaptation (disk exemplars untouched) + saved auto-merge trigger
+    with tempfile.TemporaryDirectory() as td:
+        vp_p = Path(td) / "vp_conf.json"
+        studio_v = _unit([1.0, 0.0, 0.0, 0.0])
+        airpods_v1 = _unit([0.66, 0.75, 0.0, 0.0])  # shifted channel (~0.66 cos to studio_v)
+        airpods_v2 = _unit([0.60, 0.80, 0.0, 0.0])  # second turn in AirPods channel (~0.996 cos to airpods_v1)
+
+        d_sv = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False, voiceprints_path=vp_p)
+        d_sv.active_model_name = "ReDimNet2B6.onnx"
+        d_sv.active_model_version = sp.canonical_speaker_model_version("ReDimNet2B6.onnx", 32)
+        d_sv.emb_dim = 32
+        prof_host = sp.SpeakerProfile("Host", exemplars=[studio_v], qualities=[0.95], saved=True, seen_in_session=False)
+        # Early muffled turn spawned unsaved "Speaker 1" before Host matched
+        early_guest_v = _unit([0.68, 0.73, 0.0, 0.0])
+        prof_split = sp.SpeakerProfile("Speaker 1", exemplars=[early_guest_v], qualities=[0.65], saved=False, seen_in_session=True, count=1)
+        d_sv._profiles = [prof_host, prof_split]
+        d_sv._custom_names["Host"] = "Host"
+        d_sv._active_id = "Speaker 1"
+
+        sim_before = prof_host.similarity(airpods_v2)
+        # Clean turn matches saved Host -> adds RAM session adapter AND auto-merges early "Speaker 1" -> "Host"!
+        assigned_id, merges_sv = d_sv._assign(airpods_v1, post_pause=True, quality=0.86)
+        assert assigned_id == "Host"
+        assert ("Speaker 1", "Host") in merges_sv, f"Expected early guest split to auto-merge into saved Host, got {merges_sv}"
+        assert len(prof_host.exemplars) == 1, "RAM session adapter must NEVER mutate persisted disk exemplars"
+        assert len(prof_host.session_exemplars) >= 1
+        sim_after = prof_host.similarity(airpods_v2)
+        assert sim_after >= sim_before + 0.08, f"Expected >= +0.08 channel-adapted similarity gain ({sim_before:.3f} -> {sim_after:.3f})"
+
+        # Persisting Host writes ONLY the 1 studio exemplar (not unapproved RAM adapters)
+        d_sv.save_voiceprint("Host")
+        saved_raw = json.loads(vp_p.read_text(encoding="utf-8"))
+        assert len(saved_raw["Host"]["exemplars"]) == 1
+
+    # 4. Acoustic Co-Occurrence Veto blocks auto-merging co-hosts while allowing multi-turn (count=4) non-vetoed splits
+    v_base = _unit([1.0, 0.0, 0.0, 0.0])
+    v_close1 = _unit([0.74, 0.67, 0.0, 0.0])
+    v_close2 = _unit([0.76, 0.65, 0.05, 0.0])
+
+    d_veto = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False)
+    p_a = sp.SpeakerProfile("Speaker 1", exemplars=[v_base, _unit([0.92, 0.39, 0.0, 0.0])], qualities=[0.9, 0.88], count=8)
+    p_b = sp.SpeakerProfile("Speaker 2", exemplars=[v_close1, v_close2], qualities=[0.85, 0.86], count=4)
+    d_veto._profiles = [p_a, p_b]
+    # Simultaneous overlap co-occurrence vetoes auto-merge immediately
+    d_veto.record_cooccurrence("Speaker 1", "Speaker 2", with_overlap=True)
+    assert d_veto._maybe_merge_duplicates_locked() == [], "Co-occurring overlapping speakers must NEVER auto-merge"
+
+    # Without co-occurrence veto, the exact same 4-turn split (count=4 > old limit 2) converges and merges cleanly!
+    d_ok = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False)
+    p_a2 = sp.SpeakerProfile("Speaker 1", exemplars=[v_base, _unit([0.92, 0.39, 0.0, 0.0])], qualities=[0.9, 0.88], count=8)
+    p_b2 = sp.SpeakerProfile("Speaker 2", exemplars=[v_close1, v_close2], qualities=[0.85, 0.86], count=4)
+    d_ok._profiles = [p_a2, p_b2]
+    # Also verify third-party co-occurrence veto transfers across merge (Speaker 2 vetoed with Speaker 3 -> Speaker 1 inherits veto)
+    d_ok.record_cooccurrence("Speaker 2", "Speaker 3", with_overlap=True)
+    merged_ok = d_ok._maybe_merge_duplicates_locked()
+    assert merged_ok == [("Speaker 2", "Speaker 1")], f"Expected 4-turn split to auto-merge, got {merged_ok}"
+    assert d_ok._is_pair_vetoed_locked("Speaker 1", "Speaker 3") is True
+
+    # 5. Local $0 AS-Norm cohort builder (diversity dedupe, allow_pickle=False, calibrated diarizer integration)
+    with tempfile.TemporaryDirectory() as td:
+        cohort_dir = Path(td) / "cohorts"
+        rng = np.random.default_rng(42)
+        raw_vecs = [rng.standard_normal(32).astype(np.float32) for _ in range(25)]
+        # Inject near-duplicate copies of vector 0; diversity filter (max_pairwise_cos=0.72) must collapse them
+        dup_v = (raw_vecs[0] / np.linalg.norm(raw_vecs[0])) + 0.02 * rng.standard_normal(32).astype(np.float32)
+        c_mat = bac.build_cohort_from_embeddings([raw_vecs[0], dup_v, *raw_vecs[1:]], max_pairwise_cos=0.72)
+        assert 10 <= c_mat.shape[0] <= 25 and c_mat.shape[1] == 32
+        npz_path = bac.save_cohort_npz(cohort_dir / "asnorm_cohort_redimnet2_plus.npz", c_mat, min_speakers=5)
+        assert npz_path.is_file()
+
+        prev_env = os.environ.get("RHYTHM_ASR_COHORT_DIR")
+        os.environ["RHYTHM_ASR_COHORT_DIR"] = str(cohort_dir)
+        try:
+            d_asn = sp.SpeakerDiarizer(threshold=0.52, max_speakers=6, use_vad=False, asnorm_enabled=True, asnorm_top_k=10)
+            d_asn.active_model_name = "redimnet2_plus_fp32.onnx"
+            d_asn.emb_dim = 32
+            d_asn._refresh_asnorm_cohort_locked()
+            assert d_asn._cohort_mat is not None and d_asn._cohort_mat.shape == c_mat.shape
+            q_vec = _unit([1.0, 0.2, 0.0, 0.0])
+            p_target = sp.SpeakerProfile("Alice", exemplars=[_unit([1.0, 0.18, 0.0, 0.0])], qualities=[0.95], saved=True)
+            stats = d_asn._asnorm_stats_locked(q_vec)
+            cal_score = d_asn._score_profile_locked(p_target, q_vec, stats)
+            assert stats is not None and 0.65 <= cal_score <= 1.0
+        finally:
+            if prev_env is None:
+                os.environ.pop("RHYTHM_ASR_COHORT_DIR", None)
+            else:
+                os.environ["RHYTHM_ASR_COHORT_DIR"] = prev_env
 
 
 def stage_5_audit_stamps() -> None:

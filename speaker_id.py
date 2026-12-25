@@ -635,39 +635,53 @@ class SpeakerProfile:
     seen_in_session: bool = True
     count: int = 1
     last_seen_t: float = 0.0
+    session_exemplars: list[np.ndarray] = field(default_factory=list)
+    session_qualities: list[float] = field(default_factory=list)
     _ex_mat: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+
+    MAX_SESSION_ADAPTERS = 2
+    SESSION_ADAPTER_WEIGHT = 0.55
+    OUTLIER_LOO_THRESH = 0.48
+    OUTLIER_CLUSTER_COHESION = 0.58
 
     def __post_init__(self) -> None:
         if self.exemplars:
             if len(self.qualities) != len(self.exemplars):
                 default_q = 1.0 if self.saved else 0.7
                 self.qualities = [default_q for _ in self.exemplars]
+            if self.session_exemplars and len(self.session_qualities) != len(self.session_exemplars):
+                self.session_qualities = [0.75 for _ in self.session_exemplars]
             self._sync_ex_mat()
             if self.centroid is None:
                 self._recompute_centroid()
 
     def _sync_ex_mat(self) -> np.ndarray | None:
-        if not self.exemplars:
+        if not self.exemplars and not self.session_exemplars:
             self._ex_mat = None
             return None
-        self._ex_mat = np.ascontiguousarray(np.stack(self.exemplars, axis=0), dtype=np.float32)
+        all_vecs = [*self.exemplars, *self.session_exemplars] if self.session_exemplars else self.exemplars
+        self._ex_mat = np.ascontiguousarray(np.stack(all_vecs, axis=0), dtype=np.float32)
         return self._ex_mat
 
     def _get_ex_mat(self) -> np.ndarray | None:
-        if not self.exemplars:
+        total_n = len(self.exemplars) + len(self.session_exemplars)
+        if total_n == 0:
             self._ex_mat = None
             return None
-        if self._ex_mat is None or self._ex_mat.shape[0] != len(self.exemplars):
+        if self._ex_mat is None or self._ex_mat.shape[0] != total_n:
             return self._sync_ex_mat()
         return self._ex_mat
 
     def _recompute_centroid(self) -> None:
-        if not self.exemplars:
+        if not self.exemplars and not self.session_exemplars:
             self.centroid = None
             self.centroid_weight = 0.0
             self._ex_mat = None
             return
-        weights = np.array([max(0.2, float(q)) for q in self.qualities], dtype=np.float32)
+        w_list = [max(0.2, float(q)) for q in self.qualities]
+        if self.session_exemplars:
+            w_list.extend(self.SESSION_ADAPTER_WEIGHT * max(0.2, float(sq)) for sq in self.session_qualities)
+        weights = np.array(w_list, dtype=np.float32)
         stacked = self._sync_ex_mat()
         assert stacked is not None
         mean_v = (stacked * weights[:, None]).sum(axis=0)
@@ -676,7 +690,8 @@ class SpeakerProfile:
             self.centroid = (mean_v / norm).astype(np.float32, copy=False)
             self.centroid_weight = float(weights.sum())
         else:
-            self.centroid = self.exemplars[0].copy()
+            base = self.exemplars[0] if self.exemplars else self.session_exemplars[0]
+            self.centroid = base.copy()
             self.centroid_weight = float(weights[0])
 
     def similarity(self, emb: np.ndarray) -> float:
@@ -704,9 +719,85 @@ class SpeakerProfile:
             return 0.5 * c_sim + 0.5 * top_sim
         return top_sim
 
-    def maybe_add_exemplar(self, emb: np.ndarray, max_exemplars: int = 6, quality: float = 0.7) -> None:
+    def _evict_cold_start_outlier(self) -> bool:
+        """Evict a single noisy cold-start outlier exemplar once >=4 cohesive exemplars exist."""
+        n = len(self.exemplars)
+        if n < 4:
+            return False
+        worst_idx = -1
+        worst_loo = 1.0
+        for k in range(n):
+            if self.qualities[k] >= 0.82:
+                continue
+            other_idxs = [i for i in range(n) if i != k]
+            other_vecs = np.stack([self.exemplars[i] for i in other_idxs], axis=0)
+            other_w = np.array([max(0.2, float(self.qualities[i])) for i in other_idxs], dtype=np.float32)
+            mean_o = (other_vecs * other_w[:, None]).sum(axis=0)
+            norm_o = float(np.linalg.norm(mean_o))
+            if norm_o <= 1e-8:
+                continue
+            mean_o = (mean_o / norm_o).astype(np.float32, copy=False)
+            loo = float(np.dot(self.exemplars[k], mean_o))
+            if loo < self.OUTLIER_LOO_THRESH and loo < worst_loo:
+                # Verify remaining exemplars form a cohesive cluster before evicting
+                pair_dots = other_vecs @ other_vecs.T
+                m_cnt = other_vecs.shape[0]
+                off_diag_mean = float((np.sum(pair_dots) - m_cnt) / max(1, m_cnt * (m_cnt - 1)))
+                if off_diag_mean >= self.OUTLIER_CLUSTER_COHESION:
+                    worst_loo = loo
+                    worst_idx = k
+        if worst_idx >= 0:
+            self.exemplars.pop(worst_idx)
+            self.qualities.pop(worst_idx)
+            return True
+        return False
+
+    def _prune_farthest_first(self, max_exemplars: int) -> None:
+        if len(self.exemplars) <= max_exemplars:
+            return
+        anchor_idx = int(np.argmax(self.qualities))
+        chosen = [anchor_idx]
+        remaining = [i for i in range(len(self.exemplars)) if i != anchor_idx]
+        while len(chosen) < max_exemplars and remaining:
+            best_cand = min(
+                remaining,
+                key=lambda idx: max(float(np.dot(self.exemplars[idx], self.exemplars[c])) for c in chosen),
+            )
+            chosen.append(best_cand)
+            remaining.remove(best_cand)
+        self.exemplars = [self.exemplars[i] for i in chosen]
+        self.qualities = [self.qualities[i] for i in chosen]
+
+    def maybe_add_session_adapter(
+        self,
+        emb: np.ndarray,
+        quality: float = 0.78,
+        max_adapters: int = MAX_SESSION_ADAPTERS,
+    ) -> bool:
+        """Attach a RAM-only live channel-adapter exemplar to a saved profile without dirtying disk."""
+        if not self.saved or not self.exemplars or max_adapters <= 0:
+            return False
+        q = float(max(0.2, min(1.0, quality)))
+        if q < 0.72:
+            return False
+        mat = self._get_ex_mat()
+        max_sim = float(np.max(mat @ emb)) if mat is not None else max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        if max_sim >= 0.93 or max_sim < 0.56:
+            return False
+        if len(self.session_exemplars) < max_adapters:
+            self.session_exemplars.append(emb.copy())
+            self.session_qualities.append(q)
+        else:
+            weak_i = int(np.argmin(self.session_qualities))
+            self.session_exemplars[weak_i] = emb.copy()
+            self.session_qualities[weak_i] = q
+        self._recompute_centroid()
+        return True
+
+    def maybe_add_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.7) -> None:
         self.count += 1
         if self.saved:
+            self.maybe_add_session_adapter(emb, quality=quality)
             return
         q = float(max(0.2, min(1.0, quality)))
         if not self.exemplars:
@@ -715,68 +806,44 @@ class SpeakerProfile:
             self._recompute_centroid()
             return
 
-        # Smoothly update running centroid for unsaved session profiles
-        if self.centroid is not None:
-            w = min(self.centroid_weight, 12.0)
-            blended = self.centroid * w + emb * q
-            norm = float(np.linalg.norm(blended))
-            if norm > 1e-8:
-                self.centroid = (blended / norm).astype(np.float32, copy=False)
-                self.centroid_weight = min(self.centroid_weight + q, 20.0)
-
-        # Allow replacing a low-quality initial anchor once clean speech arrives
-        if self.qualities[0] < 0.75 and q >= self.qualities[0] + 0.15:
+        # Allow replacing a single low-quality cold-start anchor once cleaner speech arrives
+        if len(self.exemplars) == 1 and self.qualities[0] < 0.75 and q >= self.qualities[0] + 0.12:
             self.exemplars[0] = emb.copy()
             self.qualities[0] = q
             self._recompute_centroid()
             return
 
         mat = self._get_ex_mat()
-        max_sim = float(np.max(mat @ emb)) if mat is not None else max(float(np.dot(emb, ex)) for ex in self.exemplars)
-        # Only add if distinct enough to capture vocal variety (not an identical frame)
+        dots = (mat @ emb) if mat is not None else np.array([float(np.dot(emb, ex)) for ex in self.exemplars], dtype=np.float32)
+        best_k = int(np.argmax(dots))
+        max_sim = float(dots[best_k])
+        # Only add if distinct enough to capture vocal/channel variety; otherwise refine anchor quality
         if max_sim < 0.93:
             self.exemplars.append(emb.copy())
             self.qualities.append(q)
+            self._evict_cold_start_outlier()
             if len(self.exemplars) > max_exemplars:
-                # Keep the highest-quality anchor plus the most recent diverse exemplars
-                best_q_idx = int(np.argmax(self.qualities))
-                anchor_emb = self.exemplars[best_q_idx]
-                anchor_q = self.qualities[best_q_idx]
-                rest_embs = [e for i, e in enumerate(self.exemplars) if i != best_q_idx]
-                rest_qs = [qv for i, qv in enumerate(self.qualities) if i != best_q_idx]
-                keep_n = max_exemplars - 1
-                self.exemplars = [anchor_emb, *rest_embs[-keep_n:]]
-                self.qualities = [anchor_q, *rest_qs[-keep_n:]]
-            self._sync_ex_mat()
+                self._prune_farthest_first(max_exemplars)
+            self._recompute_centroid()
+        elif best_k < len(self.qualities) and q > self.qualities[best_k]:
+            self.qualities[best_k] = min(1.0, 0.5 * self.qualities[best_k] + 0.5 * q)
+            self._recompute_centroid()
 
     def absorb_manual_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.85) -> bool:
-        """Explicit human-verified exemplar merge (enriches even saved voiceprints cleanly)."""
+        """Explicit human-verified exemplar merge (enriches persisted exemplars cleanly)."""
         q = float(max(0.5, min(1.0, quality)))
         if not self.exemplars:
             self.exemplars.append(emb.copy())
             self.qualities.append(q)
             self._recompute_centroid()
             return True
-        mat = self._get_ex_mat()
-        max_sim = float(np.max(mat @ emb)) if mat is not None else max(float(np.dot(emb, ex)) for ex in self.exemplars)
+        max_sim = max(float(np.dot(emb, ex)) for ex in self.exemplars)
         if max_sim >= 0.96:
             return False
         self.exemplars.append(emb.copy())
         self.qualities.append(q)
         if len(self.exemplars) > max_exemplars:
-            # Diversity-preserving farthest-first selection anchored on the strongest exemplar
-            anchor_idx = int(np.argmax(self.qualities))
-            chosen = [anchor_idx]
-            remaining = [i for i in range(len(self.exemplars)) if i != anchor_idx]
-            while len(chosen) < max_exemplars and remaining:
-                best_cand = min(
-                    remaining,
-                    key=lambda idx: max(float(np.dot(self.exemplars[idx], self.exemplars[c])) for c in chosen),
-                )
-                chosen.append(best_cand)
-                remaining.remove(best_cand)
-            self.exemplars = [self.exemplars[i] for i in chosen]
-            self.qualities = [self.qualities[i] for i in chosen]
+            self._prune_farthest_first(max_exemplars)
         self._recompute_centroid()
         return True
 
@@ -789,8 +856,8 @@ class SpeakerDiarizer:
     SPEECH_RMS_THRESH = 0.008
     MIN_EVAL_S = 1.5
     MIN_SEG_CLEAN_S = 1.0
-    MAX_BUF_S = 2.6
-    MAX_SEG_BUF_S = 5.0
+    MAX_BUF_S = 4.5
+    MAX_SEG_BUF_S = 6.0
     EVAL_INTERVAL_S = 0.45
     PAUSE_RESET_S = 0.55
     MAX_EXEMPLARS = 8
@@ -799,6 +866,11 @@ class SpeakerDiarizer:
     OVERLAP_SKIP_RATIO = 0.25
     MERGE_CENTROID_MARGIN = 0.08
     MERGE_EXEMPLAR_MARGIN = 0.10
+    ORPHAN_MAX_COUNT = 6            # multi-turn early splits remain eligible for convergence
+    ORPHAN_MAX_EXEMPLARS = 4
+    COOCCUR_VETO_STRIKES = 2        # 2 in-window distinct switches (or 1 overlap switch) veto auto-merge
+    MAX_COOCCUR_PAIRS = 256
+    PASS2_MERGE_SWEEP_EVERY = 8
     LRU_EVICT_BRIEF_COUNT = 2       # 1-2 turn phantom/brief guest slots recycle faster
     LRU_EVICT_BRIEF_IDLE_S = 900.0  # recycle brief 1-2 turn unnamed guests idle > 15 min
     LRU_EVICT_IDLE_S = 3600.0       # retain established 3+ turn unnamed guests for 60 min
@@ -907,6 +979,8 @@ class SpeakerDiarizer:
         self._pending_merge_telemetry: list[dict] = []
         self._pending_merge_eval_telemetry: list[dict] = []
         self._merge_eval_last_sig: dict[tuple[str, str], tuple[str, float, float, int, int]] = {}
+        self._cooccur_veto: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._pass2_sweep_counter: int = 0
 
     @staticmethod
     def short_model_tag(model_name_or_choice: str) -> str:
@@ -1114,6 +1188,8 @@ class SpeakerDiarizer:
                 self._pending_merge_telemetry.clear()
                 self._pending_merge_eval_telemetry.clear()
                 self._merge_eval_last_sig.clear()
+                self._cooccur_veto.clear()
+                self._pass2_sweep_counter = 0
                 self._speakers_ver += 1
                 self._next_guest_num = 1
                 self._active_id = ""
@@ -1260,11 +1336,16 @@ class SpeakerDiarizer:
             and sp_id
             and sp_id != prev_active
         ):
+            with self._lock:
+                self._record_cooccurrence_locked(prev_active, sp_id, with_overlap=(ov_ratio >= 0.14))
             boundary_t = max(0.0, float(eval_t) - float(change_age_s) - 0.08)
             try:
                 self.on_turn_boundary(prev_active, sp_id, boundary_t, job_gen)
             except Exception as exc:
                 logger.debug("on_turn_boundary callback failed (%s -> %s): %s", prev_active, sp_id, exc)
+        elif seg_changed and 0.15 <= change_age_s <= 4.0 and prev_active and sp_id and sp_id != prev_active:
+            with self._lock:
+                self._record_cooccurrence_locked(prev_active, sp_id, with_overlap=(ov_ratio >= 0.14))
         return sp_id or self.current_speaker_id
 
     def _eval_loop(self) -> None:
@@ -1384,6 +1465,8 @@ class SpeakerDiarizer:
                     if have_name and want_tok not in have_name:
                         self._profiles.clear()
                         self._custom_names.clear()
+                        self._cooccur_veto.clear()
+                        self._pass2_sweep_counter = 0
                         self._speakers_ver += 1
                         self._next_guest_num = 1
                         self._active_id = ""
@@ -1501,6 +1584,8 @@ class SpeakerDiarizer:
                 self._pending_merge_telemetry.clear()
                 self._pending_merge_eval_telemetry.clear()
                 self._merge_eval_last_sig.clear()
+                self._cooccur_veto.clear()
+                self._pass2_sweep_counter = 0
                 self._next_guest_num = 1
                 self._active_id = ""
                 self._pending_id = ""
@@ -1932,6 +2017,7 @@ class SpeakerDiarizer:
 
             self._profiles.pop(src_idx)
             self._custom_names.pop(source_id, None)
+            self._remap_cooccur_locked(source_id, target_id, drop_only=False)
             self._speakers_ver += 1
             if self._active_id == source_id:
                 self._active_id = target_id
@@ -2258,6 +2344,13 @@ class SpeakerDiarizer:
                 self.on_telemetry("speaker_eval", telem)
             except Exception:
                 pass
+        with self._lock:
+            self._pass2_sweep_counter += 1
+            run_sweep = (not merges) and (len(self._profiles) >= 2) and (
+                (self._pass2_sweep_counter % self.PASS2_MERGE_SWEEP_EVERY) == 0
+            )
+            if run_sweep:
+                merges = self._maybe_merge_duplicates_locked()
         self._emit_merges(merges)
         return sp_id
 
@@ -2441,6 +2534,51 @@ class SpeakerDiarizer:
             }
         )
 
+    @staticmethod
+    def _cooccur_key(sp_a: str, sp_b: str) -> tuple[str, str]:
+        return (sp_a, sp_b) if sp_a <= sp_b else (sp_b, sp_a)
+
+    def _record_cooccurrence_locked(self, sp_a: str, sp_b: str, *, with_overlap: bool = False) -> int:
+        if not sp_a or not sp_b or sp_a == sp_b:
+            return 0
+        key = self._cooccur_key(sp_a, sp_b)
+        inc = self.COOCCUR_VETO_STRIKES if with_overlap else 1
+        new_val = int(self._cooccur_veto.get(key, 0)) + inc
+        self._cooccur_veto[key] = new_val
+        self._cooccur_veto.move_to_end(key)
+        while len(self._cooccur_veto) > self.MAX_COOCCUR_PAIRS:
+            self._cooccur_veto.popitem(last=False)
+        return new_val
+
+    def record_cooccurrence(self, sp_a: str, sp_b: str, *, with_overlap: bool = False) -> int:
+        """Record in-window speaker alternation/overlap evidence to veto unsafe auto-merges."""
+        with self._lock:
+            return self._record_cooccurrence_locked(sp_a, sp_b, with_overlap=with_overlap)
+
+    def _is_pair_vetoed_locked(self, sp_a: str, sp_b: str) -> bool:
+        if not sp_a or not sp_b or sp_a == sp_b:
+            return False
+        return int(self._cooccur_veto.get(self._cooccur_key(sp_a, sp_b), 0)) >= self.COOCCUR_VETO_STRIKES
+
+    def _remap_cooccur_locked(self, old_id: str, keep_id: str = "", *, drop_only: bool = False) -> None:
+        if not old_id or not self._cooccur_veto:
+            return
+        updates: list[tuple[tuple[str, str], int]] = []
+        to_remove: list[tuple[str, str]] = []
+        for (a, b), strikes in self._cooccur_veto.items():
+            if a != old_id and b != old_id:
+                continue
+            to_remove.append((a, b))
+            if drop_only or not keep_id:
+                continue
+            other = b if a == old_id else a
+            if other and other != keep_id:
+                updates.append((self._cooccur_key(keep_id, other), strikes))
+        for k in to_remove:
+            self._cooccur_veto.pop(k, None)
+        for nk, st in updates:
+            self._cooccur_veto[nk] = max(int(self._cooccur_veto.get(nk, 0)), int(st))
+
     def _maybe_merge_duplicates_locked(self) -> list[tuple[str, str]]:
         """Merge unsaved unnamed duplicate session speakers whose centroids & exemplars converged.
 
@@ -2472,10 +2610,12 @@ class SpeakerDiarizer:
                         if audit_merge:
                             c_prot = float(np.dot(pi.centroid, pj.centroid))
                             if c_prot >= near_c_floor:
-                                ex_prot = max(
-                                    float(np.dot(ex_a, ex_b))
-                                    for ex_a in pi.exemplars
-                                    for ex_b in pj.exemplars
+                                mat_i = pi._get_ex_mat()
+                                mat_j = pj._get_ex_mat()
+                                ex_prot = (
+                                    float(np.max(mat_i @ mat_j.T))
+                                    if (mat_i is not None and mat_j is not None)
+                                    else c_prot
                                 )
                                 self._record_merge_reject_locked(
                                     pi,
@@ -2501,16 +2641,74 @@ class SpeakerDiarizer:
                         keep, drop, drop_idx = pi, pj, j
 
                     c_sim = float(np.dot(keep.centroid, drop.centroid))
-                    max_ex_sim = max(
-                        float(np.dot(ex_a, ex_b)) for ex_a in keep.exemplars for ex_b in drop.exemplars
-                    )
-                    # Standard convergence OR orphan 1-2 utterance split with strong symmetric match
+                    keep_mat = keep._get_ex_mat()
+                    drop_mat = drop._get_ex_mat()
+                    if keep_mat is not None and drop_mat is not None:
+                        cross_dots = (keep_mat @ drop_mat.T).ravel()
+                        max_ex_sim = float(np.max(cross_dots))
+                        if cross_dots.size >= 2:
+                            top2_part = np.partition(cross_dots, cross_dots.size - 2)[-2:]
+                            top2_ex_sim = 0.5 * float(top2_part[0] + top2_part[1])
+                        else:
+                            top2_ex_sim = max_ex_sim
+                    else:
+                        max_ex_sim = c_sim
+                        top2_ex_sim = c_sim
+
                     orphan_thresh = max(self.threshold + 0.10, 0.65)
-                    is_orphan = (drop.count <= 2 and len(drop.exemplars) <= 2 and not drop.saved)
-                    sym_sim = max(keep.similarity(drop.centroid), drop.similarity(keep.centroid)) if is_orphan else 0.0
+                    is_orphan = (
+                        drop.count <= self.ORPHAN_MAX_COUNT
+                        and len(drop.exemplars) <= self.ORPHAN_MAX_EXEMPLARS
+                        and not drop.saved
+                    )
+
+                    # Acoustic co-occurrence veto: never auto-merge speakers who alternated/overlapped in-window
+                    if self._is_pair_vetoed_locked(keep.speaker_id, drop.speaker_id):
+                        if audit_merge and (c_sim >= near_c_floor or max_ex_sim >= near_e_floor):
+                            self._record_merge_reject_locked(
+                                keep,
+                                drop,
+                                "cooccur_vetoed",
+                                c_sim,
+                                c_thresh,
+                                max_ex_sim,
+                                e_thresh,
+                                0.0,
+                                orphan_thresh,
+                                is_orphan,
+                            )
+                        continue
+
+                    need_sym = is_orphan or (
+                        not drop.saved and c_sim >= max(self.threshold + 0.04, 0.58)
+                    )
+                    if need_sym:
+                        drop_c_stats = self._asnorm_stats_locked(drop.centroid)
+                        keep_c_stats = self._asnorm_stats_locked(keep.centroid)
+                        sym_sim = max(
+                            self._score_profile_locked(keep, drop.centroid, drop_c_stats),
+                            self._score_profile_locked(drop, keep.centroid, keep_c_stats),
+                        )
+                    else:
+                        sym_sim = 0.0
+
                     std_pass = c_sim >= c_thresh and max_ex_sim >= e_thresh
-                    orphan_pass = is_orphan and sym_sim >= orphan_thresh
-                    if not (std_pass or orphan_pass):
+                    orphan_pass = is_orphan and (
+                        (drop.count <= 2 and sym_sim >= orphan_thresh)
+                        or (
+                            drop.count > 2
+                            and sym_sim >= max(self.threshold + 0.09, 0.64)
+                            and top2_ex_sim >= max(self.threshold + 0.10, 0.65)
+                            and c_sim >= max(self.threshold + 0.04, 0.58)
+                        )
+                    )
+                    bridge_pass = (
+                        not drop.saved
+                        and c_sim >= max(self.threshold + 0.05, 0.59)
+                        and top2_ex_sim >= max(self.threshold + 0.14, 0.68)
+                        and sym_sim >= max(self.threshold + 0.10, 0.64)
+                    )
+                    if not (std_pass or orphan_pass or bridge_pass):
                         if audit_merge and (
                             c_sim >= near_c_floor
                             or max_ex_sim >= near_e_floor
@@ -2537,8 +2735,16 @@ class SpeakerDiarizer:
                         continue
 
                     if not keep.saved:
+                        prev_keep_cnt = keep.count
                         for ex, qv in zip(drop.exemplars, drop.qualities):
                             keep.maybe_add_exemplar(ex, max_exemplars=self.MAX_EXEMPLARS, quality=qv)
+                        keep.count = prev_keep_cnt + drop.count
+                    else:
+                        keep.count += drop.count
+                        if drop.exemplars:
+                            best_d_i = int(np.argmax(drop.qualities)) if drop.qualities else 0
+                            best_d_q = drop.qualities[best_d_i] if best_d_i < len(drop.qualities) else 0.78
+                            keep.maybe_add_session_adapter(drop.exemplars[best_d_i], quality=max(0.75, best_d_q))
                     keep.seen_in_session = keep.seen_in_session or drop.seen_in_session
                     keep.last_seen_t = max(keep.last_seen_t, drop.last_seen_t)
                     old_id = drop.speaker_id
@@ -2546,6 +2752,7 @@ class SpeakerDiarizer:
                     keep_cnt = int(keep.count)
                     drop_cnt = int(drop.count)
                     self._profiles.pop(drop_idx)
+                    self._remap_cooccur_locked(old_id, keep_id, drop_only=False)
                     self._speakers_ver += 1
                     if self._active_id == old_id:
                         self._active_id = keep_id
@@ -2562,10 +2769,15 @@ class SpeakerDiarizer:
                             "reason": "auto",
                         })
                         if audit_merge:
+                            trig_name = (
+                                "standard_convergence"
+                                if std_pass
+                                else ("orphan_split" if orphan_pass else "exemplar_bridge")
+                            )
                             self._pending_merge_eval_telemetry.append(
                                 {
                                     "decision": "merged",
-                                    "trigger": "standard_convergence" if std_pass else "orphan_split",
+                                    "trigger": trig_name,
                                     "keep_id": keep_id,
                                     "drop_id": old_id,
                                     "centroid_sim": round(c_sim, 3),
@@ -2709,15 +2921,18 @@ class SpeakerDiarizer:
                     best_prof.last_seen_t = now_t
                     self._pending_id = ""
                     self._pending_hits = 0
-                    if (
-                        not is_ambiguous
-                        and best_sim >= self.threshold + 0.02
-                        and quality >= min_q
-                        and not best_prof.saved
-                    ):
-                        best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
-                        merges = self._maybe_merge_duplicates_locked()
-                        _record("same", "same_speaker", enrolled=True)
+                    if not is_ambiguous and best_sim >= self.threshold + 0.02 and quality >= min_q:
+                        if not best_prof.saved:
+                            best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                            merges = self._maybe_merge_duplicates_locked()
+                            _record("same", "same_speaker", enrolled=True)
+                            return self._active_id, merges
+                        adapted = (
+                            best_sim >= self.threshold + 0.05
+                            and best_prof.maybe_add_session_adapter(emb, quality=quality)
+                        )
+                        merges = self._maybe_merge_duplicates_locked() if len(self._profiles) >= 2 else []
+                        _record("same", "same_speaker", enrolled=bool(adapted))
                         return self._active_id, merges
                     _record("same", "same_speaker", enrolled=False)
                     return self._active_id, []
@@ -2744,14 +2959,18 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
-                    if (
-                        best_sim >= self.threshold + 0.04
-                        and quality >= max(0.55, min_q)
-                        and not best_prof.saved
-                    ):
-                        best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
-                        merges = self._maybe_merge_duplicates_locked()
-                        _record("match", sw_reason, enrolled=True)
+                    if best_sim >= self.threshold + 0.04 and quality >= max(0.55, min_q):
+                        if not best_prof.saved:
+                            best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                            merges = self._maybe_merge_duplicates_locked()
+                            _record("match", sw_reason, enrolled=True)
+                            return self._active_id, merges
+                        adapted = (
+                            best_sim >= self.threshold + 0.06
+                            and best_prof.maybe_add_session_adapter(emb, quality=quality)
+                        )
+                        merges = self._maybe_merge_duplicates_locked() if len(self._profiles) >= 2 else []
+                        _record("match", sw_reason, enrolled=bool(adapted))
                         return self._active_id, merges
                     _record("match", sw_reason, enrolled=False)
                     return self._active_id, []
@@ -2769,7 +2988,13 @@ class SpeakerDiarizer:
                     self._active_id = cand_id
                     self._pending_id = ""
                     self._pending_hits = 0
+                    merges_2h = (
+                        self._maybe_merge_duplicates_locked()
+                        if (best_prof.saved and len(self._profiles) >= 2 and quality >= min_q)
+                        else []
+                    )
                     _record("match", "pending_2hit")
+                    return self._active_id, merges_2h
                 else:
                     _record(
                         "ambiguous_hold" if is_ambiguous else "hold",
@@ -2877,6 +3102,7 @@ class SpeakerDiarizer:
         evicted_info: tuple[str, float, int] | None = None
         if evict_idx is not None and 0 <= evict_idx < len(self._profiles):
             evicted = self._profiles.pop(evict_idx)
+            self._remap_cooccur_locked(evicted.speaker_id, drop_only=True)
             evicted_info = (evicted.speaker_id, max(0.0, now_t - evicted.last_seen_t), evicted.count)
         new_id = self._next_speaker_id_locked()
         self._profiles.append(
