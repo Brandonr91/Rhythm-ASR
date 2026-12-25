@@ -266,6 +266,7 @@ _FLOAT_BOUNDS_CONFIG: dict[str, tuple[float, float]] = {
     "speaker_enroll_min_quality": (0.20, 0.95),
     "speaker_min_turn_s": (0.20, 2.00),
     "dual_flush_gap_s": (0.50, 3.00),
+    "refiner_timeout_s": (1.0, 20.0),
 }
 
 

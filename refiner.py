@@ -61,6 +61,7 @@ class TranscriptRefiner:
         target_language: str = "en",
         dual_translator: str = "auto",
         dual_context_lines: int = 2,
+        refine_timeout_s: float = 6.0,
         on_refined: Callable[[int, str], None] | None = None,
         on_translated: Callable[[int, str, str], None] | None = None,
         llm_translate_fn: Callable[..., str] | None = None,
@@ -78,6 +79,7 @@ class TranscriptRefiner:
         self.target_language = (target_language or "en").strip().lower()
         self.dual_translator = (dual_translator or "auto").strip().lower()
         self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
+        self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
         self.on_refined = on_refined
         self.on_translated = on_translated
         self.llm_translate_fn = llm_translate_fn
@@ -152,6 +154,7 @@ class TranscriptRefiner:
         target_language: str | None = None,
         dual_translator: str | None = None,
         dual_context_lines: int | None = None,
+        refine_timeout_s: float | None = None,
     ) -> None:
         changed = False
         if provider is not None and provider != self.requested_provider:
@@ -180,6 +183,8 @@ class TranscriptRefiner:
                 self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
                 if self.dual_context_lines == 0:
                     self._tr_context.clear()
+        if refine_timeout_s is not None:
+            self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
         if dual_disabled_now:
             self._stop_tr_worker()
         if changed:
@@ -522,6 +527,7 @@ class TranscriptRefiner:
         enc_mask: np.ndarray,
         lang_pairs: list[tuple[str, str]],
         max_new_tokens: int,
+        deadline: float | None = None,
     ) -> list[str]:
         """Run Canary decoder across `B` prompt rows with GPU-resident IOBinding when on CUDA."""
         inner = getattr(self._model, "asr", self._model)
@@ -593,6 +599,8 @@ class TranscriptRefiner:
                     for step in range(max_new_tokens - 1):
                         if all(finished):
                             break
+                        if deadline is not None and (step & 3) == 0 and time.perf_counter() > deadline:
+                            raise TimeoutError("Canary CUDA decode exceeded refine_timeout_s")
                         slot = step & 1
                         io_cur = io_ping if slot == 0 else io_pong
                         tbuf = tok_bufs[slot]
@@ -631,6 +639,8 @@ class TranscriptRefiner:
             for _step in range(max_new_tokens):
                 if all(finished):
                     break
+                if deadline is not None and (_step & 3) == 0 and time.perf_counter() > deadline:
+                    raise TimeoutError("Canary CPU decode exceeded refine_timeout_s")
                 logits, mems = dec_sess.run(
                     ["logits", "decoder_hidden_states"],
                     {
@@ -678,6 +688,7 @@ class TranscriptRefiner:
         c_src = ("unklang" if src == "auto" else src) if self._canary_supports_lang(src) else "en"
         dur_s = float(audio.size) / 16000.0
         max_toks = min(256, max(48, int(dur_s * 12) + 32))
+        deadline = time.perf_counter() + self.refine_timeout_s
 
         with self._infer_lock:
             model = self._model
@@ -691,8 +702,16 @@ class TranscriptRefiner:
                         np.array([audio.size], dtype=np.int64),
                     )
                     enc_emb, enc_mask = inner._encode(feats, feat_lens)
+                    if time.perf_counter() > deadline:
+                        raise TimeoutError("Canary encode exceeded refine_timeout_s")
                     pairs = [(c_src, c_src), (c_src, tgt)] if want_ast else [(c_src, c_src)]
-                    outs = self._decode_canary_encoded_locked(enc_emb, enc_mask, pairs, max_toks)
+                    outs = self._decode_canary_encoded_locked(
+                        enc_emb,
+                        enc_mask,
+                        pairs,
+                        max_toks,
+                        deadline=deadline,
+                    )
                     asr_txt = outs[0] if outs else ""
                     ast_raw = outs[1] if (want_ast and len(outs) > 1) else ""
                     ast_clean = (
@@ -701,6 +720,8 @@ class TranscriptRefiner:
                         else ""
                     )
                     return asr_txt, ast_clean, (tgt if ast_clean else "")
+                except TimeoutError:
+                    raise
                 except Exception as fast_exc:
                     logger.debug("Fast Canary IOBinding path fell back to adapter.recognize: %s", fast_exc)
 
@@ -1195,6 +1216,7 @@ class TranscriptRefiner:
                 polished = ""
                 precomputed_ast = ""
                 precomputed_tgt = ""
+                timed_out = False
                 want_joint_canary_ast = (
                     self.active_model == "canary-1b"
                     and self.dual_subtitles_enabled
@@ -1209,6 +1231,16 @@ class TranscriptRefiner:
                         )
                     else:
                         polished = self.refine_audio(pcm_16k)
+                except TimeoutError as to_exc:
+                    timed_out = True
+                    polished = ""
+                    precomputed_ast = ""
+                    logger.warning(
+                        "2nd-pass refine timed out for entry %d (limit=%.1fs); keeping Pass 1: %s",
+                        entry_idx,
+                        self.refine_timeout_s,
+                        to_exc,
+                    )
                 except Exception as ref_exc:
                     logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, ref_exc)
                     if self.on_telemetry is not None:
@@ -1224,13 +1256,43 @@ class TranscriptRefiner:
                         except Exception:
                             pass
                 infer_ms = (time.perf_counter() - t0) * 1000.0
+                if not timed_out and infer_ms > (self.refine_timeout_s * 1000.0):
+                    timed_out = True
+                    polished = ""
+                    precomputed_ast = ""
+                    logger.warning(
+                        "2nd-pass refine exceeded timeout budget for entry %d (%.0f ms > %.0f ms); keeping Pass 1",
+                        entry_idx,
+                        infer_ms,
+                        self.refine_timeout_s * 1000.0,
+                    )
+                if timed_out and self.on_telemetry is not None:
+                    try:
+                        self.on_telemetry(
+                            "refiner_timeout",
+                            {
+                                "entry_idx": int(entry_idx),
+                                "infer_ms": round(infer_ms, 1),
+                                "timeout_s": round(self.refine_timeout_s, 2),
+                            },
+                        )
+                    except Exception:
+                        pass
                 if self._stop_evt.is_set() or cancel_evt.is_set() or job_epoch != self.current_epoch():
                     continue
                 # Guard against severe Pass 2 truncation or runaway hallucination vs. Pass 1
                 if polished and pass1_text:
                     p1_words = len(pass1_text.split())
                     p2_words = len(polished.split())
+                    is_en = (self.source_language or "en").strip().lower() == "en"
+                    outlier = False
                     if p1_words >= 6 and (p2_words < int(p1_words * 0.35) or p2_words > int(p1_words * 3.5)):
+                        outlier = True
+                    elif is_en and 1 <= p1_words < 6 and p2_words > max(p1_words * 3 + 4, 12):
+                        outlier = True
+                    elif is_en and p1_words >= 4 and p2_words < 2:
+                        outlier = True
+                    if outlier:
                         logger.warning(
                             "Rejected Pass 2 outlier for entry %d (pass1=%d words, pass2=%d words); keeping Pass 1",
                             entry_idx,

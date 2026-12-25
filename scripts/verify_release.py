@@ -533,6 +533,7 @@ def stage_4_unit_regressions() -> None:
     _test_ml_opt_batch1_embeddings()
     _test_ml_opt_batch2_diarization()
     _test_ml_opt_batch3_translator()
+    _test_ml_opt_batch4_pass1_cleanup()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
@@ -2544,6 +2545,116 @@ def _test_ml_opt_batch3_translator() -> None:
     assert r_can._mark_translated_source(42, "  Hola   mundo ") is True
     assert r_can._mark_translated_source(42, "hola mundo") is False
     assert r_can._mark_translated_source(42, "Hola mundo nuevo") is True
+
+
+def _test_ml_opt_batch4_pass1_cleanup() -> None:
+    import gui_config
+    import text_format
+
+    # 1. Config normalization for refiner_timeout_s (1.0..20.0, default 6.0)
+    with tempfile.TemporaryDirectory() as td:
+        p_ok = Path(td) / "cfg_b4.json"
+        p_ok.write_text(json.dumps({"refiner_timeout_s": 4.5}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_ok).refiner_timeout_s - 4.5) < 1e-6
+        p_bad = Path(td) / "cfg_b4_bad.json"
+        p_bad.write_text(json.dumps({"refiner_timeout_s": True}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_bad).refiner_timeout_s - 6.0) < 1e-6
+        p_hi = Path(td) / "cfg_b4_hi.json"
+        p_hi.write_text(json.dumps({"refiner_timeout_s": 99.0}), encoding="utf-8")
+        assert abs(gui_config.load_config(p_hi).refiner_timeout_s - 20.0) < 1e-6
+
+    # 2. Precompiled surface cleanup, Pass 1 phrase-stutter collapse, and vocab-pack spelling lock
+    assert text_format.is_filler("Uhm...") is True and text_format.is_filler("market") is False
+    surf = text_format.normalize_surface_text("We raised $ 100 at 50 % margin in the U.S.. Wait...")
+    assert surf == "We raised $100 at 50% margin in the U.S. Wait...", f"Unexpected surface text: {surf!r}"
+
+    rules = text_format.parse_custom_vocab(
+        "poly market => Polymarket\nredimnet 2 => ReDimNet2\nu s => U.S."
+    )
+    locked = rules.lock_canonical_terms(
+        "We traded on Polymarket using ReDimNet2 in the U.S.",
+        "We traded on Polimarket, and Poly-market using Redimnet-2 in the U.S..",
+    )
+    locked_clean = text_format.normalize_surface_text(locked)
+    assert locked_clean == "We traded on Polymarket, and Polymarket using ReDimNet2 in the U.S.", (
+        f"Expected locked canonical vocab terms, got {locked_clean!r}"
+    )
+
+    # 3. Multi-sentence + trailing-pending flush boundary integrity (zero dropped or duplicated words)
+    with tempfile.TemporaryDirectory() as td:
+        cfg = gui_config.OverlayConfig(
+            smart_formatting=True,
+            collapse_stutters=True,
+            hide_fillers=True,
+            speaker_id_enabled=True,
+        )
+        buf = text_format.CaptionBuffer()
+        tl = text_format.TranscriptLogger(Path(td))
+        turn_start_seq = buf.current_seq()
+
+        # Single streaming batch emits 2 complete sentences (with a 2-word phrase stutter) PLUS 3 unfinalized tail words
+        raw_batch = [
+            "We", "you", "know", "you", "know", "shipped", "version", "two.",
+            "Latency", "dropped", "by", "50", "%.",
+            "Now", "testing", "live",
+        ]
+        accepted = buf.add(raw_batch, "", cfg, now=10.0, speaker_id="Speaker 1")
+        finalized = tl.add_words(accepted, now=10.0, cfg=cfg, speaker_label="Alice", logging_enabled=True)
+        assert len(finalized) == 2, f"Expected 2 finalized sentences, got {finalized}"
+        assert "you know you know" not in finalized[0][1] and "you know shipped" in finalized[0][1]
+        assert "50%." in finalized[1][1], f"Expected Pass 1 surface percent normalization, got {finalized[1][1]}"
+        assert tl.pending_word_count == 3, f"Expected 3 unfinalized tail words, got {tl.pending_word_count}"
+
+        end_flushed_seq = buf.current_seq() - tl.pending_word_count
+        counts = tl.last_flush_word_counts
+        assert counts == [8, 5] and (turn_start_seq + sum(counts)) == end_flushed_seq
+        s0, e0 = turn_start_seq, turn_start_seq + counts[0]
+        s1, e1 = e0, e0 + counts[1]
+
+        # Polishing sentence 0 on CaptionBuffer MUST NOT delete sentence 1 or the 3 pending tail words!
+        assert buf.replace_span(s0, e0, "We shipped version 2.0.", "Speaker 1", cfg) is True
+        rendered = " ".join(buf.lines(cfg))
+        assert "We shipped version 2.0." in rendered
+        assert "Latency dropped by 50%." in rendered
+        assert "Now testing live" in rendered, f"Pending tail words were dropped on replace_span: {rendered!r}"
+
+        # Short-turn hallucination guard rejects 18-word Pass 2 hallucination on 5-word Pass 1 turn
+        bloated_p2 = " ".join(["hallucinated"] * 18)
+        assert tl.replace_entry_text(finalized[1][0], bloated_p2, cfg) is None
+        assert "50%." in tl._records[finalized[1][0]].text
+        tl.close()
+
+    # 4. Timeout fallback to raw Pass 1 ASR output in TranscriptRefiner
+    if importlib.util.find_spec("numpy") is not None:
+        import threading
+        import numpy as np
+        import refiner as ref_mod
+
+        got_ref: list[tuple[int, str]] = []
+        got_tr: list[tuple[int, str, str]] = []
+        tr_evt = threading.Event()
+        r_to = ref_mod.TranscriptRefiner(
+            source_language="en",
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_translator="local_llm",
+            refine_timeout_s=1.0,
+            on_refined=lambda i, t: got_ref.append((i, t)),
+            on_translated=lambda i, t, lg: (got_tr.append((i, t, lg)), tr_evt.set()),
+            llm_translate_fn=lambda txt, _s, _t: f"ES:{txt}",
+        )
+        r_to._model = object()
+        r_to.active_model = "cohere-2b"
+
+        def _raise_timeout(_pcm):
+            raise TimeoutError("simulated Pass 2 stall")
+
+        r_to.refine_audio = _raise_timeout  # type: ignore[method-assign]
+        assert r_to.submit(0, np.zeros(16000, dtype=np.float32), raw_s=1.0, pass1_text="Hello from Pass 1.") is True
+        assert tr_evt.wait(timeout=2.5)
+        assert got_ref == [], "Timed-out Pass 2 job must never overwrite Pass 1"
+        assert got_tr == [(0, "ES:Hello from Pass 1.", "es")], f"Expected fallback translation of Pass 1, got {got_tr}"
+        r_to.stop()
 
 
 def stage_5_audit_stamps() -> None:

@@ -26,6 +26,13 @@ _TR_TAG_OPENER_RE = re.compile(r"\[[A-Z]{2,4}:\s")
 _SAFE_PACK_ID_RE = re.compile(r"[^a-z0-9_-]+")
 
 FILLERS = {"uh", "um", "uhm", "umm", "er", "erm", "ah", "hmm", "mm", "mhm"}
+_ALPHA_ONLY_RE = re.compile(r"[^a-z]+")
+_ALNUM_ONLY_RE = re.compile(r"[^a-z0-9]+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
+_CURRENCY_SPACE_RE = re.compile(r"(?<![A-Za-z0-9])([$\u20ac\u00a3\u20aa])\s+(?=\d)")
+_PERCENT_SPACE_RE = re.compile(r"(?<=\d)\s+%(?!\w)")
+_DOUBLE_DOT_RE = re.compile(r"(?<!\.)\.\.(?!\.)")
+_MULTI_PUNCT_RE = re.compile(r"([,;:])\1+")
 _SENTENCE_END = re.compile(r"[.!?]['\"\)\]]*$")
 _CLAUSE_END = re.compile(r"[,;:]['\"\)\]]*$")
 _STANDALONE_I = re.compile(r"^([\"'\(\[]*)(i(?:'m|'ve|'ll|'d)?)([.,!?;:\"'\]\)]*)$", re.IGNORECASE)
@@ -42,7 +49,40 @@ _NO_SINGLE_DEDUPE = frozenset(
 
 
 def is_filler(word: str) -> bool:
-    return re.sub(r"[^a-z]", "", word.lower()) in FILLERS
+    return _ALPHA_ONLY_RE.sub("", word.lower()) in FILLERS
+
+
+def normalize_surface_text(text: str, *, smart_formatting: bool = True) -> str:
+    """Fast deterministic surface cleanup for spacing, currency/percent, and double punctuation."""
+    if not text or not smart_formatting:
+        return text
+    out = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
+    out = _CURRENCY_SPACE_RE.sub(r"\1", out)
+    out = _PERCENT_SPACE_RE.sub("%", out)
+    out = _DOUBLE_DOT_RE.sub(".", out)
+    out = _MULTI_PUNCT_RE.sub(r"\1", out)
+    return out
+
+
+def _within_one_edit(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        diffs = 0
+        for ca, cb in zip(a, b):
+            if ca != cb:
+                diffs += 1
+                if diffs > 1:
+                    return False
+        return True
+    short, long_s = (a, b) if la < lb else (b, a)
+    for idx, (cs, cl) in enumerate(zip(short, long_s)):
+        if cs != cl:
+            return short[idx:] == long_s[idx + 1 :]
+    return True
 
 
 def _norm_key(word: str) -> str:
@@ -236,6 +276,73 @@ class CustomVocabRules:
                 if len(found) >= max_terms:
                     break
         return tuple(found)
+
+    def lock_canonical_terms(self, reference_text: str, candidate_text: str) -> str:
+        """Preserve canonical domain spellings matched in `reference_text` against Pass 2 spelling drift."""
+        if not candidate_text or self._count <= 0:
+            return candidate_text
+        out = self.apply(candidate_text)
+        if not reference_text:
+            return out
+        locked_terms = self.extract_canonical_terms(reference_text, max_terms=16)
+        if not locked_terms:
+            return out
+        lead_chars = "\"'(["
+        trail_chars = ".,!?;:\"')]"
+        words = out.split()
+        if not words:
+            return out
+        changed_any = False
+        for canon in locked_terms:
+            norm_c = _ALNUM_ONLY_RE.sub("", canon.lower())
+            if len(norm_c) < 4:
+                continue
+            max_span = min(len(words), len(canon.split()) + 1)
+            i = 0
+            while i < len(words):
+                matched_span = 0
+                rep_token = ""
+                hi = min(max_span, len(words) - i)
+                for span_len in range(hi, 0, -1):
+                    raw_join = " ".join(words[i : i + span_len])
+                    l_idx = 0
+                    while l_idx < len(raw_join) and raw_join[l_idx] in lead_chars:
+                        l_idx += 1
+                    r_idx = len(raw_join)
+                    while r_idx > l_idx and raw_join[r_idx - 1] in trail_chars:
+                        r_idx -= 1
+                    lead_p = raw_join[:l_idx]
+                    core_s = raw_join[l_idx:r_idx]
+                    trail_p = raw_join[r_idx:]
+                    if not core_s:
+                        continue
+                    if core_s == canon:
+                        matched_span = span_len
+                        break
+                    norm_s = _ALNUM_ONLY_RE.sub("", core_s.lower())
+                    if not norm_s:
+                        continue
+                    is_match = (norm_s == norm_c) or (
+                        len(norm_c) >= 6
+                        and len(norm_s) >= 5
+                        and norm_s[0] == norm_c[0]
+                        and _within_one_edit(norm_s, norm_c)
+                    )
+                    if is_match:
+                        if canon.endswith(".") and trail_p.startswith("."):
+                            trail_p = trail_p[1:]
+                        rep_token = f"{lead_p}{canon}{trail_p}"
+                        matched_span = span_len
+                        break
+                if rep_token:
+                    words[i : i + matched_span] = [rep_token]
+                    changed_any = True
+                    i += 1
+                elif matched_span > 0:
+                    i += matched_span
+                else:
+                    i += 1
+        return " ".join(words) if changed_any else out
 
 
 _EMPTY_CUSTOM_VOCAB = CustomVocabRules(None, {}, 0)
@@ -550,12 +657,16 @@ class CaptionBuffer:
         self._vocab_cache_key: tuple[int, tuple[str, ...], str, int] | None = None
         self._vocab_cached_prefix_norm: list[tuple[str, str]] = []
         self._vocab_cached_last_turn: tuple[str, list[str]] | None = None
+        self._dual_cache_key: tuple[int, int, tuple[str, ...], str, int] | None = None
+        self._dual_cached_prefix_segs: list[tuple[str, int | None, list[str]]] = []
+        self._dual_cached_last_seg: tuple[str, int | None, list[str]] | None = None
         self._translations: dict[int, tuple[int, str, str]] = {}  # start_seq -> (end_seq, text, lang)
 
     def invalidate_vocab_cache(self) -> None:
         self._vocab_epoch += 1
         self._vocab_key = None
         self._vocab_cache_key = None
+        self._dual_cache_key = None
 
     def clear(self) -> None:
         self.items.clear()
@@ -567,6 +678,9 @@ class CaptionBuffer:
         self._vocab_cache_key = None
         self._vocab_cached_prefix_norm.clear()
         self._vocab_cached_last_turn = None
+        self._dual_cache_key = None
+        self._dual_cached_prefix_segs.clear()
+        self._dual_cached_last_seg = None
 
     def current_seq(self) -> int:
         return self._next_seq
@@ -676,6 +790,14 @@ class CaptionBuffer:
         new_words = format_polished_words(polished_text, cfg, prev_word=prev_word)
         if not new_words:
             return False
+        rules = self._get_vocab(cfg)
+        orig_span_raw = " ".join(self.items[i][2] for i in indices)
+        orig_span_norm = apply_custom_vocab(orig_span_raw, rules)
+        locked_body = normalize_surface_text(
+            rules.lock_canonical_terms(orig_span_norm, " ".join(new_words)),
+            smart_formatting=cfg.smart_formatting,
+        )
+        new_words = locked_body.split() if locked_body else new_words
         if prev_tail_words:
             deduped = dedupe_boundary_overlap(" ".join(prev_tail_words), " ".join(new_words))
             new_words = deduped.split() if deduped else new_words
@@ -806,85 +928,76 @@ class CaptionBuffer:
             return []
 
         rules = self._get_vocab(cfg)
-        # Cache custom_vocab regex normalization for all completed committed turns so 80 ms
-        # partial-word updates only re-run regexes on the active tail turn instead of all 6 lines.
         packs_key = tuple(getattr(cfg, "enabled_vocab_packs", ()) or ())
-        cache_key = (self._items_ver, packs_key, cfg.custom_vocab, self._vocab_epoch)
-        if self._vocab_cache_key != cache_key:
-            turns: list[tuple[str, list[str]]] = []
-            for _, sp, w in self.items:
-                if turns and turns[-1][0] == sp:
-                    turns[-1][1].append(w)
-                else:
-                    turns.append((sp, [w]))
-            prefix_norm: list[tuple[str, str]] = []
-            if len(turns) > 1:
-                for sp, ws in turns[:-1]:
-                    text_turn = apply_custom_vocab(" ".join(ws), rules)
-                    for w in text_turn.split():
-                        prefix_norm.append((sp, w))
-            self._vocab_cached_prefix_norm = prefix_norm
-            self._vocab_cached_last_turn = turns[-1] if turns else None
-            self._vocab_cache_key = cache_key
-
-        normalized_seq = list(self._vocab_cached_prefix_norm)
-        last_turn = self._vocab_cached_last_turn
-        if last_turn is not None:
-            lt_sp, lt_words = last_turn
-            if self.pending and self.pending_speaker == lt_sp:
-                tail_text = apply_custom_vocab(" ".join([*lt_words, self.pending]), rules)
-                for w in tail_text.split():
-                    normalized_seq.append((lt_sp, w))
-            else:
-                tail_text = apply_custom_vocab(" ".join(lt_words), rules)
-                for w in tail_text.split():
-                    normalized_seq.append((lt_sp, w))
-                if self.pending:
-                    p_text = apply_custom_vocab(self.pending, rules)
-                    for w in p_text.split():
-                        normalized_seq.append((self.pending_speaker, w))
-        elif self.pending:
-            p_text = apply_custom_vocab(self.pending, rules)
-            for w in p_text.split():
-                normalized_seq.append((self.pending_speaker, w))
-
-        if not normalized_seq:
-            return []
-
         show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
         max_chars = max(12, int(cfg.max_chars))
         dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
         wrapped: list[DisplayLine] = []
 
         if dual_on and self._translations:
-            # Dual-line path: group items by (speaker, translation_span_key) so each translated
-            # utterance emits its warm-gold secondary DisplayLine(is_translation=True) right beneath it.
-            active_spans = sorted(self._translations.items(), key=lambda kv: kv[0])
+            # Dual-line path: cache custom_vocab normalization on completed prefix segments so
+            # 80 ms partial-word updates stay O(tail_len) rather than re-normalizing all segments.
+            dual_key = (self._items_ver, len(self._translations), packs_key, cfg.custom_vocab, self._vocab_epoch)
+            if self._dual_cache_key != dual_key:
+                active_spans = sorted(self._translations.items(), key=lambda kv: kv[0])
 
-            def _span_for_sid(sid: int) -> int | None:
-                for s_seq, (e_seq, _tr, _lg) in active_spans:
-                    if s_seq <= sid < e_seq:
-                        return s_seq
-                return None
+                def _span_for_sid(sid: int) -> int | None:
+                    for s_seq, (e_seq, _tr, _lg) in active_spans:
+                        if s_seq <= sid < e_seq:
+                            return s_seq
+                    return None
 
-            segments: list[tuple[str, int | None, list[str]]] = []
-            for sid, sp, w in self.items:
-                sk = _span_for_sid(sid)
-                if segments and segments[-1][0] == sp and segments[-1][1] == sk:
-                    segments[-1][2].append(w)
+                raw_segs: list[tuple[str, int | None, list[str]]] = []
+                for sid, sp, w in self.items:
+                    sk = _span_for_sid(sid)
+                    if raw_segs and raw_segs[-1][0] == sp and raw_segs[-1][1] == sk:
+                        raw_segs[-1][2].append(w)
+                    else:
+                        raw_segs.append((sp, sk, [w]))
+                prefix_segs: list[tuple[str, int | None, list[str]]] = []
+                if len(raw_segs) > 1:
+                    for seg_sp, seg_sk, seg_ws in raw_segs[:-1]:
+                        norm_s = normalize_surface_text(
+                            apply_custom_vocab(" ".join(seg_ws), rules),
+                            smart_formatting=cfg.smart_formatting,
+                        )
+                        prefix_segs.append((seg_sp, seg_sk, norm_s.split()))
+                self._dual_cached_prefix_segs = prefix_segs
+                self._dual_cached_last_seg = raw_segs[-1] if raw_segs else None
+                self._dual_cache_key = dual_key
+
+            norm_segments: list[tuple[str, int | None, list[str]]] = list(self._dual_cached_prefix_segs)
+            tail_seg = self._dual_cached_last_seg
+            if tail_seg is not None:
+                t_sp, t_sk, t_ws = tail_seg
+                if self.pending and t_sp == self.pending_speaker and t_sk is None:
+                    t_norm = normalize_surface_text(
+                        apply_custom_vocab(" ".join([*t_ws, self.pending]), rules),
+                        smart_formatting=cfg.smart_formatting,
+                    )
+                    norm_segments.append((t_sp, t_sk, t_norm.split()))
                 else:
-                    segments.append((sp, sk, [w]))
-            if self.pending:
-                if segments and segments[-1][0] == self.pending_speaker and segments[-1][1] is None:
-                    segments[-1][2].append(self.pending)
-                else:
-                    segments.append((self.pending_speaker, None, [self.pending]))
+                    t_norm = normalize_surface_text(
+                        apply_custom_vocab(" ".join(t_ws), rules),
+                        smart_formatting=cfg.smart_formatting,
+                    )
+                    norm_segments.append((t_sp, t_sk, t_norm.split()))
+                    if self.pending:
+                        p_norm = normalize_surface_text(
+                            apply_custom_vocab(self.pending, rules),
+                            smart_formatting=cfg.smart_formatting,
+                        )
+                        norm_segments.append((self.pending_speaker, None, p_norm.split()))
+            elif self.pending:
+                p_norm = normalize_surface_text(
+                    apply_custom_vocab(self.pending, rules),
+                    smart_formatting=cfg.smart_formatting,
+                )
+                norm_segments.append((self.pending_speaker, None, p_norm.split()))
 
             last_seen_sp = ""
             tr_max_chars = max(14, int(round(max_chars / 0.86)))
-            for seg_sp, seg_sk, raw_words in segments:
-                norm_text = apply_custom_vocab(" ".join(raw_words), rules)
-                seg_words = norm_text.split()
+            for seg_sp, seg_sk, seg_words in norm_segments:
                 if not seg_words:
                     continue
                 cur_words: list[str] = []
@@ -950,6 +1063,65 @@ class CaptionBuffer:
                             )
                         )
         else:
+            # Cache custom_vocab regex normalization for all completed committed turns so 80 ms
+            # partial-word updates only re-run regexes on the active tail turn instead of all lines.
+            cache_key = (self._items_ver, packs_key, cfg.custom_vocab, self._vocab_epoch)
+            if self._vocab_cache_key != cache_key:
+                turns: list[tuple[str, list[str]]] = []
+                for _, sp, w in self.items:
+                    if turns and turns[-1][0] == sp:
+                        turns[-1][1].append(w)
+                    else:
+                        turns.append((sp, [w]))
+                prefix_norm: list[tuple[str, str]] = []
+                if len(turns) > 1:
+                    for sp, ws in turns[:-1]:
+                        text_turn = normalize_surface_text(
+                            apply_custom_vocab(" ".join(ws), rules),
+                            smart_formatting=cfg.smart_formatting,
+                        )
+                        for w in text_turn.split():
+                            prefix_norm.append((sp, w))
+                self._vocab_cached_prefix_norm = prefix_norm
+                self._vocab_cached_last_turn = turns[-1] if turns else None
+                self._vocab_cache_key = cache_key
+
+            normalized_seq = list(self._vocab_cached_prefix_norm)
+            last_turn = self._vocab_cached_last_turn
+            if last_turn is not None:
+                lt_sp, lt_words = last_turn
+                if self.pending and self.pending_speaker == lt_sp:
+                    tail_text = normalize_surface_text(
+                        apply_custom_vocab(" ".join([*lt_words, self.pending]), rules),
+                        smart_formatting=cfg.smart_formatting,
+                    )
+                    for w in tail_text.split():
+                        normalized_seq.append((lt_sp, w))
+                else:
+                    tail_text = normalize_surface_text(
+                        apply_custom_vocab(" ".join(lt_words), rules),
+                        smart_formatting=cfg.smart_formatting,
+                    )
+                    for w in tail_text.split():
+                        normalized_seq.append((lt_sp, w))
+                    if self.pending:
+                        p_text = normalize_surface_text(
+                            apply_custom_vocab(self.pending, rules),
+                            smart_formatting=cfg.smart_formatting,
+                        )
+                        for w in p_text.split():
+                            normalized_seq.append((self.pending_speaker, w))
+            elif self.pending:
+                p_text = normalize_surface_text(
+                    apply_custom_vocab(self.pending, rules),
+                    smart_formatting=cfg.smart_formatting,
+                )
+                for w in p_text.split():
+                    normalized_seq.append((self.pending_speaker, w))
+
+            if not normalized_seq:
+                return []
+
             cur_words = []
             cur_sp = ""
             cur_prefix = ""
@@ -1055,6 +1227,7 @@ class TranscriptLogger:
         self._records: list[TranscriptEntry] = []
         self._cur_words: list[str] = []
         self._cur_word_times: list[float] = []
+        self._last_flush_word_counts: list[int] = []
         self._cur_stamp: str = ""
         self._cur_speaker: str = ""
         self._last_word_t: float = 0.0
@@ -1278,6 +1451,14 @@ class TranscriptLogger:
         return len(self._get_grouped())
 
     @property
+    def pending_word_count(self) -> int:
+        return len(self._cur_words)
+
+    @property
+    def last_flush_word_counts(self) -> list[int]:
+        return list(self._last_flush_word_counts)
+
+    @property
     def has_unsaved(self) -> bool:
         return bool(self._dirty and (self._records or self._cur_words))
 
@@ -1333,6 +1514,7 @@ class TranscriptLogger:
         self._invalidate_grouped_cache()
         self._cur_words.clear()
         self._cur_word_times.clear()
+        self._last_flush_word_counts.clear()
         self._cur_stamp = ""
         self._cur_speaker = ""
         self.session_file = None
@@ -1354,6 +1536,7 @@ class TranscriptLogger:
         with empty line strings so live overlay 2nd-pass polish stays active without storing logs.
         """
         finalized: list[tuple[int, str]] = []
+        self._last_flush_word_counts.clear()
         if not words:
             return finalized
 
@@ -1403,6 +1586,7 @@ class TranscriptLogger:
         cfg: OverlayConfig,
         logging_enabled: bool = True,
     ) -> tuple[int, str] | None:
+        self._last_flush_word_counts.clear()
         if not self._cur_words or not self._last_word_t:
             return None
         dt_gap = now - self._last_word_t
@@ -1424,6 +1608,7 @@ class TranscriptLogger:
         logging_enabled: bool = True,
     ) -> tuple[int, str] | None:
         """Split or re-attribute pending unfinalized words straddling a detected speaker switch."""
+        self._last_flush_word_counts.clear()
         if not cfg.speaker_id_enabled or not self._cur_words:
             return None
         old_sp = old_speaker_label.strip()
@@ -1454,6 +1639,7 @@ class TranscriptLogger:
         return flushed
 
     def force_flush(self, cfg: OverlayConfig, logging_enabled: bool = True) -> tuple[int, str] | None:
+        self._last_flush_word_counts.clear()
         if self._cur_words:
             return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
         return None
@@ -1471,8 +1657,12 @@ class TranscriptLogger:
         lines = list(self.entries)
         wrote_pending = False
         if include_pending and self._cur_words:
+            p_words = _collapse_phrase_stutters(self._cur_words) if cfg.collapse_stutters else self._cur_words
             rules = self._get_vocab(cfg)
-            body = apply_custom_vocab(" ".join(self._cur_words), rules)
+            body = normalize_surface_text(
+                apply_custom_vocab(" ".join(p_words), rules),
+                smart_formatting=cfg.smart_formatting,
+            )
             prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
             stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
             lines.append(f"[{stamp}] {prefix}{body}")
@@ -1499,15 +1689,24 @@ class TranscriptLogger:
         formatted_words = format_polished_words(new_text, cfg)
         if not formatted_words:
             return None
+        rec = self._records[entry_index]
         rules = self._get_vocab(cfg)
         cleaned = apply_custom_vocab(" ".join(formatted_words), rules).strip()
+        cleaned = normalize_surface_text(
+            rules.lock_canonical_terms(rec.text, cleaned),
+            smart_formatting=cfg.smart_formatting,
+        ).strip()
         if not cleaned:
             return None
-        rec = self._records[entry_index]
-        # Guard against severe Pass 2 truncation or runaway hallucination dropping Pass 1 words
+        # Guard against severe Pass 2 truncation or runaway hallucination dropping/bloating Pass 1 words
         old_words = len(rec.text.split())
         new_words = len(cleaned.split())
+        is_en = (getattr(cfg, "source_language", "en") or "en").strip().lower() == "en"
         if old_words >= 6 and (new_words < int(old_words * 0.35) or new_words > int(old_words * 3.5)):
+            return None
+        if is_en and 1 <= old_words < 6 and new_words > max(old_words * 3 + 4, 12):
+            return None
+        if is_en and old_words >= 4 and new_words < 2:
             return None
         if entry_index > 0:
             prev_rec = self._records[entry_index - 1]
@@ -1522,6 +1721,8 @@ class TranscriptLogger:
                     cleaned,
                     allow_single_word=(prev_rec.speaker == rec.speaker),
                 )
+        if rec.polished and rec.text == cleaned:
+            return None
         rec.text = cleaned
         rec.polished = True
         self._invalidate_grouped_from(entry_index)
@@ -1607,6 +1808,8 @@ class TranscriptLogger:
     ) -> tuple[int, str] | None:
         if not self._cur_words:
             return None
+        raw_word_count = len(self._cur_words)
+        self._last_flush_word_counts.append(raw_word_count)
         if not logging_enabled:
             self._cur_words.clear()
             self._cur_word_times.clear()
@@ -1615,8 +1818,16 @@ class TranscriptLogger:
             idx = self._ephemeral_seq
             self._ephemeral_seq -= 1
             return idx, ""
+        flush_words = (
+            _collapse_phrase_stutters(self._cur_words)
+            if cfg.collapse_stutters
+            else self._cur_words
+        )
         rules = self._get_vocab(cfg)
-        body = apply_custom_vocab(" ".join(self._cur_words), rules)
+        body = normalize_surface_text(
+            apply_custom_vocab(" ".join(flush_words), rules),
+            smart_formatting=cfg.smart_formatting,
+        )
         rec = TranscriptEntry(
             stamp=self._cur_stamp,
             speaker=self._cur_speaker,

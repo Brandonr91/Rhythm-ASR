@@ -165,6 +165,7 @@ class OverlayConfig:
     refiner_enabled: bool = True      # 2nd-pass offline GPU polish
     refiner_model: str = "tdt-v3"     # cohere-2b | cohere-nano | tdt-v2 | tdt-v3 | canary-1b
     refiner_precision: str = "fp32"   # fp32 | q4f16 | int8
+    refiner_timeout_s: float = 6.0    # 1.0..20.0 s soft latency ceiling before falling back cleanly to Pass 1
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
     source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
     dual_subtitles_enabled: bool = False  # opt-in Live Dual-Language Subtitles (#9)
@@ -531,6 +532,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("speaker_enroll_min_quality", 0.20, 0.95, 0.52),
             ("speaker_min_turn_s", 0.20, 2.00, 0.45),
             ("dual_flush_gap_s", 0.50, 3.00, 1.15),
+            ("refiner_timeout_s", 1.0, 20.0, 6.0),
         ):
             if fkey in filtered:
                 fval = filtered[fkey]

@@ -2041,6 +2041,7 @@ class OverlayApp(QObject):
             target_language=self.cfg.target_language,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=self.cfg.dual_context_lines,
+            refine_timeout_s=self.cfg.refiner_timeout_s,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
             on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             llm_translate_fn=self._translate_via_llm,
@@ -2840,6 +2841,7 @@ class OverlayApp(QObject):
             flushed = self.transcript.force_flush(self.cfg, logging_enabled=True)
             self.transcript.flush_disk_sync()
             if flushed is not None:
+                self._turn_start_seq = self.buffer.current_seq()
                 idx, line = flushed
                 if idx >= 0 and line:
                     if self.settings_win and self.settings_win.isVisible():
@@ -2865,6 +2867,7 @@ class OverlayApp(QObject):
         else:
             # Discard any unlogged mid-sentence fragments before starting a new log session
             self.transcript.force_flush(self.cfg, logging_enabled=False)
+            self._turn_start_seq = self.buffer.current_seq()
             self.cfg.transcript_logging_enabled = True
             save_config(self.cfg)
             self._publish_config()
@@ -3038,6 +3041,7 @@ class OverlayApp(QObject):
             target_language=cfg.target_language,
             dual_translator=cfg.dual_translator,
             dual_context_lines=cfg.dual_context_lines,
+            refine_timeout_s=cfg.refiner_timeout_s,
         )
 
         # Unload speaker model if disabled, model changed, or provider changed
@@ -3148,6 +3152,7 @@ class OverlayApp(QObject):
             target_language=self.cfg.target_language,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=int(self.cfg.dual_context_lines),
+            refine_timeout_s=float(self.cfg.refiner_timeout_s),
         )
         self._sync_keyword_watch()
         self.overlay.apply_config()
@@ -3231,6 +3236,94 @@ class OverlayApp(QObject):
             return self.buffer.span_text(s_seq, e_seq, self.cfg)
         return ""
 
+    def _record_flushed_turn_spans(
+        self,
+        finalized: list[tuple[int, str]],
+        speaker_id: str,
+    ) -> list[tuple[int, int, int]]:
+        """Assign exact disjoint CaptionBuffer [start_seq, end_seq) ranges per flushed turn."""
+        if not finalized:
+            return []
+        end_flushed_seq = max(
+            self._turn_start_seq,
+            self.buffer.current_seq() - self.transcript.pending_word_count,
+        )
+        counts = self.transcript.last_flush_word_counts
+        spans_out: list[tuple[int, int, int]] = []
+        if len(counts) == len(finalized) and sum(counts) > 0:
+            cur_s = max(self._turn_start_seq, end_flushed_seq - sum(counts))
+            for (f_idx, _f_line), w_cnt in zip(finalized, counts):
+                nxt_s = min(end_flushed_seq, cur_s + max(0, int(w_cnt)))
+                self._turn_spans[f_idx] = (cur_s, nxt_s, speaker_id)
+                spans_out.append((f_idx, cur_s, nxt_s))
+                cur_s = nxt_s
+        else:
+            last_idx = finalized[-1][0]
+            self._turn_spans[last_idx] = (self._turn_start_seq, end_flushed_seq, speaker_id)
+            spans_out.append((last_idx, self._turn_start_seq, end_flushed_seq))
+        while len(self._turn_spans) > 12:
+            oldest = next(iter(self._turn_spans))
+            self._turn_spans.pop(oldest, None)
+        self._turn_start_seq = end_flushed_seq
+        return spans_out
+
+    def _submit_flushed_turns_refine(
+        self,
+        turn_spans: list[tuple[int, int, int]],
+        keep_tail_s: float = CaptureWorker.PRE_ROLL_S,
+    ) -> None:
+        if not turn_spans:
+            return
+        if len(turn_spans) == 1:
+            self._maybe_submit_refine(turn_spans[0][0], keep_tail_s=keep_tail_s)
+            return
+        need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
+        need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
+        need_dual = bool(self.cfg.dual_subtitles_enabled)
+        if not need_ref and not need_sp and not need_dual:
+            return
+        if not need_ref and not need_sp:
+            if need_dual:
+                for f_idx, _s, _e in turn_spans:
+                    p1_t = self._get_turn_pass1_text(f_idx)
+                    if p1_t:
+                        self.refiner.submit_text_translation(f_idx, p1_t)
+            return
+        trim_s = CaptureWorker.MID_STREAM_TRIM_TAIL_S if keep_tail_s > 0.0 else 0.0
+        audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
+        weights = [max(1, e_seq - s_seq) for (_idx, s_seq, e_seq) in turn_spans]
+        total_w = sum(weights)
+        pad = int(0.18 * SAMPLE_RATE)
+        cur_sample = 0
+        for pos, ((f_idx, _s_seq, _e_seq), w_cnt) in enumerate(zip(turn_spans, weights)):
+            if pos == len(turn_spans) - 1:
+                nxt_sample = audio.size
+            else:
+                nxt_sample = min(audio.size, cur_sample + int(round(audio.size * (w_cnt / float(total_w)))))
+            lo = max(0, cur_sample - (pad if pos > 0 else 0))
+            hi = min(audio.size, nxt_sample + (pad if pos < len(turn_spans) - 1 else 0))
+            sub_audio = audio[lo:hi]
+            cur_sample = nxt_sample
+            p1_t = self._get_turn_pass1_text(f_idx)
+            if sub_audio.size >= SAMPLE_RATE:
+                if need_ref:
+                    ref_sub = CaptureWorker.trim_refiner_silence(sub_audio)
+                    submitted = self.refiner.submit(
+                        f_idx,
+                        ref_sub,
+                        raw_s=float(sub_audio.size) / float(SAMPLE_RATE),
+                        pass1_text=p1_t,
+                    )
+                    if submitted and need_dual and p1_t and len(p1_t.split()) >= 3:
+                        self.refiner.submit_draft_translation(f_idx, p1_t)
+                    elif not submitted and need_dual and p1_t:
+                        self.refiner.submit_text_translation(f_idx, p1_t)
+                elif need_dual and p1_t:
+                    self.refiner.submit_text_translation(f_idx, p1_t)
+                if need_sp:
+                    self.diarizer.submit_utterance(f_idx, sub_audio)
+            elif need_dual and p1_t:
+                self.refiner.submit_text_translation(f_idx, p1_t)
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
         need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
@@ -3349,14 +3442,7 @@ class OverlayApp(QObject):
                 logging_enabled=logging_on,
             )
             if finalized:
-                prev_start_seq = self._turn_start_seq
-                end_seq = self.buffer.current_seq()
-                last_idx = finalized[-1][0]
-                self._turn_spans[last_idx] = (prev_start_seq, end_seq, speaker_id)
-                if len(self._turn_spans) > 8:
-                    oldest = next(iter(self._turn_spans))
-                    self._turn_spans.pop(oldest, None)
-                self._turn_start_seq = end_seq
+                turn_spans = self._record_flushed_turn_spans(finalized, speaker_id)
                 logged_lines = [line for idx, line in finalized if idx >= 0 and line]
                 if logged_lines:
                     if self.settings_win and self.settings_win.isVisible():
@@ -3371,23 +3457,19 @@ class OverlayApp(QObject):
                                 fallback_speaker=sp_label,
                                 body_only=True,
                             )
-                elif self.cfg.keyword_watch_enabled and last_idx < 0:
-                    eph_txt = self.buffer.span_text(prev_start_seq, end_seq, self.cfg)
-                    if eph_txt:
-                        self._check_keyword_watch_turn(
-                            last_idx,
-                            eph_txt,
-                            now=now,
-                            fallback_speaker=sp_label,
-                            body_only=False,
-                        )
-                if self.cfg.dual_subtitles_enabled and len(finalized) > 1:
-                    for earlier_idx, _earlier_line in finalized[:-1]:
-                        if earlier_idx >= 0:
-                            earlier_txt = self._get_turn_pass1_text(earlier_idx)
-                            if earlier_txt:
-                                self.refiner.submit_text_translation(earlier_idx, earlier_txt)
-                self._maybe_submit_refine(last_idx)
+                elif self.cfg.keyword_watch_enabled:
+                    for f_idx, s_seq, e_seq in turn_spans:
+                        if f_idx < 0:
+                            eph_txt = self.buffer.span_text(s_seq, e_seq, self.cfg)
+                            if eph_txt:
+                                self._check_keyword_watch_turn(
+                                    f_idx,
+                                    eph_txt,
+                                    now=now,
+                                    fallback_speaker=sp_label,
+                                    body_only=False,
+                                )
+                self._submit_flushed_turns_refine(turn_spans)
 
     def _on_transcript_refined(self, entry_idx: int, polished_text: str, job_epoch: int) -> None:
         if job_epoch != self.refiner.current_epoch():
@@ -3499,11 +3581,16 @@ class OverlayApp(QObject):
         )
         if flushed is not None:
             f_idx, f_line = flushed
+            self._record_flushed_turn_spans([flushed], old_id)
             if f_idx >= 0 and f_line:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
                 self._publish_transcript_event("append")
                 self._check_keyword_watch_turn(f_idx, f_line, body_only=True)
+            if self.cfg.dual_subtitles_enabled:
+                p1_split = self._get_turn_pass1_text(f_idx)
+                if p1_split:
+                    self.refiner.submit_text_translation(f_idx, p1_split)
         self._publish_speakers()
 
     def _on_speaker_merged(self, old_id: str, canonical_id: str) -> None:
@@ -3538,13 +3625,8 @@ class OverlayApp(QObject):
         )
         if flushed is not None:
             idx, line = flushed
-            prev_start_seq = self._turn_start_seq
-            end_seq = self.buffer.current_seq()
-            self._turn_spans[idx] = (prev_start_seq, end_seq, self.diarizer.current_speaker_id)
-            if len(self._turn_spans) > 8:
-                oldest = next(iter(self._turn_spans))
-                self._turn_spans.pop(oldest, None)
-            self._turn_start_seq = end_seq
+            turn_spans = self._record_flushed_turn_spans([flushed], self.diarizer.current_speaker_id)
+            prev_start_seq, end_seq = turn_spans[0][1], turn_spans[0][2]
             if idx >= 0 and line:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
