@@ -328,10 +328,44 @@ def stage_4_unit_regressions() -> None:
     import text_format
     import transcript_analyzer
 
-    # 1. Cross-speaker & clipped-word boundary dedupe
+    # 1. Cross-speaker, clipped-word, & chunk-restart boundary dedupe (#23)
     assert text_format.dedupe_boundary_overlap("The poly", "The Polymarket app works", allow_single_word=True) == "Polymarket app works"
     assert text_format.dedupe_boundary_overlap("Welcome to the show.", "the show starts now", allow_single_word=False) == "Starts now"
     assert text_format.dedupe_boundary_overlap("Hello world.", "world is big", allow_single_word=False) == "world is big"
+    # Verbatim Issue #23 chunk-boundary stutter patterns (all 8 live audit cases)
+    assert text_format.dedupe_boundary_overlap("This bill would.", "Would provide relief", allow_single_word=True) == "Provide relief"
+    assert text_format.dedupe_boundary_overlap("we're going to have", "Have to stay strong", allow_single_word=True) == "to stay strong"
+    assert text_format.dedupe_boundary_overlap("not just", "Just an economic issue", allow_single_word=True) == "an economic issue"
+    assert text_format.dedupe_boundary_overlap("It will also", "Also, have an impact", allow_single_word=True) == "have an impact"
+    assert text_format.dedupe_boundary_overlap("companies do?", "Do when markets fall", allow_single_word=True) == "When markets fall"
+    assert text_format.dedupe_boundary_overlap("Thank you, Mr. Chairman.", "Chairman.", allow_single_word=True, allow_empty=True) == ""
+    assert text_format.dedupe_boundary_overlap("Thank you, Mr. Chairman.", "Chairman.", allow_single_word=True, allow_empty=False) == "Chairman."
+    assert text_format.dedupe_boundary_overlap("wouldn't have been.", "Been a blockade", allow_single_word=True) == "A blockade"
+    assert text_format.dedupe_boundary_overlap("can't live", "Live in a world", allow_single_word=True) == "in a world"
+    # Negative cases: legitimate lowercase English repetitions & emphatic sentence restarts must stay intact
+    assert text_format.dedupe_boundary_overlap("I knew that", "that was true", allow_single_word=True) == "that was true"
+    assert text_format.dedupe_boundary_overlap("She had", "had enough", allow_single_word=True) == "had enough"
+    assert text_format.dedupe_boundary_overlap("The issue is", "is that we wait", allow_single_word=True) == "is that we wait"
+    assert text_format.dedupe_boundary_overlap("Yes.", "Yes, I agree.", allow_single_word=True) == "Yes, I agree."
+    assert text_format.dedupe_boundary_overlap("No.", "No, never.", allow_single_word=True) == "No, never."
+    assert text_format.dedupe_boundary_overlap("Why?", "Why did that happen?", allow_single_word=True) == "Why did that happen?"
+    assert text_format.dedupe_boundary_overlap("Please.", "Please, I agree.", allow_single_word=True) == "Please, I agree."
+    assert text_format.dedupe_boundary_overlap("Sorry.", "Sorry, let me clarify.", allow_single_word=True) == "Sorry, let me clarify."
+    assert text_format.dedupe_boundary_overlap("Listen.", "Listen to this carefully.", allow_single_word=True) == "Listen to this carefully."
+    # Grouped TranscriptLogger dedupe (handles out-of-order Pass 2 refinement, translation suffixes, & oracle parity)
+    import cohere_refiner
+    assert cohere_refiner._join_chunk_transcripts(["we're going to have", "Have to stay"]) == "we're going to have to stay"
+    assert cohere_refiner._join_chunk_transcripts(["Thank you, Mr. Chairman.", "Chairman."]) == "Thank you, Mr. Chairman."
+    tl_dedupe = text_format.TranscriptLogger(Path(tempfile.gettempdir()))
+    tl_dedupe._records.append(text_format.TranscriptEntry("14:00:01", "Speaker 1", "Thank you, Mr. Chairman.", created_t=1.0, started_t=0.5))
+    tl_dedupe._records.append(text_format.TranscriptEntry("14:00:02", "Speaker 1", "Chairman.", created_t=2.0, started_t=1.5, translation="gracias [ok]", translation_lang=""))
+    tl_dedupe._records.append(text_format.TranscriptEntry("14:00:03", "Speaker 1", "we're going to have", created_t=3.0, started_t=2.5))
+    tl_dedupe._records.append(text_format.TranscriptEntry("14:00:04", "Speaker 1", "Have to stay strong.", created_t=4.0, started_t=3.5, translation="mantenernos fuertes", translation_lang="es"))
+    tl_dedupe._invalidate_grouped_cache()
+    grouped_dedupe = tl_dedupe.entries
+    assert grouped_dedupe == text_format.TranscriptLogger._group_records(tl_dedupe._records)
+    assert len(grouped_dedupe) == 1
+    assert grouped_dedupe[0] == "[14:00:01] Speaker 1: Thank you, Mr. Chairman. [gracias (ok)] we're going to have to stay strong. [ES: mantenernos fuertes]", grouped_dedupe[0]
 
     # 2. Transcript analyzer midnight-safe parsing, $0 stats & vocab extractor
     sample_lines = ["[23:59:50] Alice: hello world polymarket", "[00:00:10] Bob: agreed with alice"]

@@ -171,13 +171,12 @@ def _split_long_audio(pcm_16k: np.ndarray) -> list[np.ndarray]:
     return [c for c in chunks if c.size > 0]
 
 
-_CHUNK_WORD_KEY_RE = re.compile(r"[^a-z0-9']+")
-
-
 def _join_chunk_transcripts(parts: list[str], max_overlap_words: int = 5) -> str:
     """Join multi-chunk >30 s transcripts while stripping repeated boundary words."""
     if not parts:
         return ""
+    from text_format import dedupe_boundary_overlap
+
     merged = parts[0].strip()
     for nxt in parts[1:]:
         nxt_s = nxt.strip()
@@ -186,17 +185,13 @@ def _join_chunk_transcripts(parts: list[str], max_overlap_words: int = 5) -> str
         if not merged:
             merged = nxt_s
             continue
-        p_words = merged.split()
-        n_words = nxt_s.split()
-        p_keys = [_CHUNK_WORD_KEY_RE.sub("", w.lower()) for w in p_words]
-        n_keys = [_CHUNK_WORD_KEY_RE.sub("", w.lower()) for w in n_words]
-        max_k = min(max_overlap_words, len(p_keys), len(n_keys) - 1)
-        strip_k = 0
-        for k in range(max_k, 1, -1):
-            if all(p_keys[-k:]) and p_keys[-k:] == n_keys[:k]:
-                strip_k = k
-                break
-        tail = " ".join(n_words[strip_k:]) if strip_k > 0 else nxt_s
+        tail = dedupe_boundary_overlap(
+            merged,
+            nxt_s,
+            max_overlap_words=max_overlap_words,
+            allow_single_word=True,
+            allow_empty=True,
+        )
         if tail:
             merged = f"{merged} {tail}"
     return merged.strip()

@@ -46,6 +46,16 @@ _NO_SINGLE_DEDUPE = frozenset(
         "while", "would", "youre",
     }
 )
+# Affirmative, interjection, and rhetorical-question words that legitimately repeat across
+# a sentence boundary (e.g. "Yes. Yes, I agree.", "No. No, never.", "Why? Why did...").
+_EMPHATIC_RESTART_KEEP = frozenset(
+    {
+        "yes", "no", "yeah", "yep", "nope", "okay", "ok", "right", "wait", "stop",
+        "please", "sorry", "thanks", "thank", "well", "now", "here", "look", "listen",
+        "hey", "hi", "hello", "bye", "good", "great", "fine", "sure", "true",
+        "really", "actually", "why", "what", "who", "where", "when", "how",
+    }
+)
 
 
 def is_filler(word: str) -> bool:
@@ -190,25 +200,50 @@ def _capitalize_first_alpha(word: str) -> str:
     return word
 
 
+def _first_alpha_case(word: str) -> str:
+    """Return 'upper', 'lower', or '' for the first alphabetic character in `word`."""
+    for ch in word:
+        if ch.isalpha():
+            return "upper" if ch.isupper() else "lower"
+    return ""
+
+
 def dedupe_boundary_overlap(
     prev_text: str,
     new_text: str,
     max_overlap_words: int = 6,
     allow_single_word: bool = True,
+    allow_empty: bool = False,
 ) -> str:
     """Strip overlapping prefix words repeated across a Pass 2 audio pre-roll boundary.
 
-    Handles both exact multi-word repeats (e.g. '2026 US.' / '2026 U.S. Midterm...')
-    and clipped-word recovery (e.g. 'It's a fleet.' / 'It's a fleeting opportunity...'),
-    while never returning an empty string when `new_text` has content.
+    Handles exact multi-word repeats (e.g. '2026 US.' / '2026 U.S. Midterm...'),
+    same-speaker chunk-restart single-word stutters (e.g. 'we're going to have' / 'Have to stay',
+    'This bill would.' / 'Would provide', 'companies do?' / 'Do when', 'Thank you, Mr. Chairman.' / 'Chairman.'),
+    and clipped-word recovery (e.g. 'It's a fleet.' / 'It's a fleeting opportunity...').
+    Never returns an empty string unless `allow_empty=True` and `new_text` is an exact duplicate token.
     """
     prev_words = prev_text.strip().split()
     new_words = new_text.strip().split()
-    if not prev_words or len(new_words) < 2:
+    if not prev_words or not new_words:
         return new_text.strip()
 
     prev_keys = [_norm_key(w) for w in prev_words]
     new_keys = [_norm_key(w) for w in new_words]
+
+    # Single-word chunk that exactly duplicates the previous trailing word (e.g. 'Mr. Chairman.' + 'Chairman.')
+    if len(new_words) == 1:
+        if (
+            allow_empty
+            and allow_single_word
+            and prev_keys[-1]
+            and prev_keys[-1] == new_keys[0]
+            and len(prev_keys[-1]) >= 2
+            and prev_keys[-1] not in _EMPHATIC_RESTART_KEEP
+        ):
+            return ""
+        return new_text.strip()
+
     max_k = min(max_overlap_words, len(prev_keys), len(new_keys) - 1)
     strip_n = 0
 
@@ -221,14 +256,40 @@ def dedupe_boundary_overlap(
         if k >= 2:
             strip_n = k
             break
-        # Single-word boundary overlap: only strip distinctive non-stop words on same-speaker boundaries
+        # Single-word boundary overlap: same-speaker boundaries only
         if not allow_single_word:
             continue
         tok = p_slice[0]
+        prev_last = prev_words[-1]
+        new_first = new_words[0]
+        prev_ended_sent = bool(_SENTENCE_END.search(prev_last))
+        new_is_upper = _first_alpha_case(new_first) == "upper"
+        prev_is_lower = _first_alpha_case(prev_last) == "lower"
+
+        # 1a. Classic distinctive >=5-char non-stop overlap (preserving emphatic sentence restarts)
         if (
             len(tok) >= 5
             and tok not in _NO_SINGLE_DEDUPE
-            and not prev_words[-1].endswith(("?", "!"))
+            and not prev_last.endswith(("?", "!"))
+            and not (prev_ended_sent and tok in _EMPHATIC_RESTART_KEEP)
+        ):
+            strip_n = 1
+            break
+        # 1b. Mid-sentence chunk restart: lowercase trailing word immediately repeated capitalized
+        #     (e.g. "have" + "Have to stay", "just" + "Just an economic", "also" + "Also, have", "live" + "Live in")
+        #     Never touches lowercase English repeats like "that that", "had had", or "is is".
+        if len(tok) >= 2 and not prev_ended_sent and prev_is_lower and new_is_upper:
+            strip_n = 1
+            break
+        # 1c. Spurious sentence-boundary chunk restart on multi-word clause
+        #     (e.g. "This bill would." + "Would provide", "wouldn't have been." + "Been a blockade",
+        #     "companies do?" + "Do when..."), while preserving emphatic restarts ("Yes. Yes, ...").
+        if (
+            len(tok) >= 2
+            and prev_ended_sent
+            and len(prev_words) >= 2
+            and new_is_upper
+            and tok not in _EMPHATIC_RESTART_KEEP
         ):
             strip_n = 1
             break
@@ -1281,6 +1342,19 @@ class CaptionBuffer:
         return [dl.full_text for dl in self.display_lines(cfg, fits_px=fits_px, resolve_name=resolve_name)]
 
 
+def _format_entry_body(text: str, translation: str, translation_lang: str) -> str:
+    if translation:
+        safe_tr = translation.replace("[", "(").replace("]", ")")
+        tag = f"{translation_lang.upper()}: " if translation_lang else ""
+        return f"{text} [{tag}{safe_tr}]" if text else f"[{tag}{safe_tr}]"
+    return text
+
+
+def _tail_context_words(prev_plain: str, next_plain: str, max_words: int = 8) -> str:
+    combined = f"{prev_plain} {next_plain}".split()
+    return " ".join(combined[-max_words:])
+
+
 @dataclass
 class TranscriptEntry:
     stamp: str
@@ -1293,11 +1367,7 @@ class TranscriptEntry:
     translation_lang: str = ""
 
     def body_with_translation(self) -> str:
-        if self.translation:
-            safe_tr = self.translation.replace("[", "(").replace("]", ")")
-            tag = f"{self.translation_lang.upper()}: " if self.translation_lang else ""
-            return f"{self.text} [{tag}{safe_tr}]"
-        return self.text
+        return _format_entry_body(self.text, self.translation, self.translation_lang)
 
     def format_line(self) -> str:
         prefix = f"{self.speaker}: " if self.speaker else ""
@@ -1345,9 +1415,9 @@ class TranscriptLogger:
         self._records_lock = threading.RLock()
         self._grouped_cache: list[str] | None = None
         self._grouped_cache_len: int = -1
-        self._g_tail_state: tuple[str, str, list[str], int, float] | None = None
+        self._g_tail_state: tuple[str, str, list[str], int, float, str] | None = None
         self._group_checkpoints: list[
-            tuple[int, int, tuple[str, str, tuple[str, ...], int, float] | None]
+            tuple[int, int, tuple[str, str, tuple[str, ...], int, float, str] | None]
         ] = []
         # Coalesced non-blocking atomic disk writer (monotonic seq prevents stale overwrites)
         self._disk_lock = threading.Lock()
@@ -1390,6 +1460,27 @@ class TranscriptLogger:
     def _should_write_disk(self, cfg: OverlayConfig) -> bool:
         return bool(self._bound_file or cfg.transcript_autosave)
 
+    @staticmethod
+    def _merge_segment_into_group(
+        g_texts: list[str],
+        g_words: int,
+        g_last_plain: str,
+        r: TranscriptEntry,
+    ) -> tuple[int, str]:
+        deduped_text = dedupe_boundary_overlap(
+            g_last_plain,
+            r.text,
+            allow_single_word=True,
+            allow_empty=True,
+        )
+        seg_body = _format_entry_body(deduped_text, r.translation, r.translation_lang)
+        if seg_body:
+            g_texts.append(seg_body)
+        if deduped_text:
+            g_words += len(deduped_text.split())
+            g_last_plain = _tail_context_words(g_last_plain, deduped_text)
+        return g_words, g_last_plain
+
     @classmethod
     def _group_records(cls, records: list[TranscriptEntry]) -> list[str]:
         """Group consecutive same-speaker sentences into readable paragraphs."""
@@ -1401,6 +1492,7 @@ class TranscriptLogger:
         g_texts: list[str] = []
         g_words = 0
         g_last_t = 0.0
+        g_last_plain = ""
 
         def emit() -> None:
             if not g_texts:
@@ -1423,8 +1515,9 @@ class TranscriptLogger:
                 and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
             )
             if can_merge:
-                g_texts.append(r.body_with_translation())
-                g_words += w_cnt
+                g_words, g_last_plain = cls._merge_segment_into_group(
+                    g_texts, g_words, g_last_plain, r
+                )
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
             else:
@@ -1434,6 +1527,7 @@ class TranscriptLogger:
                 g_texts = [r.body_with_translation()]
                 g_words = w_cnt
                 g_last_t = r.created_t
+                g_last_plain = _tail_context_words("", r.text)
         emit()
         return out
 
@@ -1448,7 +1542,7 @@ class TranscriptLogger:
         if record_index <= 0 or self._grouped_cache is None or not self._group_checkpoints:
             self._invalidate_grouped_cache()
             return
-        chosen_cp: tuple[int, int, tuple[str, str, tuple[str, ...], int, float] | None] | None = None
+        chosen_cp: tuple[int, int, tuple[str, str, tuple[str, ...], int, float, str] | None] | None = None
         keep_n = 0
         for idx_cp, cp in enumerate(self._group_checkpoints):
             if cp[0] <= record_index:
@@ -1463,11 +1557,11 @@ class TranscriptLogger:
         del self._group_checkpoints[keep_n:]
         del self._grouped_cache[cp_completed_len:]
         if cp_tail is not None:
-            g_stamp, g_speaker, g_texts_tup, g_words, g_last_t = cp_tail
+            g_stamp, g_speaker, g_texts_tup, g_words, g_last_t, g_last_plain = cp_tail
             g_texts = list(g_texts_tup)
             prefix = f"{g_speaker}: " if g_speaker else ""
             self._grouped_cache.append(f"[{g_stamp}] {prefix}{' '.join(g_texts)}")
-            self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
+            self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t, g_last_plain)
         else:
             self._g_tail_state = None
         self._grouped_cache_len = cp_rec_idx
@@ -1482,14 +1576,15 @@ class TranscriptLogger:
         if self._group_checkpoints and self._group_checkpoints[-1][0] >= next_rec_count:
             return
         if self._g_tail_state is not None:
-            g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
+            g_stamp, g_speaker, g_texts, g_words, g_last_t, g_last_plain = self._g_tail_state
             completed_len = max(0, len(self._grouped_cache) - 1)
-            snap_tail: tuple[str, str, tuple[str, ...], int, float] | None = (
+            snap_tail: tuple[str, str, tuple[str, ...], int, float, str] | None = (
                 g_stamp,
                 g_speaker,
                 tuple(g_texts),
                 g_words,
                 g_last_t,
+                g_last_plain,
             )
         else:
             completed_len = len(self._grouped_cache)
@@ -1500,7 +1595,7 @@ class TranscriptLogger:
         assert self._grouped_cache is not None
         w_cnt = len(r.text.split())
         if self._g_tail_state is not None:
-            g_stamp, g_speaker, g_texts, g_words, g_last_t = self._g_tail_state
+            g_stamp, g_speaker, g_texts, g_words, g_last_t, g_last_plain = self._g_tail_state
             r_start = r.started_t if r.started_t > 0.0 else r.created_t
             within_gap = (
                 r_start <= 0.0
@@ -1508,20 +1603,28 @@ class TranscriptLogger:
                 or (r_start - g_last_t) <= self.GROUP_MAX_GAP_S
             )
             if r.speaker == g_speaker and within_gap and (g_words + w_cnt <= self.GROUP_MAX_WORDS):
-                g_texts.append(r.body_with_translation())
-                g_words += w_cnt
+                g_words, g_last_plain = self._merge_segment_into_group(
+                    g_texts, g_words, g_last_plain, r
+                )
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
                 prefix = f"{g_speaker}: " if g_speaker else ""
                 self._grouped_cache[-1] = f"[{g_stamp}] {prefix}{' '.join(g_texts)}"
-                self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t)
+                self._g_tail_state = (g_stamp, g_speaker, g_texts, g_words, g_last_t, g_last_plain)
                 self._grouped_cache_len = rec_count_after
                 self._maybe_save_group_checkpoint(rec_count_after)
                 return
         body_str = r.body_with_translation()
         prefix = f"{r.speaker}: " if r.speaker else ""
         self._grouped_cache.append(f"[{r.stamp}] {prefix}{body_str}")
-        self._g_tail_state = (r.stamp, r.speaker, [body_str], w_cnt, r.created_t)
+        self._g_tail_state = (
+            r.stamp,
+            r.speaker,
+            [body_str],
+            w_cnt,
+            r.created_t,
+            _tail_context_words("", r.text),
+        )
         self._grouped_cache_len = rec_count_after
         self._maybe_save_group_checkpoint(rec_count_after)
 
