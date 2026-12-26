@@ -403,6 +403,7 @@ export const VirtualLog = React.memo(function VirtualLog({
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const trPaneRef = useRef<HTMLDivElement | null>(null);
+  const liveDockRef = useRef<HTMLDivElement | null>(null);
   const sliceWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const preSearchFollowRef = useRef(true);
@@ -1167,6 +1168,12 @@ export const VirtualLog = React.memo(function VirtualLog({
     return pendingLine;
   }, [loggingEnabled, pendingLine, query, speakerFilter]);
 
+  useEffect(() => {
+    const el = liveDockRef.current;
+    if (!el) return;
+    el.scrollTop = visiblePendingLine ? el.scrollHeight : 0;
+  }, [fontSizePx, visiblePendingLine]);
+
   return (
     <section
       className="panel panel-log"
@@ -1723,22 +1730,30 @@ export const VirtualLog = React.memo(function VirtualLog({
       ) : null}
       </div>
 
-      {visiblePendingLine ? (
-        <div className="log-live-dock" aria-label="Live in-progress turn">
-          {renderHighlightedLine(
-            visiblePendingLine,
-            [],
-            [],
-            false,
-            speakerColorMap,
-            isLightTheme,
-            handleOpenInlineSpeaker
-          )}
-          <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
-            LIVE
-          </span>
-        </div>
-      ) : null}
+      <div
+        ref={liveDockRef}
+        className="log-live-dock"
+        data-empty={visiblePendingLine ? "false" : "true"}
+        aria-label="Live in-progress turn"
+        aria-live="polite"
+      >
+        {visiblePendingLine ? (
+          <>
+            {renderHighlightedLine(
+              visiblePendingLine,
+              [],
+              [],
+              false,
+              speakerColorMap,
+              isLightTheme,
+              handleOpenInlineSpeaker
+            )}
+            <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
+              LIVE
+            </span>
+          </>
+        ) : null}
+      </div>
 
       <div className="log-footer tabular">
         <span>

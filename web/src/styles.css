@@ -1152,6 +1152,9 @@ input[type="range"]:disabled {
   flex: 0 0 auto;
   margin-top: 8px;
   padding: 7px 12px;
+  height: calc(4.5em + 16px);
+  min-height: calc(4.5em + 16px);
+  overflow-y: auto;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   border-left: 3px solid var(--primary);
@@ -1162,6 +1165,10 @@ input[type="range"]:disabled {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.log-live-dock[data-empty="true"] {
+  border-left-color: var(--border);
 }
 
 .virtual-row {
