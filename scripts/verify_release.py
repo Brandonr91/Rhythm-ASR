@@ -2395,12 +2395,12 @@ def _test_translate_stacked_layout_v2_3() -> None:
         assert not ref_t._epoch_cancel_evt.is_set()
         ref_t.stop()
 
-    # 5. Web PWA 4-tab view switcher + mirrored Live-Capture + 13px default caption font + Qt parity
+    # 5. Web PWA 4-tab view switcher + dedicated Live Translation window + 14..24px stepper + Qt parity
     app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
     vlog_src = (REPO_ROOT / "web" / "src" / "components" / "VirtualLog.tsx").read_text(encoding="utf-8")
     set_web_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
     set_qt_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
-    assert "caption-stack-tr" in app_src and "caption-turn-pair" in app_src and "caption-stack-live" in app_src
+    assert "caption-stack-tr" in app_src and "data-collapsed=" in app_src and "text-size-stepper" in app_src
     assert 'id="caption-target-lang-2"' not in app_src and "translation_view" in app_src
     assert "log-view-tabs" in vlog_src and "log-per-turn-tr" in vlog_src and "exportActiveView" in vlog_src
     assert "translation_view" in set_web_src and "tr_view_combo" in set_qt_src

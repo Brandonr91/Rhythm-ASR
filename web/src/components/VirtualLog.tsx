@@ -36,6 +36,7 @@ interface VirtualLogProps {
   dualLogTranslations?: boolean;
   targetLang?: string;
   translationView?: TranslationView;
+  fontSizePx?: number;
   onTranslationViewChange?: (view: TranslationView) => void;
   loggingEnabled: boolean;
   keywordWatchEnabled: boolean;
@@ -58,10 +59,8 @@ interface VirtualLogProps {
   onNotify: (msg: string) => void;
 }
 
-const DEFAULT_ROW_HEIGHT = 34;
-const LINE_HEIGHT_PX = 19;
+const DEFAULT_ROW_HEIGHT = 36;
 const ROW_CHROME_PX = 13;
-const CHAR_WIDTH_PX = 8;
 const OVERSCAN = 10;
 
 function fnv1a32(str: string): string {
@@ -77,11 +76,13 @@ function rowMeasureKey(item: TranscriptItem, kwSig: string, trModeSig: string): 
   return `${item.index}:${item.line.length}:${item.spans.length}:${kwSig}:${trModeSig}:${fnv1a32(item.line)}`;
 }
 
-function estimateRowHeight(lineLen: number, viewportWidth: number): number {
+function estimateRowHeight(lineLen: number, viewportWidth: number, fontSizePx = 14): number {
   const usableW = Math.max(180, viewportWidth - 28);
-  const charsPerLine = Math.max(20, Math.floor(usableW / CHAR_WIDTH_PX));
+  const charW = Math.max(8, fontSizePx * 0.61);
+  const lineH = Math.round(fontSizePx * 1.5);
+  const charsPerLine = Math.max(12, Math.floor(usableW / charW));
   const wrappedLines = Math.max(1, Math.ceil(Math.max(1, lineLen) / charsPerLine));
-  return wrappedLines * LINE_HEIGHT_PX + ROW_CHROME_PX;
+  return wrappedLines * lineH + ROW_CHROME_PX;
 }
 
 function findRowAtOffset(offsets: Float64Array, targetY: number, count: number): number {
@@ -255,7 +256,7 @@ function renderHighlightedLine(
           bParts.push(line.slice(cur, bs));
         }
         bParts.push(
-          <span key={`tr-${bi}`} className="log-tr-suffix">
+          <span key={`tr-${bi}`} dir="auto" className="log-tr-suffix">
             {line.slice(bs, be)}
           </span>
         );
@@ -270,7 +271,7 @@ function renderHighlightedLine(
       <>
         <span className="log-ts tabular">{ts}</span>
         {sp ? renderSpNode(sp) : null}
-        <span>{bodyNode}</span>
+        <span dir="auto">{bodyNode}</span>
       </>
     );
   }
@@ -288,7 +289,9 @@ function renderHighlightedLine(
   tagged.sort((a, b) => a.start - b.start || a.end - b.end);
 
   const parts: React.ReactNode[] = [];
+  const bodyParts: React.ReactNode[] = [];
   let cursor = 0;
+  let splitPrefix = false;
   if (tsMatch) {
     const [, ts, sp] = tsMatch;
     if (tagged.length > 0 && tagged[0].start >= prefixLen) {
@@ -301,22 +304,31 @@ function renderHighlightedLine(
         parts.push(renderSpNode(sp, "p-sp"));
       }
       cursor = prefixLen;
+      splitPrefix = true;
     }
   }
+  const targetArr = splitPrefix ? bodyParts : parts;
   badgeRanges.forEach(([bs, be], bi) => {
     if (bs < cursor) return;
     if (bs > cursor) {
-      parts.push(renderHighlightedSlice(line, cursor, bs, tagged, isActiveRow, `pre-${bi}`));
+      targetArr.push(renderHighlightedSlice(line, cursor, bs, tagged, isActiveRow, `pre-${bi}`));
     }
-    parts.push(
-      <span key={`trh-${bi}`} className="log-tr-suffix">
+    targetArr.push(
+      <span key={`trh-${bi}`} dir="auto" className="log-tr-suffix">
         {renderHighlightedSlice(line, bs, be, tagged, isActiveRow, `in-${bi}`)}
       </span>
     );
     cursor = be;
   });
   if (cursor < line.length) {
-    parts.push(renderHighlightedSlice(line, cursor, line.length, tagged, isActiveRow, "tail"));
+    targetArr.push(renderHighlightedSlice(line, cursor, line.length, tagged, isActiveRow, "tail"));
+  }
+  if (splitPrefix) {
+    parts.push(
+      <span key="p-body" dir="auto">
+        {bodyParts}
+      </span>
+    );
   }
   return parts;
 }
@@ -332,6 +344,7 @@ export const VirtualLog = React.memo(function VirtualLog({
   dualLogTranslations = true,
   targetLang = "en",
   translationView = "per_turn",
+  fontSizePx = 14,
   onTranslationViewChange,
   loggingEnabled,
   keywordWatchEnabled,
@@ -552,8 +565,8 @@ export const VirtualLog = React.memo(function VirtualLog({
   const kwSig = useMemo(() => (compiledKw ? fnv1a32(compiledKw.key) : "0"), [compiledKw]);
   const trModeSig =
     translateEnabled && !isSearchingNow
-      ? `1:${(targetLang || "en").toLowerCase()}:${translationView}`
-      : "0";
+      ? `1:${(targetLang || "en").toLowerCase()}:${translationView}:${fontSizePx}`
+      : `0:${fontSizePx}`;
   const targetLangCode = (targetLang || "en").toUpperCase();
   const targetLangLabel = useMemo(() => {
     const code = (targetLang || "en").toLowerCase();
@@ -599,7 +612,7 @@ export const VirtualLog = React.memo(function VirtualLog({
     ) {
       trPaneRef.current.scrollTop = trPaneRef.current.scrollHeight;
     }
-  }, [trFollowBottom, translateEnabled, translationView, visibleTranslatedRows]);
+  }, [fontSizePx, trFollowBottom, translateEnabled, translationView, visibleTranslatedRows]);
 
   const fetchWindow = useCallback(
     async (focusEntryIndex?: number) => {
@@ -836,21 +849,22 @@ export const VirtualLog = React.memo(function VirtualLog({
         const sp = splitTranscriptTranslation(it.line, targetLang);
         if (translationView === "per_turn" && sp.hasTranslation) {
           estH =
-            estimateRowHeight(sp.nativeLine.length, viewportWidth) +
-            estimateRowHeight(sp.translatedBody.length, viewportWidth);
+            estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx) +
+            estimateRowHeight(sp.translatedBody.length, viewportWidth, fontSizePx);
         } else if (translationView === "translation_only") {
-          estH = estimateRowHeight(sp.translatedLine.length, viewportWidth);
+          estH = estimateRowHeight(sp.translatedLine.length, viewportWidth, fontSizePx);
         } else {
-          estH = estimateRowHeight(sp.nativeLine.length, viewportWidth);
+          estH = estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx);
         }
       } else {
-        estH = estimateRowHeight(it.line.length, viewportWidth);
+        estH = estimateRowHeight(it.line.length, viewportWidth, fontSizePx);
       }
       const h = cache.get(rowMeasureKey(it, kwSig, trModeSig)) ?? estH;
       arr[i + 1] = arr[i] + h;
     }
     return { offsets: arr, totalHeight: arr[n] || 0 };
   }, [
+    fontSizePx,
     items,
     kwSig,
     measureTick,
@@ -1105,7 +1119,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           prev !== undefined
             ? prev
             : item
-              ? estimateRowHeight(item.line.length, viewportWidth)
+              ? estimateRowHeight(item.line.length, viewportWidth, fontSizePx)
               : h;
         if (prev === undefined || Math.abs(prev - h) > 0.5) {
           cache.set(key, h);
@@ -1150,7 +1164,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       }
       setMeasureTick((t) => t + 1);
     }
-  }, [firstVis, slice, viewportWidth]);
+  }, [firstVis, fontSizePx, slice, viewportWidth]);
 
   const historicalSpeakers = useMemo(() => {
     const activeNames = new Set<string>();
@@ -1192,7 +1206,11 @@ export const VirtualLog = React.memo(function VirtualLog({
   }, [loggingEnabled, pendingLine, query, speakerFilter]);
 
   return (
-    <section className="panel panel-log" aria-label="Transcript and live log">
+    <section
+      className="panel panel-log"
+      aria-label="Transcript and live log"
+      style={{ "--transcript-fs": `${fontSizePx}px` } as React.CSSProperties}
+    >
       <div className="log-mobile-head">
         <button
           className={loggingEnabled ? "btn btn-primary" : "btn"}
@@ -1669,7 +1687,7 @@ export const VirtualLog = React.memo(function VirtualLog({
                     {showPerTurnTr && split ? (
                       <div className="log-per-turn-tr">
                         <span className="log-per-turn-badge">{targetLangCode}</span>
-                        <span>{split.translatedBody}</span>
+                        <span dir="auto">{split.translatedBody}</span>
                       </div>
                     ) : null}
                     {kwHit.terms.length > 0 ? (
