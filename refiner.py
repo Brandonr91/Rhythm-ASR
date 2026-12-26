@@ -85,14 +85,17 @@ class TranscriptRefiner:
         precision: str = "fp32",
         source_language: str = "en",
         dual_subtitles_enabled: bool = False,
+        translation_mode: str = "bilingual",
         target_language: str = "en",
+        target_language_secondary: str = "es",
         dual_translator: str = "auto",
         dual_context_lines: int = 2,
         refine_timeout_s: float = 6.0,
         min_word_retention: float = 0.40,
         on_refined: Callable[[int, str], None] | None = None,
-        on_translated: Callable[[int, str, str], None] | None = None,
+        on_translated: Callable[..., None] | None = None,
         llm_translate_fn: Callable[..., str] | None = None,
+        llm_bilingual_fn: Callable[..., tuple[str, str]] | None = None,
     ) -> None:
         self.tdt_dir = Path(model_dir)
         self.tdt_v2_dir = TDT_V2_REFINER_DIR
@@ -104,7 +107,10 @@ class TranscriptRefiner:
         self.requested_precision = precision
         self.source_language = (source_language or "en").strip().lower()
         self.dual_subtitles_enabled = bool(dual_subtitles_enabled)
+        tm_clean = (translation_mode or "bilingual").strip().lower()
+        self.translation_mode = tm_clean if tm_clean in ("single", "bilingual") else "bilingual"
         self.target_language = (target_language or "en").strip().lower()
+        self.target_language_secondary = (target_language_secondary or "es").strip().lower()
         self.dual_translator = (dual_translator or "auto").strip().lower()
         self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
         self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
@@ -112,6 +118,7 @@ class TranscriptRefiner:
         self.on_refined = on_refined
         self.on_translated = on_translated
         self.llm_translate_fn = llm_translate_fn
+        self.llm_bilingual_fn = llm_bilingual_fn
         self._model: object | None = None
         self.active_provider = ""
         self.active_model = ""
@@ -126,18 +133,24 @@ class TranscriptRefiner:
         self._infer_lock = threading.Lock()
         self._gen: int = 0
         self._turn_epoch: int = 0
+        self._tr_cfg_gen: int = 0
         self._epoch_cancel_evt = threading.Event()
         self._tr_cancel_evt = threading.Event()
         self._prewarm_pending: bool = False
         self._tr_context: deque[str] = deque(maxlen=4)
         self._translated_src_norm: OrderedDict[int, str] = OrderedDict()
-        self._llm_fn_sig_cache: tuple[object, int] | None = None
+        self._llm_fn_sig_cache: tuple[object, int, bool] | None = None
+        self._llm_bi_sig_cache: tuple[object, int] | None = None
         self.on_telemetry: Callable[[str, dict], None] | None = None
         self.debug_attribution_trace: bool = False
 
     def current_epoch(self) -> int:
         with self._lock:
             return self._turn_epoch
+
+    def current_tr_gen(self) -> int:
+        with self._lock:
+            return self._tr_cfg_gen
 
     def bump_epoch(self) -> int:
         """Invalidate pending/in-flight turn callbacks across clear_transcript() or stop()."""
@@ -185,7 +198,9 @@ class TranscriptRefiner:
         precision: str | None = None,
         source_language: str | None = None,
         dual_subtitles_enabled: bool | None = None,
+        translation_mode: str | None = None,
         target_language: str | None = None,
+        target_language_secondary: str | None = None,
         dual_translator: str | None = None,
         dual_context_lines: int | None = None,
         refine_timeout_s: float | None = None,
@@ -202,35 +217,48 @@ class TranscriptRefiner:
             self.requested_precision = precision
             changed = True
         tr_reset_needed = False
-        if source_language is not None:
-            new_src = source_language.strip().lower() or "en"
-            if new_src != self.source_language:
-                tr_reset_needed = True
-            self.source_language = new_src
         dual_disabled_now = False
         dual_enabled_now = False
-        if dual_subtitles_enabled is not None:
-            new_dual = bool(dual_subtitles_enabled)
-            if self.dual_subtitles_enabled and not new_dual:
-                dual_disabled_now = True
-            elif not self.dual_subtitles_enabled and new_dual:
-                dual_enabled_now = True
-            self.dual_subtitles_enabled = new_dual
-        if target_language is not None:
-            new_tgt = target_language.strip().lower() or "en"
-            if new_tgt != self.target_language:
-                tr_reset_needed = True
-            self.target_language = new_tgt
-        if dual_translator is not None:
-            new_mode = dual_translator.strip().lower() or "auto"
-            if new_mode != self.dual_translator:
-                tr_reset_needed = True
-            self.dual_translator = new_mode
-        if dual_context_lines is not None:
-            with self._lock:
+        with self._lock:
+            if source_language is not None:
+                new_src = source_language.strip().lower() or "en"
+                if new_src != self.source_language:
+                    tr_reset_needed = True
+                self.source_language = new_src
+            if dual_subtitles_enabled is not None:
+                new_dual = bool(dual_subtitles_enabled)
+                if self.dual_subtitles_enabled and not new_dual:
+                    dual_disabled_now = True
+                elif not self.dual_subtitles_enabled and new_dual:
+                    dual_enabled_now = True
+                self.dual_subtitles_enabled = new_dual
+            if translation_mode is not None:
+                new_tm = translation_mode.strip().lower()
+                new_tm = new_tm if new_tm in ("single", "bilingual") else "bilingual"
+                if new_tm != self.translation_mode:
+                    tr_reset_needed = True
+                self.translation_mode = new_tm
+            if target_language is not None:
+                new_tgt = target_language.strip().lower() or "en"
+                if new_tgt != self.target_language:
+                    tr_reset_needed = True
+                self.target_language = new_tgt
+            if target_language_secondary is not None:
+                new_tgt2 = target_language_secondary.strip().lower() or "es"
+                if new_tgt2 != self.target_language_secondary:
+                    tr_reset_needed = True
+                self.target_language_secondary = new_tgt2
+            if dual_translator is not None:
+                new_mode = dual_translator.strip().lower() or "auto"
+                if new_mode != self.dual_translator:
+                    tr_reset_needed = True
+                self.dual_translator = new_mode
+            if dual_context_lines is not None:
                 self.dual_context_lines = max(0, min(4, int(dual_context_lines)))
                 if self.dual_context_lines == 0:
                     self._tr_context.clear()
+            if dual_disabled_now or dual_enabled_now or tr_reset_needed:
+                self._tr_cfg_gen += 1
         if refine_timeout_s is not None:
             self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
         if min_word_retention is not None:
@@ -992,6 +1020,14 @@ class TranscriptRefiner:
         mode = (self.dual_translator or "auto").strip().lower()
         if mode not in ("auto", "canary_ast"):
             return False
+        if (
+            mode == "auto"
+            and self.translation_mode == "bilingual"
+            and self.llm_bilingual_fn is not None
+        ):
+            # In auto bilingual 2-target mode, route to 1-shot bilingual LLM so ANY incoming
+            # language (even a 3rd language) cleanly emits both Language 1 and Language 2.
+            return False
         if self.active_model != "canary-1b" or self._model is None or pcm_16k.size < 16000:
             return False
         src = (self.source_language or "en").strip().lower()
@@ -1059,9 +1095,28 @@ class TranscriptRefiner:
             return ast_out, tgt
         return "", ""
 
-    def _resolve_llm_fn_call_mode(self, fn: Callable[..., str]) -> int:
-        """Cache inspect.signature dispatch mode (2=context_lines, 1=4-arg cancel_evt, 0=3-arg)."""
+    def _resolve_llm_fn_call_mode(self, fn: Callable[..., str]) -> tuple[int, bool]:
+        """Cache inspect.signature dispatch mode ((2=context_lines, 1=4-arg cancel_evt, 0=3-arg), has_allow_same)."""
         cached = self._llm_fn_sig_cache
+        if cached is not None and cached[0] is fn:
+            return cached[1], cached[2]
+        mode = 0
+        has_allow_same = False
+        try:
+            params = inspect.signature(fn).parameters
+            has_allow_same = "allow_same_language" in params
+            if "context_lines" in params:
+                mode = 2
+            elif len(params) >= 4:
+                mode = 1
+        except (ValueError, TypeError):
+            mode = 0
+            has_allow_same = False
+        self._llm_fn_sig_cache = (fn, mode, has_allow_same)
+        return mode, has_allow_same
+
+    def _resolve_llm_bi_call_mode(self, fn: Callable[..., tuple[str, str]]) -> int:
+        cached = self._llm_bi_sig_cache
         if cached is not None and cached[0] is fn:
             return cached[1]
         mode = 0
@@ -1073,7 +1128,7 @@ class TranscriptRefiner:
                 mode = 1
         except (ValueError, TypeError):
             mode = 0
-        self._llm_fn_sig_cache = (fn, mode)
+        self._llm_bi_sig_cache = (fn, mode)
         return mode
 
     def _invoke_llm_translate(
@@ -1082,27 +1137,77 @@ class TranscriptRefiner:
         src: str,
         tgt: str,
         cancel_evt: threading.Event | None = None,
+        *,
+        allow_same_as_source: bool = False,
     ) -> str:
         fn = self.llm_translate_fn
         if fn is None or not text.strip():
             return ""
         ctx_lines = self._snapshot_tr_context(exclude_text=text)
-        call_mode = self._resolve_llm_fn_call_mode(fn)
+        call_mode, has_allow_same = self._resolve_llm_fn_call_mode(fn)
+        kw: dict[str, Any] = {}
+        if call_mode == 2:
+            kw["context_lines"] = ctx_lines
+        if has_allow_same:
+            kw["allow_same_language"] = allow_same_as_source
         try:
-            if call_mode == 2:
-                out = fn(text, src, tgt, cancel_evt, context_lines=ctx_lines)  # type: ignore[call-arg]
-            elif call_mode == 1:
-                out = fn(text, src, tgt, cancel_evt)  # type: ignore[call-arg]
+            if call_mode >= 1:
+                out = fn(text, src, tgt, cancel_evt, **kw)  # type: ignore[call-arg]
             else:
-                out = fn(text, src, tgt)
+                out = fn(text, src, tgt, **kw)  # type: ignore[call-arg]
         except TypeError:
-            self._llm_fn_sig_cache = (fn, 0)
+            self._llm_fn_sig_cache = (fn, 0, False)
             out = fn(text, src, tgt)
-        cleaned = sanitize_subtitle_translation(out or "", source_text=text, target_lang=tgt)
+        cleaned = sanitize_subtitle_translation(
+            out or "",
+            source_text=text,
+            target_lang=tgt,
+            allow_same_as_source=allow_same_as_source,
+        )
         if cleaned:
             self._record_tr_context(text)
             return cleaned
         return ""
+
+    def _invoke_llm_bilingual(
+        self,
+        text: str,
+        tgt1: str,
+        tgt2: str,
+        cancel_evt: threading.Event | None = None,
+    ) -> tuple[str, str]:
+        fn = self.llm_bilingual_fn
+        if fn is None or not text.strip():
+            return "", ""
+        ctx_lines = self._snapshot_tr_context(exclude_text=text)
+        call_mode = self._resolve_llm_bi_call_mode(fn)
+        try:
+            if call_mode == 2:
+                raw_pair = fn(text, tgt1, tgt2, cancel_evt, context_lines=ctx_lines)  # type: ignore[call-arg]
+            elif call_mode == 1:
+                raw_pair = fn(text, tgt1, tgt2, cancel_evt)  # type: ignore[call-arg]
+            else:
+                raw_pair = fn(text, tgt1, tgt2)
+        except TypeError:
+            self._llm_bi_sig_cache = (fn, 0)
+            raw_pair = fn(text, tgt1, tgt2)
+        if not isinstance(raw_pair, (tuple, list)) or len(raw_pair) < 2:
+            return "", ""
+        l1 = sanitize_subtitle_translation(
+            str(raw_pair[0] or ""),
+            source_text=text,
+            target_lang=tgt1,
+            allow_same_as_source=True,
+        )
+        l2 = sanitize_subtitle_translation(
+            str(raw_pair[1] or ""),
+            source_text=text,
+            target_lang=tgt2,
+            allow_same_as_source=True,
+        )
+        if l1 or l2:
+            self._record_tr_context(text)
+        return l1, l2
 
     def translate_turn(
         self,
@@ -1233,14 +1338,35 @@ class TranscriptRefiner:
         else:
             cb(entry_idx, polished)
 
-    def _emit_translated(self, entry_idx: int, translated: str, lang_code: str, job_epoch: int) -> None:
+    def _emit_translated(
+        self,
+        entry_idx: int,
+        translated: str,
+        lang_code: str,
+        job_epoch: int,
+        *,
+        primary_text: str = "",
+        primary_lang: str = "",
+        tr_mode: str = "",
+    ) -> None:
         cb = self.on_translated
         if cb is None:
             return
-        if self._accepts_extra_arg(cb, 4):
-            cb(entry_idx, translated, lang_code, job_epoch)  # type: ignore[call-arg]
+        if self._accepts_extra_arg(cb, 7):
+            eff_mode = (tr_mode or self.translation_mode or "bilingual").strip().lower()
+            cb(
+                entry_idx,
+                primary_text,
+                primary_lang,
+                translated,
+                lang_code,
+                eff_mode,
+                job_epoch,
+            )  # type: ignore[call-arg]
+        elif self._accepts_extra_arg(cb, 4):
+            cb(entry_idx, translated or primary_text, lang_code or primary_lang, job_epoch)  # type: ignore[call-arg]
         else:
-            cb(entry_idx, translated, lang_code)
+            cb(entry_idx, translated or primary_text, lang_code or primary_lang)
 
     def prewarm_async(self) -> bool:
         """Queue an asynchronous background load/warmup on the refiner thread so sentence #1 is instant."""
@@ -1310,14 +1436,7 @@ class TranscriptRefiner:
         cancel_evt: threading.Event,
     ) -> bool:
         clean = (text or "").strip()
-        if not clean or self.llm_translate_fn is None or cancel_evt.is_set():
-            return False
-        mode = (self.dual_translator or "auto").strip().lower()
-        if mode not in ("auto", "local_llm"):
-            return False
-        src = (self.source_language or "en").strip().lower()
-        tgt = (self.target_language or "en").strip().lower()
-        if src != "auto" and src == tgt:
+        if not clean or cancel_evt.is_set():
             return False
         with self._lock:
             if (
@@ -1326,12 +1445,38 @@ class TranscriptRefiner:
                 or int(job_epoch) != self._turn_epoch
             ):
                 return False
+            tr_mode = (self.translation_mode or "bilingual").strip().lower()
+            use_bilingual = tr_mode == "bilingual" and self.llm_bilingual_fn is not None
+            if not use_bilingual and self.llm_translate_fn is None:
+                return False
+            mode = (self.dual_translator or "auto").strip().lower()
+            if mode not in ("auto", "local_llm"):
+                return False
+            src = (self.source_language or "en").strip().lower()
+            tgt1 = (self.target_language or "en").strip().lower()
+            tgt2 = (self.target_language_secondary or "es").strip().lower()
+            if not use_bilingual and tr_mode != "single":
+                if src != "auto" and src == tgt1:
+                    return False
+            eff_src = "auto" if (use_bilingual or tr_mode == "single") else src
             if not self._mark_translated_source_locked(int(entry_index), clean):
                 return False
             tr_ce = self._tr_cancel_evt
+            tr_gen = self._tr_cfg_gen
         if not self._ensure_tr_worker():
             return False
-        payload = (int(entry_index), clean, src, tgt, int(job_epoch), tr_ce)
+        payload = (
+            int(entry_index),
+            clean,
+            eff_src,
+            tgt1,
+            tgt2,
+            tr_mode,
+            bool(use_bilingual),
+            int(job_epoch),
+            int(tr_gen),
+            tr_ce,
+        )
         try:
             self._tr_q.put_nowait(payload)
             return True
@@ -1365,7 +1510,11 @@ class TranscriptRefiner:
         mode = (self.dual_translator or "auto").strip().lower()
         if mode == "canary_ast":
             return False
-        if mode == "auto" and self.requested_model == "canary-1b":
+        if (
+            mode == "auto"
+            and self.requested_model == "canary-1b"
+            and not (self.translation_mode == "bilingual" and self.llm_bilingual_fn is not None)
+        ):
             src = (self.source_language or "en").strip().lower()
             tgt = (self.target_language or "en").strip().lower()
             if self._canary_supports_ast_pair(src, tgt, hint_text=pass1_text):
@@ -1383,12 +1532,24 @@ class TranscriptRefiner:
                 if my_stop.is_set():
                     break
                 continue
-            entry_idx, src_text, src_lang, tgt_lang, job_epoch, cancel_evt = item
+            (
+                entry_idx,
+                src_text,
+                src_lang,
+                tgt_lang,
+                tgt_lang_2,
+                tr_mode,
+                use_bilingual,
+                job_epoch,
+                tr_gen,
+                cancel_evt,
+            ) = item
             if (
                 my_stop.is_set()
                 or cancel_evt.is_set()
                 or not self.dual_subtitles_enabled
                 or job_epoch != self.current_epoch()
+                or tr_gen != self.current_tr_gen()
             ):
                 if self.debug_attribution_trace and self.on_telemetry is not None:
                     try:
@@ -1398,7 +1559,7 @@ class TranscriptRefiner:
                                 "entry_idx": int(entry_idx),
                                 "epoch": int(job_epoch),
                                 "stage": "dropped_stale_epoch",
-                                "mode": "local_llm",
+                                "mode": tr_mode,
                                 "src_lang": src_lang,
                                 "tgt_lang": tgt_lang,
                             },
@@ -1408,19 +1569,49 @@ class TranscriptRefiner:
                 continue
             try:
                 t_tr0 = time.perf_counter()
-                translated = self._invoke_llm_translate(
-                    src_text,
-                    src_lang,
-                    tgt_lang,
-                    cancel_evt=cancel_evt,
-                )
+                pri_txt = ""
+                pri_lg = ""
+                sec_txt = ""
+                sec_lg = ""
+                emit_mode = tr_mode
+                if use_bilingual:
+                    l1, l2 = self._invoke_llm_bilingual(
+                        src_text,
+                        tgt_lang,
+                        tgt_lang_2,
+                        cancel_evt=cancel_evt,
+                    )
+                    pri_txt, pri_lg = l1, tgt_lang
+                    if tgt_lang == tgt_lang_2:
+                        emit_mode = "single"
+                    else:
+                        sec_txt, sec_lg = l2, tgt_lang_2
+                elif tr_mode == "single":
+                    pri_txt = self._invoke_llm_translate(
+                        src_text,
+                        src_lang,
+                        tgt_lang,
+                        cancel_evt=cancel_evt,
+                        allow_same_as_source=True,
+                    )
+                    pri_lg = tgt_lang
+                else:
+                    sec_txt = self._invoke_llm_translate(
+                        src_text,
+                        src_lang,
+                        tgt_lang,
+                        cancel_evt=cancel_evt,
+                    )
+                    sec_lg = tgt_lang
                 tr_ms = (time.perf_counter() - t_tr0) * 1000.0
+                has_output = bool(pri_txt or sec_txt)
                 if (
-                    translated
+                    has_output
                     and not my_stop.is_set()
                     and not cancel_evt.is_set()
                     and self.dual_subtitles_enabled
                     and job_epoch == self.current_epoch()
+                    and tr_gen == self.current_tr_gen()
                     and self.on_translated is not None
                 ):
                     if self.debug_attribution_trace and self.on_telemetry is not None:
@@ -1431,18 +1622,28 @@ class TranscriptRefiner:
                                     "entry_idx": int(entry_idx),
                                     "epoch": int(job_epoch),
                                     "stage": "local_llm",
-                                    "mode": "local_llm",
+                                    "mode": emit_mode,
                                     "src_lang": src_lang,
                                     "tgt_lang": tgt_lang,
+                                    "tgt_lang_2": sec_lg,
                                     "latency_ms": round(tr_ms, 1),
                                     "source_text": src_text,
-                                    "translated_text": translated,
+                                    "primary_text": pri_txt,
+                                    "translated_text": sec_txt or pri_txt,
                                 },
                             )
                         except Exception:
                             pass
-                    self._emit_translated(entry_idx, translated, tgt_lang, job_epoch)
-                elif translated and self.debug_attribution_trace and self.on_telemetry is not None:
+                    self._emit_translated(
+                        entry_idx,
+                        sec_txt,
+                        sec_lg,
+                        job_epoch,
+                        primary_text=pri_txt,
+                        primary_lang=pri_lg,
+                        tr_mode=emit_mode,
+                    )
+                elif has_output and self.debug_attribution_trace and self.on_telemetry is not None:
                     try:
                         self.on_telemetry(
                             "translation_trace",
@@ -1450,7 +1651,7 @@ class TranscriptRefiner:
                                 "entry_idx": int(entry_idx),
                                 "epoch": int(job_epoch),
                                 "stage": "dropped_stale_epoch",
-                                "mode": "local_llm",
+                                "mode": emit_mode,
                                 "src_lang": src_lang,
                                 "tgt_lang": tgt_lang,
                                 "latency_ms": round(tr_ms, 1),
@@ -1461,7 +1662,7 @@ class TranscriptRefiner:
             except InterruptedError:
                 pass
             except Exception as tr_exc:
-                logger.warning("LLM dual-subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
+                logger.warning("LLM subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -1629,7 +1830,18 @@ class TranscriptRefiner:
                                     )
                                 except Exception:
                                     pass
-                            self._emit_translated(entry_idx, precomputed_ast, precomputed_tgt, job_epoch)
+                            if self.translation_mode == "single":
+                                self._emit_translated(
+                                    entry_idx,
+                                    "",
+                                    "",
+                                    job_epoch,
+                                    primary_text=precomputed_ast,
+                                    primary_lang=precomputed_tgt,
+                                    tr_mode="single",
+                                )
+                            else:
+                                self._emit_translated(entry_idx, precomputed_ast, precomputed_tgt, job_epoch)
                             handled_ast = True
                     elif not handled_ast and mode in ("auto", "canary_ast") and self._can_try_canary_ast(
                         pcm_16k, hint_text=tr_source_text
@@ -1673,7 +1885,18 @@ class TranscriptRefiner:
                                         )
                                     except Exception:
                                         pass
-                                self._emit_translated(entry_idx, ast_out, tgt_code, job_epoch)
+                                if self.translation_mode == "single":
+                                    self._emit_translated(
+                                        entry_idx,
+                                        "",
+                                        "",
+                                        job_epoch,
+                                        primary_text=ast_out,
+                                        primary_lang=tgt_code,
+                                        tr_mode="single",
+                                    )
+                                else:
+                                    self._emit_translated(entry_idx, ast_out, tgt_code, job_epoch)
                                 handled_ast = True
                         except Exception as tr_exc:
                             logger.debug(

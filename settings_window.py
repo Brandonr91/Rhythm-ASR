@@ -1969,9 +1969,21 @@ class SettingsWindow(QWidget):
 
         self.dual_sub_switch = self._new_switch(self._on_captions_changed)
         mod_card.add_row(
-            "Dual-Language Subtitles",
+            "Live Translation Subtitles",
             self.dual_sub_switch,
-            subtitle="Show warm-gold translated line beneath spoken text",
+            subtitle="Translates all incoming speech into 1 (Single) or 2 (Bilingual) chosen languages",
+        )
+
+        self.tr_mode_combo = QComboBox()
+        self.tr_mode_combo.addItem("Single (1 Target Language)", "single")
+        self.tr_mode_combo.addItem("Bilingual (2 Target Languages: L1 + L2)", "bilingual")
+        self._compact_combo(self.tr_mode_combo, 240)
+        self.tr_mode_combo.setMinimumWidth(190)
+        self.tr_mode_combo.currentIndexChanged.connect(self._on_captions_changed)
+        mod_card.add_row(
+            "Translation Mode",
+            self.tr_mode_combo,
+            subtitle="Single replaces captions with L1; Bilingual shows L1 + warm-gold L2",
         )
 
         self.tgt_lang_combo = QComboBox()
@@ -1980,7 +1992,19 @@ class SettingsWindow(QWidget):
         self._compact_combo(self.tgt_lang_combo, 200)
         self.tgt_lang_combo.setMinimumWidth(165)
         self.tgt_lang_combo.currentIndexChanged.connect(self._on_captions_changed)
-        mod_card.add_row("Subtitle Target Language", self.tgt_lang_combo)
+        mod_card.add_row("Primary Target Language (L1)", self.tgt_lang_combo)
+
+        self.tgt_lang2_combo = QComboBox()
+        for code, name in SUBTITLE_LANGUAGES:
+            self.tgt_lang2_combo.addItem(f"{name} ({code})", code)
+        self._compact_combo(self.tgt_lang2_combo, 200)
+        self.tgt_lang2_combo.setMinimumWidth(165)
+        self.tgt_lang2_combo.currentIndexChanged.connect(self._on_captions_changed)
+        mod_card.add_row(
+            "Secondary Target Language (L2)",
+            self.tgt_lang2_combo,
+            subtitle="Warm-gold second subtitle line in Bilingual mode",
+        )
 
         self.dual_trans_combo = QComboBox()
         self.dual_trans_combo.addItem("Auto (Canary AST / Local LLM)", "auto")
@@ -3422,9 +3446,15 @@ class SettingsWindow(QWidget):
         if idx_sl >= 0:
             self.src_lang_combo.setCurrentIndex(idx_sl)
         self.dual_sub_switch.set_checked_instant(bool(cfg.dual_subtitles_enabled))
+        idx_tm = self.tr_mode_combo.findData(cfg.translation_mode)
+        if idx_tm >= 0:
+            self.tr_mode_combo.setCurrentIndex(idx_tm)
         idx_tl = self.tgt_lang_combo.findData(cfg.target_language)
         if idx_tl >= 0:
             self.tgt_lang_combo.setCurrentIndex(idx_tl)
+        idx_tl2 = self.tgt_lang2_combo.findData(cfg.target_language_secondary)
+        if idx_tl2 >= 0:
+            self.tgt_lang2_combo.setCurrentIndex(idx_tl2)
         idx_dt = self.dual_trans_combo.findData(cfg.dual_translator)
         if idx_dt >= 0:
             self.dual_trans_combo.setCurrentIndex(idx_dt)
@@ -3433,7 +3463,9 @@ class SettingsWindow(QWidget):
         self.dual_context_spin.setValue(int(cfg.dual_context_lines))
         self.dual_vocab_hints_switch.set_checked_instant(bool(cfg.dual_vocab_hints_enabled))
         dual_on = bool(cfg.dual_subtitles_enabled)
+        self.tr_mode_combo.setEnabled(dual_on)
         self.tgt_lang_combo.setEnabled(dual_on)
+        self.tgt_lang2_combo.setEnabled(dual_on and cfg.translation_mode != "single")
         self.dual_trans_combo.setEnabled(dual_on)
         self.dual_log_switch.setEnabled(dual_on)
         self.dual_flush_gap_spin.setEnabled(dual_on)
@@ -3715,13 +3747,17 @@ class SettingsWindow(QWidget):
         )
         cfg.source_language = str(self.src_lang_combo.currentData() or "en")
         cfg.dual_subtitles_enabled = self.dual_sub_switch.isChecked()
+        cfg.translation_mode = str(self.tr_mode_combo.currentData() or "bilingual")
         cfg.target_language = str(self.tgt_lang_combo.currentData() or "en")
+        cfg.target_language_secondary = str(self.tgt_lang2_combo.currentData() or "es")
         cfg.dual_translator = str(self.dual_trans_combo.currentData() or "auto")
         cfg.dual_log_translations = self.dual_log_switch.isChecked()
         cfg.dual_flush_gap_s = round(float(self.dual_flush_gap_spin.value()), 2)
         cfg.dual_context_lines = int(self.dual_context_spin.value())
         cfg.dual_vocab_hints_enabled = self.dual_vocab_hints_switch.isChecked()
+        self.tr_mode_combo.setEnabled(cfg.dual_subtitles_enabled)
         self.tgt_lang_combo.setEnabled(cfg.dual_subtitles_enabled)
+        self.tgt_lang2_combo.setEnabled(cfg.dual_subtitles_enabled and cfg.translation_mode != "single")
         self.dual_trans_combo.setEnabled(cfg.dual_subtitles_enabled)
         self.dual_log_switch.setEnabled(cfg.dual_subtitles_enabled)
         self.dual_flush_gap_spin.setEnabled(cfg.dual_subtitles_enabled)

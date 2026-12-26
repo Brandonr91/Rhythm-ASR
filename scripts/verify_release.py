@@ -565,6 +565,7 @@ def stage_4_unit_regressions() -> None:
     _test_catch_me_up_v2_1()
     _test_keyword_watch_v2_1()
     _test_dual_subtitles_v2_1()
+    _test_single_bilingual_translation_modes_v2_3()
     _test_ml_opt_batch1_embeddings()
     _test_ml_opt_batch2_diarization()
     _test_ml_opt_batch3_translator()
@@ -2272,6 +2273,261 @@ def _test_dual_subtitles_v2_1() -> None:
         )
         loaded = gui_config.load_config(cfg_p)
         assert loaded.source_language == "en" and loaded.target_language == "en" and loaded.dual_translator == "auto"
+
+
+def _test_single_bilingual_translation_modes_v2_3() -> None:
+    """Issue #25: Single vs Bilingual live translation modes translating all incoming languages."""
+    import tempfile
+    import threading
+    import unittest.mock
+    import gui_config
+    import text_format
+    import transcript_analyzer as ta
+    import web_bridge
+
+    # 1. Config normalization + strict web_bridge patch validation
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "cfg_mode_test.json"
+        cfg_p.write_text(
+            json.dumps({"translation_mode": "INVALID_MODE", "target_language_secondary": "auto"}),
+            encoding="utf-8",
+        )
+        loaded = gui_config.load_config(cfg_p)
+        assert loaded.translation_mode == "bilingual" and loaded.target_language_secondary == "es"
+        cfg_p.write_text(
+            json.dumps({"translation_mode": "SINGLE", "target_language_secondary": "JA"}),
+            encoding="utf-8",
+        )
+        loaded2 = gui_config.load_config(cfg_p)
+        assert loaded2.translation_mode == "single" and loaded2.target_language_secondary == "ja"
+
+    clean_ok, errs_ok = web_bridge.sanitize_config_patch(
+        {"translation_mode": "single", "target_language_secondary": "ja"}
+    )
+    assert not errs_ok and clean_ok == {"translation_mode": "single", "target_language_secondary": "ja"}
+    _, errs_bad = web_bridge.sanitize_config_patch({"translation_mode": "triple"})
+    assert errs_bad, "Invalid translation_mode must fail closed"
+    _, errs_bad2 = web_bridge.sanitize_config_patch({"target_language_secondary": "auto"})
+    assert errs_bad2, "Invalid target_language_secondary ('auto') must fail closed"
+
+    # 2. translate_utterance_bilingual_llm 1-shot <L1>/<L2> parsing + 3rd-language + fallback + same-target
+    with unittest.mock.patch.object(
+        ta,
+        "_stream_chat_request",
+        return_value="<L1>Hello everyone.</L1>\n<L2>Hola a todos.</L2>",
+    ) as mock_bi:
+        l1, l2 = ta.translate_utterance_bilingual_llm(
+            "Bonjour tout le monde.",
+            target_lang_1="en",
+            target_lang_2="es",
+            model="qwen3.5:9b",
+        )
+        assert (l1, l2) == ("Hello everyone.", "Hola a todos.")
+        assert mock_bi.call_count == 1, "Bilingual translation must use 1 LLM call when tags are valid"
+
+    # Same-as-source preserved in L1 (English spoken -> EN + ES bilingual)
+    with unittest.mock.patch.object(
+        ta,
+        "_stream_chat_request",
+        return_value="<L1>Hello everyone.</L1>\n<L2>Hola a todos.</L2>",
+    ):
+        l1_en, l2_es = ta.translate_utterance_bilingual_llm(
+            "Hello everyone.",
+            target_lang_1="en",
+            target_lang_2="es",
+            model="qwen3.5:9b",
+        )
+        assert (l1_en, l2_es) == ("Hello everyone.", "Hola a todos.")
+
+    # Malformed tag (only <L1> present) triggers targeted fallback for L2 only
+    fallback_seq = iter(["<L1>Hello everyone.</L1>", "Hola a todos."])
+    with unittest.mock.patch.object(ta, "_stream_chat_request", side_effect=lambda **kw: next(fallback_seq)):
+        l1_fb, l2_fb = ta.translate_utterance_bilingual_llm(
+            "Bonjour tout le monde.",
+            target_lang_1="en",
+            target_lang_2="es",
+            model="qwen3.5:9b",
+        )
+        assert (l1_fb, l2_fb) == ("Hello everyone.", "Hola a todos.")
+
+    # Identical L1 == L2 uses a single LLM call and leaves L2 empty
+    with unittest.mock.patch.object(ta, "_stream_chat_request", return_value="Hello everyone.") as mock_same:
+        l1_eq, l2_eq = ta.translate_utterance_bilingual_llm(
+            "Bonjour tout le monde.",
+            target_lang_1="en",
+            target_lang_2="en",
+            model="qwen3.5:9b",
+        )
+        assert (l1_eq, l2_eq) == ("Hello everyone.", "") and mock_same.call_count == 1
+
+    # Prompt-injection guard strips <L1>/<L2> tags and preserves normal 2-letter words like "No - I disagree"
+    assert ta.sanitize_subtitle_translation("<L1>Hello</L1>", source_text="Hola", target_lang="en") == "Hello"
+    p_l1, p_l2 = ta._parse_bilingual_tags("No - I disagree\nOK: let us go")
+    assert (p_l1, p_l2) == ("No - I disagree", "OK: let us go")
+    p_iso1, p_iso2 = ta._parse_bilingual_tags("EN: Hello\nES: Hola")
+    assert (p_iso1, p_iso2) == ("Hello", "Hola")
+
+    # 3. CaptionBuffer Single mode vs Bilingual mode rendering
+    cfg_single = gui_config.OverlayConfig(
+        dual_subtitles_enabled=True,
+        translation_mode="single",
+        target_language="es",
+        max_lines=1,
+        max_chars=60,
+        speaker_id_enabled=True,
+        speaker_show_on_overlay=True,
+    )
+    buf_s = text_format.CaptionBuffer()
+    s0 = buf_s.current_seq()
+    buf_s.add(["Bonjour", "mes", "amis."], "", cfg_single, now=1.0, speaker_id="Speaker 1")
+    e0 = buf_s.current_seq()
+    assert (
+        buf_s.set_span_translation(
+            s0, e0, "", "", primary_text="Hola mis amigos.", primary_lang="es", mode="single"
+        )
+        is True
+    )
+    dl_s = buf_s.display_lines(cfg_single, resolve_name=lambda s: "Alice")
+    assert len(dl_s) == 1, f"Single mode must emit 1 line at max_lines=1, got {dl_s}"
+    assert dl_s[0].is_translation is False and dl_s[0].speaker_prefix == "Alice: "
+    assert dl_s[0].text == "Hola mis amigos." and "Bonjour" not in dl_s[0].text
+
+    # Bilingual mode with 3rd spoken language (French -> EN on Line 1, JA on Line 2)
+    cfg_bi = gui_config.OverlayConfig(
+        dual_subtitles_enabled=True,
+        translation_mode="bilingual",
+        target_language="en",
+        target_language_secondary="ja",
+        max_lines=1,
+        max_chars=60,
+        speaker_id_enabled=True,
+        speaker_show_on_overlay=True,
+    )
+    buf_b = text_format.CaptionBuffer()
+    b0 = buf_b.current_seq()
+    buf_b.add(["Bonjour", "tout", "le", "monde."], "", cfg_bi, now=2.0, speaker_id="Speaker 2")
+    b1 = buf_b.current_seq()
+    assert (
+        buf_b.set_span_translation(
+            b0,
+            b1,
+            "みなさんこんにちは。",
+            "ja",
+            primary_text="Hello everyone.",
+            primary_lang="en",
+            mode="bilingual",
+        )
+        is True
+    )
+    dl_b = buf_b.display_lines(cfg_bi, resolve_name=lambda s: "Bob")
+    assert len(dl_b) == 2, f"Bilingual mode must enforce min 2 lines, got {dl_b}"
+    assert dl_b[0].is_translation is False and dl_b[0].speaker_prefix == "Bob: " and dl_b[0].text == "Hello everyone."
+    assert dl_b[1].is_translation is True and dl_b[1].speaker_prefix == "" and dl_b[1].text == "みなさんこんにちは。"
+
+    # Multi-speaker split across a legacy secondary-only span must NOT drop Speaker 2 spoken words
+    cfg_split = gui_config.OverlayConfig(
+        dual_subtitles_enabled=True,
+        translation_mode="bilingual",
+        max_lines=4,
+        max_chars=60,
+        speaker_id_enabled=True,
+        speaker_show_on_overlay=True,
+    )
+    buf_sp = text_format.CaptionBuffer()
+    sp0 = buf_sp.current_seq()
+    buf_sp.add(["Hola"], "", cfg_split, now=3.0, speaker_id="Speaker 1")
+    buf_sp.add(["amigos."], "", cfg_split, now=3.2, speaker_id="Speaker 2")
+    sp1 = buf_sp.current_seq()
+    assert buf_sp.set_span_translation(sp0, sp1, "Hello friends.", "en") is True
+    dl_sp = buf_sp.display_lines(cfg_split)
+    joined_sp = " | ".join(d.text for d in dl_sp)
+    assert "hola" in joined_sp.lower() and "amigos." in joined_sp.lower() and "Hello friends." in joined_sp
+    assert sum(1 for d in dl_sp if d.is_translation) == 1
+
+    # 4. TranscriptLogger preserves original spoken text + appends [L1]/[L2] skipping redundant same-as-original tag
+    with tempfile.TemporaryDirectory() as td:
+        tl = text_format.TranscriptLogger(Path(td))
+        tl.add_words(["Bonjour", "mes", "amis."], now=10.0, cfg=cfg_bi, speaker_label="Bob", logging_enabled=True)
+        fl = tl.force_flush(cfg_bi, logging_enabled=True)
+        assert fl is not None
+        idx_fr = fl[0]
+        upd_fr = tl.set_entry_translation(
+            idx_fr,
+            "Hello my friends.",
+            "en",
+            cfg_bi,
+            secondary_translation="Hola mis amigos.",
+            secondary_lang="es",
+        )
+        assert upd_fr is not None
+        assert "Bonjour mes amis. [EN: Hello my friends.] [ES: Hola mis amigos.]" in upd_fr
+        assert tl.entries == text_format.TranscriptLogger._group_records(tl._records)
+
+        # Spoken English + EN/ES bilingual skips redundant [EN: ...] and appends only [ES: ...]
+        tl.add_words(["Good", "morning", "team."], now=30.0, cfg=cfg_bi, speaker_label="Alice", logging_enabled=True)
+        fl2 = tl.force_flush(cfg_bi, logging_enabled=True)
+        assert fl2 is not None
+        idx_en = fl2[0]
+        upd_en = tl.set_entry_translation(
+            idx_en,
+            "Good morning team.",
+            "en",
+            cfg_bi,
+            secondary_translation="Buenos dias equipo.",
+            secondary_lang="es",
+        )
+        assert upd_en is not None
+        assert "[EN:" not in upd_en and "Good morning team. [ES: Buenos dias equipo.]" in upd_en
+        assert tl.entries == text_format.TranscriptLogger._group_records(tl._records)
+        tl.close()
+
+    # 5. TranscriptRefiner async Single & Bilingual dispatch (never skipping src == tgt)
+    try:
+        import refiner as ref_mod
+    except ImportError:
+        ref_mod = None
+    if ref_mod is not None:
+        got7: list[tuple[int, str, str, str, str, str, int]] = []
+        done7 = threading.Event()
+        ref25 = ref_mod.TranscriptRefiner(
+            source_language="en",
+            dual_subtitles_enabled=True,
+            translation_mode="bilingual",
+            target_language="en",
+            target_language_secondary="es",
+            dual_translator="auto",
+            on_translated=lambda idx, p_t, p_l, s_t, s_l, mode, ep: (
+                got7.append((idx, p_t, p_l, s_t, s_l, mode, ep)),
+                done7.set(),
+            ),
+            llm_translate_fn=lambda txt, s, t, ce=None, allow_same_language=False: f"S({s}->{t}): {txt}",
+            llm_bilingual_fn=lambda txt, t1, t2, ce=None: (f"L1({t1}): {txt}", f"L2({t2}): {txt}"),
+        )
+        assert ref25.submit_text_translation(1, "Hello world") is True
+        assert done7.wait(timeout=2.0) and len(got7) == 1
+        assert got7[0][:6] == (1, "L1(en): Hello world", "en", "L2(es): Hello world", "es", "bilingual")
+
+        # Switch to Single mode (source_language="en", target_language="en"): must still translate via auto
+        done7.clear()
+        got7.clear()
+        gen_before = ref25.current_tr_gen()
+        ref25.configure(translation_mode="single", target_language="en")
+        assert ref25.current_tr_gen() == gen_before + 1
+        assert not ref25._epoch_cancel_evt.is_set()
+        assert ref25.submit_text_translation(1, "Bonjour monde") is True
+        assert done7.wait(timeout=2.0) and len(got7) == 1
+        assert got7[0][:6] == (1, "S(auto->en): Bonjour monde", "en", "", "", "single")
+        ref25.stop()
+
+    # 6. Cross-surface UI parity checks (incl. aria-pressed & OBS 1-line single parity)
+    app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
+    set_web_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+    obs_src = (REPO_ROOT / "web" / "src" / "obs.ts").read_text(encoding="utf-8")
+    set_qt_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    assert 'id="caption-target-lang-2"' in app_src and "translation_mode" in app_src
+    assert 'id="set-target-lang-2"' in set_web_src and 'aria-pressed={config.translation_mode === "single"}' in set_web_src
+    assert 'cfg.translation_mode !== "single"' in obs_src
+    assert "tgt_lang2_combo" in set_qt_src and "tr_mode_combo" in set_qt_src
 
 
 def _test_ml_opt_batch1_embeddings() -> None:

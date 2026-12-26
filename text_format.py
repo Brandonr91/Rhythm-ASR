@@ -813,7 +813,8 @@ class CaptionBuffer:
         self._dual_cache_key: tuple[int, int, tuple[str, ...], str, int] | None = None
         self._dual_cached_prefix_segs: list[tuple[str, int | None, list[str]]] = []
         self._dual_cached_last_seg: tuple[str, int | None, list[str]] | None = None
-        self._translations: dict[int, tuple[int, str, str]] = {}  # start_seq -> (end_seq, text, lang)
+        # start_seq -> (end_seq, secondary_text, secondary_lang, primary_text, primary_lang, mode)
+        self._translations: dict[int, tuple[int, str, str, str, str, str]] = {}
 
     def invalidate_vocab_cache(self) -> None:
         self._vocab_epoch += 1
@@ -987,20 +988,42 @@ class CaptionBuffer:
             return ""
         return apply_custom_vocab(" ".join(words), self._get_vocab(cfg))
 
+    def clear_translations(self) -> None:
+        """Clear cached per-span translations (e.g. when switching Single/Bilingual mode or target languages)."""
+        if self._translations:
+            self._translations.clear()
+            self._items_ver += 1
+            self._dual_cache_key = None
+
     def set_span_translation(
         self,
         start_seq: int,
         end_seq: int,
         translation: str,
         lang_code: str = "",
+        *,
+        primary_text: str = "",
+        primary_lang: str = "",
+        mode: str = "",
     ) -> bool:
-        """Attach an asynchronous Pass 2 translated subtitle line to words in [start_seq, end_seq)."""
-        tr = " ".join((translation or "").split()).strip()
-        if not tr or not self.items or end_seq <= start_seq:
+        """Attach asynchronous Single or Bilingual translation text to words in [start_seq, end_seq)."""
+        sec = " ".join((translation or "").split()).strip()
+        pri = " ".join((primary_text or "").split()).strip()
+        if (not sec and not pri) or not self.items or end_seq <= start_seq:
             return False
         if not any(start_seq <= sid < end_seq for sid, _, _ in self.items):
             return False
-        self._translations[int(start_seq)] = (int(end_seq), tr, (lang_code or "").strip().upper())
+        eff_mode = (mode or "").strip().lower()
+        if eff_mode not in ("", "single", "bilingual"):
+            eff_mode = ""
+        self._translations[int(start_seq)] = (
+            int(end_seq),
+            sec,
+            (lang_code or "").strip().upper(),
+            pri,
+            (primary_lang or "").strip().upper(),
+            eff_mode,
+        )
         self._items_ver += 1
         return True
 
@@ -1093,18 +1116,19 @@ class CaptionBuffer:
         show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
         max_chars = max(12, int(cfg.max_chars))
         dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
+        tr_mode_cfg = str(getattr(cfg, "translation_mode", "bilingual") or "bilingual").strip().lower()
         wrapped: list[DisplayLine] = []
 
         if dual_on and self._translations:
-            # Dual-line path: cache custom_vocab normalization on completed prefix segments so
-            # 80 ms partial-word updates stay O(tail_len) rather than re-normalizing all segments.
+            # Dual-line / translated-span path: cache custom_vocab normalization on completed prefix
+            # segments so 80 ms partial-word updates stay O(tail_len) rather than re-normalizing all segments.
             dual_key = (self._items_ver, len(self._translations), packs_key, cfg.custom_vocab, self._vocab_epoch)
             if self._dual_cache_key != dual_key:
                 active_spans = sorted(self._translations.items(), key=lambda kv: kv[0])
 
                 def _span_for_sid(sid: int) -> int | None:
-                    for s_seq, (e_seq, _tr, _lg) in active_spans:
-                        if s_seq <= sid < e_seq:
+                    for s_seq, span_val in active_spans:
+                        if s_seq <= sid < span_val[0]:
                             return s_seq
                     return None
 
@@ -1158,12 +1182,38 @@ class CaptionBuffer:
 
             last_seen_sp = ""
             tr_max_chars = max(14, int(round(max_chars / 0.86)))
+            replaced_primary_spans: set[int] = set()
+            emitted_secondary_spans: set[int] = set()
             for seg_sp, seg_sk, seg_words in norm_segments:
                 if not seg_words:
                     continue
+                span_tr = self._translations.get(seg_sk) if seg_sk is not None else None
+                render_words = seg_words
+                secondary_txt = ""
+                if span_tr is not None and seg_sk is not None:
+                    if seg_sk in replaced_primary_spans:
+                        continue
+                    _end_s, sec_txt, _sec_lang, pri_txt, _pri_lang, span_mode = span_tr
+                    eff_mode = span_mode or tr_mode_cfg
+                    if eff_mode == "single":
+                        repl_txt = pri_txt or sec_txt
+                        if repl_txt:
+                            render_words = repl_txt.split()
+                            replaced_primary_spans.add(seg_sk)
+                    else:
+                        if pri_txt:
+                            render_words = pri_txt.split()
+                            replaced_primary_spans.add(seg_sk)
+                        if (
+                            sec_txt
+                            and seg_sk not in emitted_secondary_spans
+                            and (not pri_txt or sec_txt.lower() != pri_txt.lower())
+                        ):
+                            secondary_txt = sec_txt
+                            emitted_secondary_spans.add(seg_sk)
                 cur_words: list[str] = []
                 cur_prefix = ""
-                for w in seg_words:
+                for w in render_words:
                     if not cur_words:
                         if show_sp and seg_sp and seg_sp != last_seen_sp:
                             label = resolve_name(seg_sp) if resolve_name else seg_sp
@@ -1193,11 +1243,10 @@ class CaptionBuffer:
                     wrapped.append(
                         DisplayLine(" ".join(cur_words), speaker_id=seg_sp, speaker_prefix=cur_prefix)
                     )
-                if seg_sk is not None and seg_sk in self._translations:
-                    _end_s, tr_txt, _tr_lang = self._translations[seg_sk]
+                if secondary_txt:
                     tr_cur: list[str] = []
                     tr_fit = fits_tr_px or fits_px
-                    for tw in tr_txt.split():
+                    for tw in secondary_txt.split():
                         cand_tr = " ".join([*tr_cur, tw])
                         tr_too_wide = (len(cand_tr) > tr_max_chars) or (
                             tr_fit is not None and not tr_fit(cand_tr)
@@ -1326,7 +1375,8 @@ class CaptionBuffer:
 
             flush_line()
 
-        n = max(2 if dual_on else 1, int(cfg.max_lines))
+        min_lines = 2 if (dual_on and tr_mode_cfg != "single") else 1
+        n = max(min_lines, int(cfg.max_lines))
         if cfg.flow_mode == "pop":
             total = len(wrapped)
             page_start = ((total - 1) // n) * n
@@ -1342,11 +1392,25 @@ class CaptionBuffer:
         return [dl.full_text for dl in self.display_lines(cfg, fits_px=fits_px, resolve_name=resolve_name)]
 
 
-def _format_entry_body(text: str, translation: str, translation_lang: str) -> str:
+def _format_entry_body(
+    text: str,
+    translation: str,
+    translation_lang: str,
+    secondary_translation: str = "",
+    secondary_lang: str = "",
+) -> str:
+    tags: list[str] = []
     if translation:
         safe_tr = translation.replace("[", "(").replace("]", ")")
         tag = f"{translation_lang.upper()}: " if translation_lang else ""
-        return f"{text} [{tag}{safe_tr}]" if text else f"[{tag}{safe_tr}]"
+        tags.append(f"[{tag}{safe_tr}]")
+    if secondary_translation:
+        safe_tr2 = secondary_translation.replace("[", "(").replace("]", ")")
+        tag2 = f"{secondary_lang.upper()}: " if secondary_lang else ""
+        tags.append(f"[{tag2}{safe_tr2}]")
+    if tags:
+        joined = " ".join(tags)
+        return f"{text} {joined}" if text else joined
     return text
 
 
@@ -1365,9 +1429,17 @@ class TranscriptEntry:
     started_t: float = 0.0
     translation: str = ""
     translation_lang: str = ""
+    translation_secondary: str = ""
+    translation_secondary_lang: str = ""
 
     def body_with_translation(self) -> str:
-        return _format_entry_body(self.text, self.translation, self.translation_lang)
+        return _format_entry_body(
+            self.text,
+            self.translation,
+            self.translation_lang,
+            self.translation_secondary,
+            self.translation_secondary_lang,
+        )
 
     def format_line(self) -> str:
         prefix = f"{self.speaker}: " if self.speaker else ""
@@ -1473,7 +1545,13 @@ class TranscriptLogger:
             allow_single_word=True,
             allow_empty=True,
         )
-        seg_body = _format_entry_body(deduped_text, r.translation, r.translation_lang)
+        seg_body = _format_entry_body(
+            deduped_text,
+            r.translation,
+            r.translation_lang,
+            r.translation_secondary,
+            r.translation_secondary_lang,
+        )
         if seg_body:
             g_texts.append(seg_body)
         if deduped_text:
@@ -2008,20 +2086,44 @@ class TranscriptLogger:
         translation: str,
         lang_code: str,
         cfg: OverlayConfig,
+        *,
+        secondary_translation: str = "",
+        secondary_lang: str = "",
     ) -> str | None:
-        """Attach an asynchronous translated subtitle suffix `[LANG: translation]` to a logged entry."""
-        tr = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
-        if not tr:
+        """Attach asynchronous translated suffix tag(s) `[LANG: ...]` while keeping original spoken text."""
+        tr1 = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
+        lg1 = (lang_code or "").strip().upper()
+        tr2 = " ".join((secondary_translation or "").replace("[", "(").replace("]", ")").split()).strip()
+        lg2 = (secondary_lang or "").strip().upper()
+        if not tr1 and not tr2:
             return None
-        lg = (lang_code or "").strip().upper()
         with self._records_lock:
             if entry_index < 0 or entry_index >= len(self._records):
                 return None
             rec = self._records[entry_index]
-            if rec.translation == tr and rec.translation_lang == lg:
+            src_low = " ".join((rec.text or "").split()).strip().lower()
+            eff_tr1, eff_lg1 = tr1, lg1
+            eff_tr2, eff_lg2 = tr2, lg2
+            # Skip redundant tag identical to original spoken text
+            if src_low and eff_tr1 and eff_tr1.lower() == src_low:
+                eff_tr1, eff_lg1 = "", ""
+            if src_low and eff_tr2 and eff_tr2.lower() == src_low:
+                eff_tr2, eff_lg2 = "", ""
+            if eff_tr1 and eff_tr2 and eff_tr1.lower() == eff_tr2.lower() and eff_lg1 == eff_lg2:
+                eff_tr2, eff_lg2 = "", ""
+            if not eff_tr1 and eff_tr2:
+                eff_tr1, eff_lg1, eff_tr2, eff_lg2 = eff_tr2, eff_lg2, "", ""
+            if (
+                rec.translation == eff_tr1
+                and rec.translation_lang == eff_lg1
+                and rec.translation_secondary == eff_tr2
+                and rec.translation_secondary_lang == eff_lg2
+            ):
                 return None
-            rec.translation = tr
-            rec.translation_lang = lg
+            rec.translation = eff_tr1
+            rec.translation_lang = eff_lg1
+            rec.translation_secondary = eff_tr2
+            rec.translation_secondary_lang = eff_lg2
             self._invalidate_grouped_from(entry_index)
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:

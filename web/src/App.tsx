@@ -1034,7 +1034,8 @@ export function App(): React.ReactElement {
     const rawFontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
     const fontSize = Math.min(26, rawFontSize);
     const lineHeight = Math.max(0.8, Math.min(3.0, Number(cfg?.line_spacing) || 1.35));
-    const minCapLines = cfg?.dual_subtitles_enabled ? 2 : 1;
+    const minCapLines =
+      cfg?.dual_subtitles_enabled && cfg?.translation_mode !== "single" ? 2 : 1;
     const maxLines = Math.max(minCapLines, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
     const boxWidth = Math.max(240, Math.min(5120, Math.round(Number(cfg?.width) || 960)));
     const textOpacity = Math.max(0.1, Math.min(1, (Number(cfg?.text_opacity) || 100) / 100));
@@ -1353,30 +1354,92 @@ export function App(): React.ReactElement {
                       className={snapshot.config.dual_subtitles_enabled ? "btn btn-primary" : "btn"}
                       type="button"
                       aria-pressed={Boolean(snapshot.config.dual_subtitles_enabled)}
-                      title="Toggle live dual-language subtitles (translates into the selected target language)"
+                      title="Toggle live translation (translates all incoming languages into your chosen language(s))"
                       onClick={() => {
                         const nextOn = !snapshot.config.dual_subtitles_enabled;
-                        const tgtCode = (snapshot.config.target_language || "en").toUpperCase();
+                        const trMode =
+                          snapshot.config.translation_mode === "single" ? "single" : "bilingual";
+                        const tgt1 = (snapshot.config.target_language || "en").toUpperCase();
+                        const tgt2 = (
+                          snapshot.config.target_language_secondary || "es"
+                        ).toUpperCase();
                         void handlePatchConfig({ dual_subtitles_enabled: nextOn });
                         if (nextOn) {
-                          notify(`Live translation ON -> ${tgtCode}`);
+                          notify(
+                            trMode === "single"
+                              ? `Live translation ON (Single -> ${tgt1})`
+                              : `Live translation ON (Bilingual -> ${tgt1} + ${tgt2})`
+                          );
                         }
                       }}
                     >
                       {snapshot.config.dual_subtitles_enabled ? "Translate: ON" : "Translate"}
                     </button>
+                    <div
+                      className="segmented caption-mode-seg"
+                      role="group"
+                      aria-label="Live translation mode"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={snapshot.config.translation_mode === "single"}
+                        title="Single mode: translate all incoming speech into 1 target language"
+                        onClick={() => {
+                          if (snapshot.config.translation_mode !== "single") {
+                            void handlePatchConfig({ translation_mode: "single" });
+                            if (snapshot.config.dual_subtitles_enabled) {
+                              const tgt1 = (
+                                snapshot.config.target_language || "en"
+                              ).toUpperCase();
+                              notify(`Translation mode -> Single (${tgt1})`);
+                            }
+                          }
+                        }}
+                      >
+                        Single
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={snapshot.config.translation_mode !== "single"}
+                        title="Bilingual mode: translate all incoming speech into 2 target languages (L1 + L2)"
+                        onClick={() => {
+                          if (snapshot.config.translation_mode === "single") {
+                            void handlePatchConfig({ translation_mode: "bilingual" });
+                            if (snapshot.config.dual_subtitles_enabled) {
+                              const tgt1 = (
+                                snapshot.config.target_language || "en"
+                              ).toUpperCase();
+                              const tgt2 = (
+                                snapshot.config.target_language_secondary || "es"
+                              ).toUpperCase();
+                              notify(`Translation mode -> Bilingual (${tgt1} + ${tgt2})`);
+                            }
+                          }
+                        }}
+                      >
+                        Bilingual
+                      </button>
+                    </div>
                     <select
                       id="caption-target-lang"
                       name="caption-target-lang"
                       className="select caption-lang-select"
-                      aria-label="Live subtitle target language"
-                      title="Select target language for live dual subtitles"
+                      aria-label={
+                        snapshot.config.translation_mode === "single"
+                          ? "Live subtitle target language"
+                          : "Primary subtitle language (Line 1)"
+                      }
+                      title={
+                        snapshot.config.translation_mode === "single"
+                          ? "Select target language for single-language translation"
+                          : "Select primary target language (Line 1)"
+                      }
                       value={snapshot.config.target_language || "en"}
                       onChange={(e) => {
                         const nextLang = e.target.value;
                         void handlePatchConfig({ target_language: nextLang });
                         if (snapshot.config.dual_subtitles_enabled) {
-                          notify(`Live translation target -> ${nextLang.toUpperCase()}`);
+                          notify(`Primary translation language -> ${nextLang.toUpperCase()}`);
                         }
                       }}
                     >
@@ -1386,6 +1449,36 @@ export function App(): React.ReactElement {
                         </option>
                       ))}
                     </select>
+                    {snapshot.config.translation_mode !== "single" && (
+                      <>
+                        <span className="caption-lang-plus" aria-hidden="true">
+                          +
+                        </span>
+                        <select
+                          id="caption-target-lang-2"
+                          name="caption-target-lang-2"
+                          className="select caption-lang-select"
+                          aria-label="Secondary subtitle language (Line 2)"
+                          title="Select secondary target language (Line 2 warm gold)"
+                          value={snapshot.config.target_language_secondary || "es"}
+                          onChange={(e) => {
+                            const nextLang2 = e.target.value;
+                            void handlePatchConfig({ target_language_secondary: nextLang2 });
+                            if (snapshot.config.dual_subtitles_enabled) {
+                              notify(
+                                `Secondary translation language -> ${nextLang2.toUpperCase()}`
+                              );
+                            }
+                          }}
+                        >
+                          {SUBTITLE_LANG_OPTIONS.map(([code, name]) => (
+                            <option key={code} value={code}>
+                              {name} ({code.toUpperCase()})
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    )}
                   </div>
                   <button
                     className="btn caption-desktop-btn"

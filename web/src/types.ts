@@ -111,7 +111,9 @@ export interface OverlayConfig {
   overlay_polish_enabled: boolean;
   source_language: string;
   dual_subtitles_enabled: boolean;
+  translation_mode: "single" | "bilingual";
   target_language: string;
+  target_language_secondary: string;
   dual_translator: "auto" | "canary_ast" | "local_llm";
   dual_log_translations: boolean;
   dual_flush_gap_s: number;

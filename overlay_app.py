@@ -106,6 +106,7 @@ from text_format import (
 from transcript_analyzer import (
     AnalysisOptions,
     run_catch_me_up,
+    translate_utterance_bilingual_llm,
     translate_utterance_llm,
     validate_catch_me_up_lines,
 )
@@ -209,7 +210,8 @@ def _gaussian_blur_alpha(alpha_2d: np.ndarray, sigma_px: float) -> np.ndarray:
 
 def _block_height(cfg: OverlayConfig) -> int:
     fm = QFontMetricsF(_make_font(cfg))
-    min_lines = 2 if getattr(cfg, "dual_subtitles_enabled", False) else 1
+    tr_mode = str(getattr(cfg, "translation_mode", "bilingual") or "bilingual").strip().lower()
+    min_lines = 2 if (getattr(cfg, "dual_subtitles_enabled", False) and tr_mode != "single") else 1
     lines = max(min_lines, int(cfg.max_lines))
     return int(
         fm.height()
@@ -2027,7 +2029,7 @@ class QtBridgeAdapter(QObject):
 
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str, int)
-    transcript_translated = Signal(int, str, str, int)
+    transcript_translated = Signal(int, str, str, str, str, str, int)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
     speaker_boundary = Signal(str, str, float, int)
@@ -2075,14 +2077,19 @@ class OverlayApp(QObject):
             precision=self.cfg.refiner_precision,
             source_language=self.cfg.source_language,
             dual_subtitles_enabled=self.cfg.dual_subtitles_enabled,
+            translation_mode=self.cfg.translation_mode,
             target_language=self.cfg.target_language,
+            target_language_secondary=self.cfg.target_language_secondary,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=self.cfg.dual_context_lines,
             refine_timeout_s=self.cfg.refiner_timeout_s,
             min_word_retention=self.cfg.refiner_min_word_retention,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
-            on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
+            on_translated=lambda idx, p_txt, p_lg, s_txt, s_lg, mode, ep: self.transcript_translated.emit(
+                idx, p_txt, p_lg, s_txt, s_lg, mode, ep
+            ),
             llm_translate_fn=self._translate_via_llm,
+            llm_bilingual_fn=self._translate_bilingual_via_llm,
         )
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
@@ -3136,7 +3143,9 @@ class OverlayApp(QObject):
             precision=cfg.refiner_precision,
             source_language=cfg.source_language,
             dual_subtitles_enabled=cfg.dual_subtitles_enabled,
+            translation_mode=cfg.translation_mode,
             target_language=cfg.target_language,
+            target_language_secondary=cfg.target_language_secondary,
             dual_translator=cfg.dual_translator,
             dual_context_lines=cfg.dual_context_lines,
             refine_timeout_s=cfg.refiner_timeout_s,
@@ -3282,22 +3291,32 @@ class OverlayApp(QObject):
             seconds=int(self.cfg.replay_buffer_seconds),
         )
         prev_dual = bool(self.refiner.dual_subtitles_enabled)
+        prev_mode = self.refiner.translation_mode
         prev_tgt = self.refiner.target_language
+        prev_tgt2 = self.refiner.target_language_secondary
         prev_src = self.refiner.source_language
+        prev_translator = self.refiner.dual_translator
         self.refiner.configure(
             source_language=self.cfg.source_language,
             dual_subtitles_enabled=bool(self.cfg.dual_subtitles_enabled),
+            translation_mode=self.cfg.translation_mode,
             target_language=self.cfg.target_language,
+            target_language_secondary=self.cfg.target_language_secondary,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=int(self.cfg.dual_context_lines),
             refine_timeout_s=float(self.cfg.refiner_timeout_s),
             min_word_retention=float(self.cfg.refiner_min_word_retention),
         )
-        if bool(self.cfg.dual_subtitles_enabled) and (
-            not prev_dual
+        tr_params_changed = (
+            self.refiner.translation_mode != prev_mode
             or self.refiner.target_language != prev_tgt
+            or self.refiner.target_language_secondary != prev_tgt2
             or self.refiner.source_language != prev_src
-        ):
+            or self.refiner.dual_translator != prev_translator
+        )
+        if tr_params_changed:
+            self.buffer.clear_translations()
+        if bool(self.cfg.dual_subtitles_enabled) and (not prev_dual or tr_params_changed):
             self._translate_latest_finalized_turn()
         self._sync_keyword_watch()
         self.overlay.apply_config()
@@ -3334,15 +3353,7 @@ class OverlayApp(QObject):
                 self._analyzer_dialog = None
         self._publish_config()
 
-    def _translate_via_llm(
-        self,
-        text: str,
-        src_lang: str,
-        tgt_lang: str,
-        cancel_evt: threading.Event | None = None,
-        *,
-        context_lines: tuple[str, ...] = (),
-    ) -> str:
+    def _llm_translation_runtime_opts(self, text: str) -> tuple[OverlayConfig, int | str, tuple[str, ...]]:
         cfg_snap = self.bridge_adapter.get_config()
         vram_mb = self.bridge_adapter.get_vram_mb()
         # Adaptive VRAM coexistence: release Ollama VRAM immediately if Canary-1B (~12.8 GB) is
@@ -3357,10 +3368,50 @@ class OverlayApp(QObject):
         if cfg_snap.dual_vocab_hints_enabled:
             rules = self.buffer._get_vocab(cfg_snap)
             vocab_terms = rules.extract_canonical_terms(text, max_terms=8)
+        return cfg_snap, keep_alive, vocab_terms
+
+    def _translate_via_llm(
+        self,
+        text: str,
+        src_lang: str,
+        tgt_lang: str,
+        cancel_evt: threading.Event | None = None,
+        *,
+        context_lines: tuple[str, ...] = (),
+        allow_same_language: bool = False,
+    ) -> str:
+        cfg_snap, keep_alive, vocab_terms = self._llm_translation_runtime_opts(text)
         return translate_utterance_llm(
             text,
             source_lang=src_lang,
             target_lang=tgt_lang,
+            provider=cfg_snap.summary_provider,
+            model=cfg_snap.summary_model,
+            base_url=cfg_snap.summary_base_url,
+            api_key_env=cfg_snap.summary_api_key_env,
+            keep_alive=keep_alive,
+            timeout=12.0,
+            num_ctx=1024,
+            context_lines=context_lines,
+            vocab_terms=vocab_terms,
+            cancel_evt=cancel_evt,
+            allow_same_language=allow_same_language,
+        )
+
+    def _translate_bilingual_via_llm(
+        self,
+        text: str,
+        tgt_lang_1: str,
+        tgt_lang_2: str,
+        cancel_evt: threading.Event | None = None,
+        *,
+        context_lines: tuple[str, ...] = (),
+    ) -> tuple[str, str]:
+        cfg_snap, keep_alive, vocab_terms = self._llm_translation_runtime_opts(text)
+        return translate_utterance_bilingual_llm(
+            text,
+            target_lang_1=tgt_lang_1,
+            target_lang_2=tgt_lang_2,
             provider=cfg_snap.summary_provider,
             model=cfg_snap.summary_model,
             base_url=cfg_snap.summary_base_url,
@@ -3674,19 +3725,57 @@ class OverlayApp(QObject):
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
                 self._render_buffer()
 
-    def _on_transcript_translated(self, entry_idx: int, translated_text: str, lang_code: str, job_epoch: int) -> None:
+    def _on_transcript_translated(
+        self,
+        entry_idx: int,
+        primary_text: str,
+        primary_lang: str,
+        secondary_text: str,
+        secondary_lang: str,
+        tr_mode: str,
+        job_epoch: int,
+    ) -> None:
         if job_epoch != self.refiner.current_epoch():
             return
-        if not self.cfg.dual_subtitles_enabled or not translated_text:
+        if not self.cfg.dual_subtitles_enabled or (not primary_text and not secondary_text):
             return
+        # Guard against QueuedConnection stale translation signals after a live mode/language switch
+        cfg_mode = (self.cfg.translation_mode or "bilingual").strip().lower()
+        cfg_l1 = (self.cfg.target_language or "en").strip().lower()
+        cfg_l2 = (self.cfg.target_language_secondary or "es").strip().lower()
+        em_mode = (tr_mode or "bilingual").strip().lower()
+        p_lg = (primary_lang or "").strip().lower()
+        s_lg = (secondary_lang or "").strip().lower()
+        if cfg_mode == "single":
+            if em_mode != "single" or (p_lg or s_lg) != cfg_l1:
+                return
+        else:
+            if cfg_l1 == cfg_l2:
+                if em_mode != "single" or p_lg != cfg_l1 or bool(s_lg):
+                    return
+            else:
+                matches_bi = em_mode == "bilingual" and p_lg == cfg_l1 and (not s_lg or s_lg == cfg_l2)
+                matches_canary_ast = (not primary_text) and s_lg == cfg_l1
+                if not matches_bi and not matches_canary_ast:
+                    return
         updated: str | None = None
         if self.cfg.dual_log_translations:
-            updated = self.transcript.set_entry_translation(
-                entry_idx,
-                translated_text,
-                lang_code,
-                self.cfg,
-            )
+            if primary_text:
+                updated = self.transcript.set_entry_translation(
+                    entry_idx,
+                    primary_text,
+                    primary_lang,
+                    self.cfg,
+                    secondary_translation=secondary_text,
+                    secondary_lang=secondary_lang,
+                )
+            else:
+                updated = self.transcript.set_entry_translation(
+                    entry_idx,
+                    secondary_text,
+                    secondary_lang,
+                    self.cfg,
+                )
             if updated:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
@@ -3698,9 +3787,10 @@ class OverlayApp(QObject):
                 sp_lbl = ""
                 if entry_idx in self._turn_spans and self._turn_spans[entry_idx][2]:
                     sp_lbl = self.diarizer.display_name(self._turn_spans[entry_idx][2])
+                kw_payload = " ".join(t for t in (primary_text, secondary_text) if t)
                 self._check_keyword_watch_turn(
                     entry_idx,
-                    translated_text,
+                    kw_payload,
                     fallback_speaker=sp_lbl,
                     body_only=False,
                 )
@@ -3708,7 +3798,15 @@ class OverlayApp(QObject):
         sp_id_at_apply = ""
         if entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id_at_apply = self._turn_spans[entry_idx]
-            if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
+            if self.buffer.set_span_translation(
+                start_seq,
+                end_seq,
+                secondary_text,
+                secondary_lang,
+                primary_text=primary_text,
+                primary_lang=primary_lang,
+                mode=tr_mode,
+            ):
                 overlay_updated = True
                 self._render_buffer()
         if self.telemetry.enabled and self._effective_attribution_trace():
@@ -3717,8 +3815,10 @@ class OverlayApp(QObject):
                 surface="translation_apply",
                 entry_idx=int(entry_idx),
                 speaker_id=sp_id_at_apply,
-                lang_code=lang_code,
-                translated_len=len(translated_text),
+                mode=tr_mode,
+                lang_code=primary_lang or secondary_lang,
+                secondary_lang=secondary_lang,
+                translated_len=len(primary_text) + len(secondary_text),
                 logged_to_transcript=bool(updated),
                 overlay_updated=overlay_updated,
                 ws_clients=int(self.web_bridge._ws_clients_count),
