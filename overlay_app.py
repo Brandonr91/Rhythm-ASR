@@ -2037,6 +2037,7 @@ class QtBridgeAdapter(QObject):
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str, int)
     transcript_translated = Signal(int, str, str, int)
+    transcript_translate_ready = Signal(int, str, int)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
     speaker_boundary = Signal(str, str, float, int)
@@ -2091,6 +2092,7 @@ class OverlayApp(QObject):
             min_word_retention=self.cfg.refiner_min_word_retention,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
             on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
+            on_llm_translate_ready=lambda idx, txt, ep: self.transcript_translate_ready.emit(idx, txt, ep),
             llm_translate_fn=self._translate_via_llm,
         )
         self._turn_start_seq: int = self.buffer.current_seq()
@@ -2098,6 +2100,8 @@ class OverlayApp(QObject):
         self._logical_caption_lines: list[DisplayLine] = []
         self._last_published_pending_line: str = ""
         self._last_published_caption_blocks: dict | None = None
+        self._pending_group_tr_spans: dict[int, deque[tuple[int, int]]] = {}
+        self._refined_changed_indices: set[int] = set()
         self._last_published_speakers_ver: int = -1
         self.telemetry = TelemetryLogger(
             APP_DIR / "telemetry",
@@ -2144,6 +2148,7 @@ class OverlayApp(QObject):
         self.standby_watchdog.audio_reminder.connect(self._on_standby_audio_reminder)
         self.transcript_refined.connect(self._on_transcript_refined)
         self.transcript_translated.connect(self._on_transcript_translated)
+        self.transcript_translate_ready.connect(self._on_llm_translate_ready)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
         self.speaker_boundary.connect(self._on_speaker_boundary)
@@ -2926,6 +2931,8 @@ class OverlayApp(QObject):
         self.transcript.clear()
         self._kw_tracker.reset()
         self._turn_spans.clear()
+        self._pending_group_tr_spans.clear()
+        self._refined_changed_indices.clear()
         self._turn_start_seq = self.buffer.current_seq()
         if self.settings_win:
             self.settings_win.sync_transcript_view()
@@ -3367,6 +3374,11 @@ class OverlayApp(QObject):
         )
         if tr_params_changed:
             self.buffer.clear_translations()
+            self._pending_group_tr_spans.clear()
+            self._refined_changed_indices.clear()
+        elif not bool(self.cfg.dual_subtitles_enabled):
+            self._pending_group_tr_spans.clear()
+            self._refined_changed_indices.clear()
         if bool(self.cfg.dual_subtitles_enabled) and (not prev_dual or tr_params_changed):
             self._translate_latest_finalized_turn()
         self._sync_keyword_watch()
@@ -3460,8 +3472,53 @@ class OverlayApp(QObject):
             return self.buffer.span_text(s_seq, e_seq, self.cfg)
         return ""
 
+    def _submit_grouped_or_entry_translation(
+        self,
+        entry_idx: int,
+        fallback_text: str = "",
+        *,
+        force_tail: bool = False,
+    ) -> None:
+        """Queue LLM translation on the refined grouped paragraph when logging is active, else on entry_idx."""
+        if not self.cfg.dual_subtitles_enabled:
+            return
+        if entry_idx >= 0 and self.cfg.transcript_logging_enabled:
+            span = self.transcript.get_group_span_and_text(entry_idx)
+            if span is not None:
+                g_start, g_end, group_text = span
+                target_idx = entry_idx
+                if entry_idx < g_end:
+                    if not force_tail:
+                        # A newer chunk already joined this group and will translate the full group
+                        return
+                    target_idx = g_end
+                if group_text:
+                    if self.refiner.submit_text_translation(target_idx, group_text):
+                        q_spans = self._pending_group_tr_spans.get(target_idx)
+                        if q_spans is None:
+                            q_spans = deque(maxlen=4)
+                            self._pending_group_tr_spans[target_idx] = q_spans
+                        q_spans.append((g_start, g_end))
+                        while len(self._pending_group_tr_spans) > 64:
+                            self._pending_group_tr_spans.pop(next(iter(self._pending_group_tr_spans)), None)
+                    return
+        txt = (fallback_text or self._get_turn_pass1_text(entry_idx)).strip()
+        if txt:
+            self.refiner.submit_text_translation(entry_idx, txt)
+
+    def _on_llm_translate_ready(self, entry_idx: int, fallback_text: str, job_epoch: int) -> None:
+        was_refined_change = entry_idx in self._refined_changed_indices
+        self._refined_changed_indices.discard(entry_idx)
+        if job_epoch != self.refiner.current_epoch() or not self.cfg.dual_subtitles_enabled:
+            return
+        self._submit_grouped_or_entry_translation(
+            entry_idx,
+            fallback_text,
+            force_tail=was_refined_change,
+        )
+
     def _translate_latest_finalized_turn(self) -> None:
-        """Immediately translate the most recent finalized turn on toggle-ON or target-language change."""
+        """Immediately translate the most recent finalized grouped paragraph on toggle-ON or language change."""
         if not self.cfg.dual_subtitles_enabled:
             return
         last_idx: int | None = None
@@ -3474,8 +3531,8 @@ class OverlayApp(QObject):
             last_idx = next(reversed(self._turn_spans))
             s_seq, e_seq, _ = self._turn_spans[last_idx]
             last_text = self.buffer.span_text(s_seq, e_seq, self.cfg).strip()
-        if last_idx is not None and last_text:
-            self.refiner.submit_text_translation(last_idx, last_text)
+        if last_idx is not None:
+            self._submit_grouped_or_entry_translation(last_idx, last_text)
 
     def _record_flushed_turn_spans(
         self,
@@ -3528,7 +3585,7 @@ class OverlayApp(QObject):
                 for f_idx, _s, _e in turn_spans:
                     p1_t = self._get_turn_pass1_text(f_idx)
                     if p1_t:
-                        self.refiner.submit_text_translation(f_idx, p1_t)
+                        self._submit_grouped_or_entry_translation(f_idx, p1_t)
             return
         trim_s = CaptureWorker.MID_STREAM_TRIM_TAIL_S if keep_tail_s > 0.0 else 0.0
         audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
@@ -3556,16 +3613,14 @@ class OverlayApp(QObject):
                         pass1_text=p1_t,
                         vocab_rules=self.transcript._get_vocab(self.cfg),
                     )
-                    if submitted and need_dual and p1_t and len(p1_t.split()) >= 3:
-                        self.refiner.submit_draft_translation(f_idx, p1_t)
-                    elif not submitted and need_dual and p1_t:
-                        self.refiner.submit_text_translation(f_idx, p1_t)
+                    if not submitted and need_dual and p1_t:
+                        self._submit_grouped_or_entry_translation(f_idx, p1_t)
                 elif need_dual and p1_t:
-                    self.refiner.submit_text_translation(f_idx, p1_t)
+                    self._submit_grouped_or_entry_translation(f_idx, p1_t)
                 if need_sp:
                     self.diarizer.submit_utterance(f_idx, sub_audio)
             elif need_dual and p1_t:
-                self.refiner.submit_text_translation(f_idx, p1_t)
+                self._submit_grouped_or_entry_translation(f_idx, p1_t)
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
         need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
@@ -3575,7 +3630,7 @@ class OverlayApp(QObject):
         p1_text = self._get_turn_pass1_text(entry_idx)
         if not need_ref and not need_sp:
             if need_dual and p1_text:
-                self.refiner.submit_text_translation(entry_idx, p1_text)
+                self._submit_grouped_or_entry_translation(entry_idx, p1_text)
             return
         trim_s = CaptureWorker.MID_STREAM_TRIM_TAIL_S if keep_tail_s > 0.0 else 0.0
         audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
@@ -3589,17 +3644,14 @@ class OverlayApp(QObject):
                     pass1_text=p1_text,
                     vocab_rules=self.transcript._get_vocab(self.cfg),
                 )
-                if submitted and need_dual and p1_text and len(p1_text.split()) >= 3:
-                    # Overlap LLM draft translation with Pass 2 ONNX when translator queue is idle
-                    self.refiner.submit_draft_translation(entry_idx, p1_text)
-                elif not submitted and need_dual and p1_text:
-                    self.refiner.submit_text_translation(entry_idx, p1_text)
+                if not submitted and need_dual and p1_text:
+                    self._submit_grouped_or_entry_translation(entry_idx, p1_text)
             elif need_dual and p1_text:
-                self.refiner.submit_text_translation(entry_idx, p1_text)
+                self._submit_grouped_or_entry_translation(entry_idx, p1_text)
             if need_sp:
                 self.diarizer.submit_utterance(entry_idx, audio)
         elif need_dual and p1_text:
-            self.refiner.submit_text_translation(entry_idx, p1_text)
+            self._submit_grouped_or_entry_translation(entry_idx, p1_text)
 
     def get_keyword_matcher(self) -> KeywordWatchMatcher:
         if not self.cfg.keyword_watch_enabled:
@@ -3727,6 +3779,11 @@ class OverlayApp(QObject):
             diff_already_checked=True,
         )
         if updated:
+            if entry_idx >= 0:
+                self._refined_changed_indices.add(entry_idx)
+                if len(self._refined_changed_indices) > 64:
+                    self._refined_changed_indices.clear()
+                    self._refined_changed_indices.add(entry_idx)
             if self.settings_win and self.settings_win.isVisible():
                 self.settings_win.schedule_transcript_sync()
             self._publish_transcript_event("update")
@@ -3769,13 +3826,34 @@ class OverlayApp(QObject):
         if (lang_code or "").strip().lower() != cfg_tgt:
             return
         updated: str | None = None
+        group_span: tuple[int, int] | None = None
+        q_spans = self._pending_group_tr_spans.get(entry_idx)
+        if q_spans:
+            group_span = q_spans.popleft()
+            if not q_spans:
+                self._pending_group_tr_spans.pop(entry_idx, None)
+        if group_span is not None and entry_idx >= 0:
+            cur_span = self.transcript.get_group_span_and_text(entry_idx)
+            if cur_span is None or cur_span[0] != group_span[0]:
+                # Group membership changed (e.g., speaker split) while this translation was in flight; drop stale result.
+                return
         if self.cfg.dual_log_translations:
-            updated = self.transcript.set_entry_translation(
-                entry_idx,
-                translated_text,
-                lang_code,
-                self.cfg,
-            )
+            if group_span is not None and entry_idx >= 0:
+                updated, g_start, g_end = self.transcript.set_group_translation(
+                    entry_idx,
+                    translated_text,
+                    lang_code,
+                    self.cfg,
+                )
+                if g_start >= 0 and g_end >= g_start:
+                    group_span = (g_start, g_end)
+            else:
+                updated = self.transcript.set_entry_translation(
+                    entry_idx,
+                    translated_text,
+                    lang_code,
+                    self.cfg,
+                )
             if updated:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
@@ -3795,7 +3873,20 @@ class OverlayApp(QObject):
                 )
         overlay_updated = False
         sp_id_at_apply = ""
-        if entry_idx in self._turn_spans:
+        if group_span is not None and entry_idx in self._turn_spans:
+            g_start, g_end = group_span
+            _cur_s, end_seq, sp_id_at_apply = self._turn_spans[entry_idx]
+            start_seq = _cur_s
+            for idx_k in range(g_start, min(g_end, entry_idx) + 1):
+                if idx_k in self._turn_spans:
+                    start_seq = min(start_seq, self._turn_spans[idx_k][0])
+                    break
+            if self.buffer.set_span_translation(
+                start_seq, end_seq, translated_text, lang_code, replace_inner=True
+            ):
+                overlay_updated = True
+                self._render_buffer()
+        elif entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id_at_apply = self._turn_spans[entry_idx]
             if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
                 overlay_updated = True
@@ -3825,7 +3916,20 @@ class OverlayApp(QObject):
             if self.buffer.relabel_span(start_seq, end_seq, speaker_id, self.cfg):
                 self._render_buffer()
         sp_label = self.diarizer.display_name(speaker_id)
+        old_group_span = self.transcript.get_group_span_and_text(entry_idx) if entry_idx >= 0 else None
         updated = self.transcript.replace_entry_speaker(entry_idx, sp_label, self.cfg)
+        if updated and self.cfg.dual_subtitles_enabled:
+            self._submit_grouped_or_entry_translation(entry_idx, force_tail=True)
+            if old_group_span is not None:
+                old_s, old_e, _ = old_group_span
+                if entry_idx > old_s:
+                    prev_span = self.transcript.get_group_span_and_text(entry_idx - 1)
+                    if prev_span is not None and prev_span[1] == entry_idx - 1:
+                        self._submit_grouped_or_entry_translation(entry_idx - 1)
+                if old_e > entry_idx:
+                    tail_span = self.transcript.get_group_span_and_text(old_e)
+                    if tail_span is not None and tail_span[0] > entry_idx:
+                        self._submit_grouped_or_entry_translation(old_e)
         if self.telemetry.enabled and self._effective_attribution_trace():
             self.telemetry.emit(
                 "turn_boundary",
@@ -3887,7 +3991,7 @@ class OverlayApp(QObject):
             if self.cfg.dual_subtitles_enabled:
                 p1_split = self._get_turn_pass1_text(f_idx)
                 if p1_split:
-                    self.refiner.submit_text_translation(f_idx, p1_split)
+                    self._submit_grouped_or_entry_translation(f_idx, p1_split)
         if self.telemetry.enabled and self._effective_attribution_trace():
             self.telemetry.emit(
                 "turn_boundary",

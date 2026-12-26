@@ -92,6 +92,7 @@ class TranscriptRefiner:
         min_word_retention: float = 0.40,
         on_refined: Callable[[int, str], None] | None = None,
         on_translated: Callable[..., None] | None = None,
+        on_llm_translate_ready: Callable[[int, str, int], None] | None = None,
         llm_translate_fn: Callable[..., str] | None = None,
     ) -> None:
         self.tdt_dir = Path(model_dir)
@@ -111,6 +112,7 @@ class TranscriptRefiner:
         self.min_word_retention = max(0.0, min(0.85, float(min_word_retention)))
         self.on_refined = on_refined
         self.on_translated = on_translated
+        self.on_llm_translate_ready = on_llm_translate_ready
         self.llm_translate_fn = llm_translate_fn
         self._model: object | None = None
         self.active_provider = ""
@@ -1711,12 +1713,15 @@ class TranscriptRefiner:
                                 tr_exc,
                             )
                     if not handled_ast and mode in ("auto", "local_llm"):
-                        self._enqueue_llm_translation(
-                            entry_idx,
-                            tr_source_text,
-                            job_epoch,
-                            cancel_evt,
-                        )
+                        if self.on_llm_translate_ready is not None:
+                            self.on_llm_translate_ready(entry_idx, tr_source_text, job_epoch)
+                        else:
+                            self._enqueue_llm_translation(
+                                entry_idx,
+                                tr_source_text,
+                                job_epoch,
+                                cancel_evt,
+                            )
                 if self.on_telemetry is not None:
                     trimmed_s = float(pcm_16k.size) / 16000.0
                     try:

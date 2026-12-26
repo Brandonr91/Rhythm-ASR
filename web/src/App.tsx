@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { maybeFireBrowserKeywordNotification } from "./lib/keywordWatch";
 import { SUBTITLE_LANG_OPTIONS } from "./lib/languages";
 import { MarkdownView } from "./lib/markdown";
+import { parseTranscriptLine, splitTranscriptTranslation } from "./lib/quoteText";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
 import { LandingPairView } from "./components/LandingPairView";
 import { VirtualLog, type VirtualLogViewCache } from "./components/VirtualLog";
@@ -44,6 +45,7 @@ import type {
   SpeakerInfo,
   StateSnapshot,
   TranscriptDelta,
+  TranscriptItem,
   TranslationView,
   UiTheme,
   WsEnvelope,
@@ -88,6 +90,27 @@ function reflowPreviewCaptionLines(lines: CaptionLine[]): CaptionLine[] {
       prev !== undefined && (prev.speaker_id || "") === (ln.speaker_id || "");
     if (prev && sameKind && sameSpeaker && !ln.speaker_prefix) {
       const nextText = ln.text.trim();
+      if (nextText) {
+        prev.text = prev.text ? `${prev.text} ${nextText}` : nextText;
+      }
+    } else {
+      merged.push({ ...ln });
+    }
+  }
+  return merged;
+}
+
+function mergeConsecutiveSpeakerBlocks(lines: CaptionBlockLine[]): CaptionBlockLine[] {
+  if (lines.length <= 1) return lines;
+  const merged: CaptionBlockLine[] = [];
+  for (const ln of lines) {
+    const prev = merged[merged.length - 1];
+    const sameSpeaker =
+      prev !== undefined &&
+      (prev.speaker_id || prev.speaker_prefix || "") === (ln.speaker_id || ln.speaker_prefix || "");
+    const samePass = prev !== undefined && Boolean(prev.is_passthrough) === Boolean(ln.is_passthrough);
+    if (prev && sameSpeaker && samePass) {
+      const nextText = (ln.text || "").trim();
       if (nextText) {
         prev.text = prev.text ? `${prev.text} ${nextText}` : nextText;
       }
@@ -202,6 +225,15 @@ export function App(): React.ReactElement {
   const remotePairPromptedRef = useRef(false);
   const capTrBlockRef = useRef<HTMLDivElement | null>(null);
   const capTrFollowRef = useRef(true);
+  const [liveTrTailItems, setLiveTrTailItems] = useState<TranscriptItem[]>([]);
+  const liveTrFetchSeqRef = useRef(0);
+  const liveTrDeltaSeqRef = useRef(0);
+  const liveTrHydratingRef = useRef(false);
+  const liveTrPostFetchOverlayRef = useRef<Map<number, TranscriptItem>>(new Map());
+  const transcriptDeltaRef = useRef<TranscriptDelta | null>(null);
+  transcriptDeltaRef.current = transcriptDelta;
+  const snapshotCountRef = useRef(0);
+  snapshotCountRef.current = snapshot?.transcript_count ?? 0;
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
 
   const flushAnChunks = useCallback(() => {
@@ -1059,6 +1091,96 @@ export function App(): React.ReactElement {
   }, []);
 
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
+  const liveTrLogSyncActive = Boolean(
+    connMode === "connected" &&
+      snapshot?.config.dual_subtitles_enabled &&
+      snapshot?.logging_enabled &&
+      snapshot?.config.dual_log_translations
+  );
+
+  // Hydrate the top Live Translation box from grouped, refined transcript paragraphs on connect / clear / remap / toggle-ON
+  useEffect(() => {
+    const reqId = ++liveTrFetchSeqRef.current;
+    liveTrPostFetchOverlayRef.current.clear();
+    // Advance watermark to current delta so pre-hydration / pre-toggle-ON deltas are never replayed over fresh server rows
+    const curDelta = transcriptDeltaRef.current;
+    if (curDelta && curDelta.seq > liveTrDeltaSeqRef.current) {
+      liveTrDeltaSeqRef.current = curDelta.seq;
+    }
+    if (!liveTrLogSyncActive) {
+      liveTrHydratingRef.current = false;
+      setLiveTrTailItems([]);
+      return;
+    }
+    const count = snapshotCountRef.current;
+    if (count <= 0) {
+      liveTrHydratingRef.current = false;
+      setLiveTrTailItems([]);
+      return;
+    }
+    liveTrHydratingRef.current = true;
+    const ctrl = new AbortController();
+    const off = Math.max(0, count - 30);
+    client
+      .fetchTranscript({ offset: off, limit: 30, signal: ctrl.signal })
+      .then((res) => {
+        if (reqId !== liveTrFetchSeqRef.current) return;
+        liveTrHydratingRef.current = false;
+        const fetched = Array.isArray(res.items) ? res.items : [];
+        const postOverlay = liveTrPostFetchOverlayRef.current;
+        if (postOverlay.size === 0) {
+          setLiveTrTailItems(fetched.length > 30 ? fetched.slice(-30) : fetched);
+          return;
+        }
+        const byIdx = new Map<number, TranscriptItem>();
+        for (const it of fetched) byIdx.set(it.index, it);
+        for (const [k, it] of postOverlay.entries()) byIdx.set(k, it);
+        postOverlay.clear();
+        const merged = Array.from(byIdx.values()).sort((a, b) => a.index - b.index);
+        setLiveTrTailItems(merged.length > 30 ? merged.slice(-30) : merged);
+      })
+      .catch(() => {
+        if (reqId === liveTrFetchSeqRef.current) {
+          liveTrHydratingRef.current = false;
+          liveTrPostFetchOverlayRef.current.clear();
+        }
+      });
+    return () => {
+      ctrl.abort();
+    };
+  }, [client, liveTrLogSyncActive, transcriptRev]);
+
+  // 0-HTTP live patch: keep the top Live Translation box locked 1:1 to every append & Pass-2 refine/translate update
+  useEffect(() => {
+    if (!liveTrLogSyncActive || !transcriptDelta) return;
+    if (transcriptDelta.seq <= liveTrDeltaSeqRef.current) return;
+    liveTrDeltaSeqRef.current = transcriptDelta.seq;
+    if (transcriptDelta.action === "clear" || transcriptDelta.count <= 0) {
+      liveTrFetchSeqRef.current += 1;
+      liveTrHydratingRef.current = false;
+      liveTrPostFetchOverlayRef.current.clear();
+      setLiveTrTailItems([]);
+      return;
+    }
+    const { count, tailOffset, tailLines } = transcriptDelta;
+    const tailItems: TranscriptItem[] = tailLines.map((line, i) => ({
+      index: tailOffset + i,
+      line,
+      spans: [],
+    }));
+    if (liveTrHydratingRef.current) {
+      const overlay = liveTrPostFetchOverlayRef.current;
+      for (const k of Array.from(overlay.keys())) {
+        if (k >= count) overlay.delete(k);
+      }
+      for (const it of tailItems) overlay.set(it.index, it);
+    }
+    setLiveTrTailItems((prev) => {
+      const keepBefore = prev.filter((it) => it.index < tailOffset && it.index < count);
+      const merged = [...keepBefore, ...tailItems];
+      return merged.length > 30 ? merged.slice(-30) : merged;
+    });
+  }, [liveTrLogSyncActive, transcriptDelta]);
 
   const captionView = useMemo(() => {
     const cfg = snapshot?.config;
@@ -1081,13 +1203,44 @@ export function App(): React.ReactElement {
       : tgtCode.toUpperCase();
 
     // Dedicated Live Translation monitor: only active when Translate is ON.
-    let stackedTranslated: CaptionBlockLine[] = [];
+    // Primary source: grouped, Pass-2 refined paragraphs from TranscriptLogger (synced 1:1 with VirtualLog).
+    // Fallback (only if logging or translation logging is disabled): speaker-merged captionBlocks.translated.
+    let stackedTranslated: (CaptionBlockLine & { rowKey?: string })[] = [];
     if (translateOn) {
-      if (captionBlocks && captionBlocks.translated.length > 0) {
-        stackedTranslated = captionBlocks.translated;
+      if (liveTrLogSyncActive) {
+        const spColorMap = new Map<string, string>();
+        for (const sp of snapshot?.speakers || []) {
+          if (sp.color) {
+            spColorMap.set(sp.label, sp.color);
+            spColorMap.set(sp.id, sp.color);
+          }
+        }
+        const rows: (CaptionBlockLine & { rowKey?: string })[] = [];
+        for (const it of liveTrTailItems) {
+          const split = splitTranscriptTranslation(it.line, tgtCode, true);
+          if (!split.hasTranslation || !split.translatedBody) continue;
+          const parsed = parseTranscriptLine(it.line);
+          const spLabel = parsed.speaker || "";
+          rows.push({
+            rowKey: `log-${it.index}`,
+            speaker_id: spLabel,
+            speaker_label: spLabel,
+            speaker_prefix: spLabel ? `${spLabel}: ` : "",
+            color: spLabel ? spColorMap.get(spLabel) || "" : "",
+            speaker_color: spLabel ? spColorMap.get(spLabel) || "" : "",
+            text: split.translatedBody,
+            is_passthrough: false,
+          });
+        }
+        stackedTranslated = rows;
+      } else if (captionBlocks && captionBlocks.translated.length > 0) {
+        const onlyTr = captionBlocks.translated.filter((c) => !c.is_passthrough);
+        stackedTranslated = mergeConsecutiveSpeakerBlocks(
+          onlyTr.length > 0 ? onlyTr : captionBlocks.translated
+        );
       } else {
-        stackedTranslated = reflowPreviewCaptionLines(
-          captions.filter((c) => Boolean(c.is_translation))
+        stackedTranslated = mergeConsecutiveSpeakerBlocks(
+          reflowPreviewCaptionLines(captions.filter((c) => Boolean(c.is_translation)))
         );
       }
     }
@@ -1103,7 +1256,15 @@ export function App(): React.ReactElement {
       targetLangLabel,
       stackedTranslated,
     };
-  }, [captionBlocks, captions, snapshot?.config, transcriptFontPx]);
+  }, [
+    captionBlocks,
+    captions,
+    liveTrLogSyncActive,
+    liveTrTailItems,
+    snapshot?.config,
+    snapshot?.speakers,
+    transcriptFontPx,
+  ]);
 
   useEffect(() => {
     if (!captionView.translateOn) {
@@ -1515,7 +1676,10 @@ export function App(): React.ReactElement {
                   <div className="caption-stack-section caption-stack-tr">
                     <div className="caption-stack-head">
                       <span>Live Translation · {captionView.targetLangLabel}</span>
-                      <span className="tabular">{captionView.stackedTranslated.length} lines</span>
+                      <span className="tabular">
+                        {captionView.stackedTranslated.length}{" "}
+                        {captionView.stackedTranslated.length === 1 ? "turn" : "turns"}
+                      </span>
                     </div>
                     <div
                       ref={capTrBlockRef}
@@ -1536,7 +1700,7 @@ export function App(): React.ReactElement {
                             : undefined;
                           return (
                             <p
-                              key={`tr-${idx}`}
+                              key={ln.rowKey || `tr-${idx}`}
                               className={
                                 ln.is_passthrough
                                   ? "caption-stack-line"

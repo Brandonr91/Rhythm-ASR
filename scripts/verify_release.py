@@ -2368,7 +2368,69 @@ def _test_translate_stacked_layout_v2_3() -> None:
         assert alias_tr is not None and alias_tr != alias_master and alias_tr.name == "meeting.en.translated.txt"
         assert "Shalom aleichem." in alias_master.read_text(encoding="utf-8")
         assert "Peace unto you." in alias_tr.read_text(encoding="utf-8")
+
+        # 3b. Unified grouped-paragraph translation: replaces older sub-chunk translations cleanly
+        tl_grp = text_format.TranscriptLogger(Path(td))
+        fl_g0 = tl_grp.add_words(["The", "hunters", "graze", "now."], now=10.0, cfg=cfg, speaker_label="Speaker 1", logging_enabled=True)
+        g0 = fl_g0[0] if fl_g0 else tl_grp.force_flush(cfg, logging_enabled=True)
+        assert g0 is not None
+        u0, s0_i, e0_i = tl_grp.set_group_translation(g0[0], "הציידים רועים עכשיו.", "he", cfg)
+        assert u0 is not None and (s0_i, e0_i) == (0, 0)
+        fl_g1 = tl_grp.add_words(["Just", "over", "the", "line."], now=13.0, cfg=cfg, speaker_label="Speaker 1", logging_enabled=True)
+        g1 = fl_g1[0] if fl_g1 else tl_grp.force_flush(cfg, logging_enabled=True)
+        assert g1 is not None
+        span_info = tl_grp.get_group_span_and_text(g1[0])
+        assert span_info is not None and span_info[0] == 0 and span_info[1] == 1
+        assert "The hunters graze now." in span_info[2] and "Just over the line." in span_info[2]
+        u1, s1_i, e1_i = tl_grp.set_group_translation(g1[0], "הציידים רועים עכשיו ממש מעבר לקו.", "he", cfg)
+        assert u1 is not None and (s1_i, e1_i) == (0, 1)
+        grouped_lines = tl_grp.entries
+        assert len(grouped_lines) == 1
+        assert grouped_lines[0].count("[HE:") == 1
+        assert "[HE: הציידים רועים עכשיו ממש מעבר לקו.]" in grouped_lines[0]
+        # Dual-doc translation must emit ONLY the unified group translation (zero English prefix)
+        orig_docs, tr_docs = tl_grp._group_records_dual_docs(tl_grp._records)
+        assert len(orig_docs) == 1 and len(tr_docs) == 1
+        assert "The hunters" not in tr_docs[0] and "הציידים רועים עכשיו ממש מעבר לקו." in tr_docs[0]
+        # Speaker split atomically clears group_translation on g1 while preserving g0's original translation
+        assert tl_grp.replace_entry_speaker(g1[0], "Speaker 2", cfg) is not None
+        assert tl_grp._records[g1[0]].group_translation == "" and tl_grp._records[g1[0]].group_translation_start == -1
+        split_lines = tl_grp.entries
+        assert len(split_lines) == 2 and "[HE: הציידים רועים עכשיו.]" in split_lines[0]
+        # Remap merging a multi-chunk Speaker 2 paragraph into Speaker 1 preserves BOTH group translations
+        fl_g2 = tl_grp.add_words(["And", "one", "more", "chunk."], now=15.0, cfg=cfg, speaker_label="Speaker 2", logging_enabled=True)
+        g2 = fl_g2[0] if fl_g2 else tl_grp.force_flush(cfg, logging_enabled=True)
+        assert g2 is not None
+        assert tl_grp.set_group_translation(g2[0], "ממש מעבר לקו ועוד חלק.", "he", cfg)[0] is not None
+        assert tl_grp.remap_speaker("Speaker 2", "Speaker 1", cfg) is True
+        merged_lines = tl_grp.entries
+        assert len(merged_lines) == 1
+        assert "הציידים רועים עכשיו." in merged_lines[0] and "ממש מעבר לקו ועוד חלק." in merged_lines[0]
+        _, merged_tr_docs = tl_grp._group_records_dual_docs(tl_grp._records)
+        assert len(merged_tr_docs) == 1
+        assert "הציידים רועים עכשיו." in merged_tr_docs[0] and "ממש מעבר לקו ועוד חלק." in merged_tr_docs[0]
+        # set_entry_translation directly overwriting a record must clear any prior group_translation
+        assert tl_grp.set_group_translation(g2[0], "תרגום קבוצתי.", "he", cfg)[0] is not None
+        assert tl_grp.set_entry_translation(g2[0], "תרגום חדש.", "he", cfg) is not None
+        assert tl_grp._records[g2[0]].group_translation == ""
+        tl_grp.close()
         tl.close()
+
+    # 3c. CaptionBuffer.set_span_translation(replace_inner=True) removes inner & clips outer overlapping spans
+    buf_r = text_format.CaptionBuffer()
+    rs0 = buf_r.current_seq()
+    buf_r.add(["One", "two."], "", cfg, now=1.0, speaker_id="Speaker 1")
+    re0 = buf_r.current_seq()
+    assert buf_r.set_span_translation(rs0, re0, "Uno dos.", "es") is True
+    rs1 = buf_r.current_seq()
+    buf_r.add(["Three", "four."], "", cfg, now=2.0, speaker_id="Speaker 1")
+    re1 = buf_r.current_seq()
+    assert buf_r.set_span_translation(rs1, re1, "Tres cuatro.", "es") is True
+    assert buf_r.set_span_translation(rs0, re1, "Uno dos tres cuatro.", "es", replace_inner=True) is True
+    assert len(buf_r._translations) == 1 and buf_r._translations[rs0][1] == "Uno dos tres cuatro."
+    # Post-split sub-span [rs1, re1) clips outer span [rs0, re1) to [rs0, rs1) so it is never shadowed
+    assert buf_r.set_span_translation(rs1, re1, "Tres cuatro split.", "es", replace_inner=True) is True
+    assert buf_r._translations[rs0][0] == rs1 and buf_r._translations[rs1] == (re1, "Tres cuatro split.", "ES")
 
     # 4. TranscriptRefiner never skips when source_language == target_language (routes via "auto")
     try:
@@ -2401,6 +2463,7 @@ def _test_translate_stacked_layout_v2_3() -> None:
     set_web_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
     set_qt_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
     assert "caption-stack-tr" in app_src and "data-collapsed=" in app_src and "text-size-stepper" in app_src
+    assert "liveTrTailItems" in app_src and "splitTranscriptTranslation" in app_src
     assert 'id="caption-target-lang-2"' not in app_src and "translation_view" in app_src
     assert "log-view-tabs" in vlog_src and "log-per-turn-tr" in vlog_src and "exportActiveView" in vlog_src
     assert "translation_view" in set_web_src and "tr_view_combo" in set_qt_src
