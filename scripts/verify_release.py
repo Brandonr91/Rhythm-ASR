@@ -2413,6 +2413,45 @@ def _test_translate_stacked_layout_v2_3() -> None:
         assert tl_grp.set_group_translation(g2[0], "תרגום קבוצתי.", "he", cfg)[0] is not None
         assert tl_grp.set_entry_translation(g2[0], "תרגום חדש.", "he", cfg) is not None
         assert tl_grp._records[g2[0]].group_translation == ""
+
+        # 3d. Sentence-aware paragraph grouping: soft 65-word cap at sentence end, 110-word hard cap mid-sentence
+        tl_sent = text_format.TranscriptLogger(Path(td))
+        w58_mid = " ".join(f"word{i}" for i in range(56)) + " and despite"
+        w20_cont = "being a newly formed battalion " + " ".join(f"tail{i}" for i in range(14)) + "."
+        w15_next = "Great game and " + " ".join(f"next{i}" for i in range(11)) + "."
+        tl_sent._records = [
+            text_format.TranscriptEntry(stamp="15:18:15", speaker="Speaker 1", text=w58_mid, created_t=10.0, started_t=1.0),
+            text_format.TranscriptEntry(stamp="15:18:43", speaker="Speaker 1", text=w20_cont, created_t=18.0, started_t=12.0),
+            text_format.TranscriptEntry(stamp="15:18:55", speaker="Speaker 1", text=w15_next, created_t=25.0, started_t=20.0),
+        ]
+        sent_grouped = tl_sent.entries
+        assert len(sent_grouped) == 2, f"Mid-sentence 58+20=78 words must stay merged; post-period must split: {len(sent_grouped)}"
+        assert "and despite being a newly formed battalion" in sent_grouped[0]
+        assert "Great game and" in sent_grouped[1]
+        assert tl_sent._group_records(tl_sent._records) == sent_grouped
+        orig_s, _tr_s = tl_sent._group_records_dual_docs(tl_sent._records)
+        assert len(orig_s) == 2 and "and despite being a newly formed battalion" in orig_s[0]
+        sp_span = tl_sent.get_group_span_and_text(1)
+        assert sp_span is not None and sp_span[0] == 0 and sp_span[1] == 1
+        # Hard cap (110 words) still prevents unbounded walls of text when no punctuation appears
+        w60_unp = " ".join(f"run{i}" for i in range(60))
+        w55_unp = " ".join(f"more{i}" for i in range(55))
+        tl_sent._records = [
+            text_format.TranscriptEntry(stamp="15:19:00", speaker="Speaker 1", text=w60_unp, created_t=10.0, started_t=1.0),
+            text_format.TranscriptEntry(stamp="15:19:20", speaker="Speaker 1", text=w55_unp, created_t=18.0, started_t=12.0),
+        ]
+        tl_sent._invalidate_grouped_cache()
+        assert len(tl_sent.entries) == 2, "Mid-sentence >110 words must still break at GROUP_HARD_MAX_WORDS"
+        # Caseless RTL scripts (Hebrew/Yiddish/Arabic) must respect clean 65-word break after '.'
+        he_58 = " ".join(["שלום"] * 58) + "."
+        he_12 = " ".join(["עולם"] * 12) + "."
+        tl_sent._records = [
+            text_format.TranscriptEntry(stamp="15:20:00", speaker="Speaker 1", text=he_58, created_t=10.0, started_t=1.0),
+            text_format.TranscriptEntry(stamp="15:20:10", speaker="Speaker 1", text=he_12, created_t=15.0, started_t=12.0),
+        ]
+        tl_sent._invalidate_grouped_cache()
+        assert len(tl_sent.entries) == 2, "Caseless RTL script after '.' must break at GROUP_MAX_WORDS"
+        tl_sent.close()
         tl_grp.close()
         tl.close()
 

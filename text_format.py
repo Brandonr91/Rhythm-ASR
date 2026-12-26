@@ -204,7 +204,11 @@ def _first_alpha_case(word: str) -> str:
     """Return 'upper', 'lower', or '' for the first alphabetic character in `word`."""
     for ch in word:
         if ch.isalpha():
-            return "upper" if ch.isupper() else "lower"
+            if ch.isupper():
+                return "upper"
+            if ch.islower():
+                return "lower"
+            return ""
     return ""
 
 
@@ -1555,6 +1559,7 @@ class TranscriptLogger:
     DUAL_CLAUSE_WORDS = 14
     DUAL_MAX_UTTERANCE_WORDS = 24
     GROUP_MAX_WORDS = 65
+    GROUP_HARD_MAX_WORDS = 110
     GROUP_MAX_GAP_S = 10.0
     DISK_COALESCE_S = 0.25
     _GROUP_CHECKPOINT_STRIDE = 64
@@ -1745,6 +1750,38 @@ class TranscriptLogger:
         return g_words, g_last_plain
 
     @classmethod
+    def _can_merge_into_group(
+        cls,
+        g_speaker: str,
+        g_words: int,
+        g_last_t: float,
+        g_last_plain: str,
+        r: TranscriptEntry,
+        w_cnt: int,
+    ) -> bool:
+        """Sentence-aware paragraph merge: soft 65-word cap at sentence ends, 110-word hard cap mid-sentence."""
+        if r.speaker != g_speaker:
+            return False
+        r_start = r.started_t if r.started_t > 0.0 else r.created_t
+        within_gap = (
+            r_start <= 0.0
+            or g_last_t <= 0.0
+            or (r_start - g_last_t) <= cls.GROUP_MAX_GAP_S
+        )
+        if not within_gap:
+            return False
+        next_words = g_words + w_cnt
+        if next_words <= cls.GROUP_MAX_WORDS:
+            return True
+        if next_words > cls.GROUP_HARD_MAX_WORDS:
+            return False
+        prev_toks = g_last_plain.strip().split()
+        prev_incomplete = bool(prev_toks and not _SENTENCE_END.search(prev_toks[-1]))
+        next_toks = r.text.strip().split()
+        next_starts_lower = bool(next_toks and _first_alpha_case(next_toks[0]) == "lower")
+        return prev_incomplete or next_starts_lower
+
+    @classmethod
     def _group_records(cls, records: list[TranscriptEntry]) -> list[str]:
         """Group consecutive same-speaker sentences into readable paragraphs."""
         if not records:
@@ -1769,17 +1806,8 @@ class TranscriptLogger:
 
         for rec_idx, r in enumerate(records):
             w_cnt = len(r.text.split())
-            r_start = r.started_t if r.started_t > 0.0 else r.created_t
-            within_gap = (
-                r_start <= 0.0
-                or g_last_t <= 0.0
-                or (r_start - g_last_t) <= cls.GROUP_MAX_GAP_S
-            )
-            can_merge = (
-                bool(g_entries)
-                and r.speaker == g_speaker
-                and within_gap
-                and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
+            can_merge = bool(g_entries) and cls._can_merge_into_group(
+                g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
             )
             if can_merge:
                 g_words, g_last_plain = cls._merge_segment_into_group(
@@ -1891,13 +1919,9 @@ class TranscriptLogger:
         w_cnt = len(r.text.split())
         if self._g_tail_state is not None:
             g_start_idx, g_stamp, g_speaker, g_entries, g_words, g_last_t, g_last_plain = self._g_tail_state
-            r_start = r.started_t if r.started_t > 0.0 else r.created_t
-            within_gap = (
-                r_start <= 0.0
-                or g_last_t <= 0.0
-                or (r_start - g_last_t) <= self.GROUP_MAX_GAP_S
-            )
-            if r.speaker == g_speaker and within_gap and (g_words + w_cnt <= self.GROUP_MAX_WORDS):
+            if self._can_merge_into_group(
+                g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
+            ):
                 g_words, g_last_plain = self._merge_segment_into_group(
                     g_entries, g_words, g_last_plain, r
                 )
@@ -2272,17 +2296,8 @@ class TranscriptLogger:
 
         for rec_idx, r in enumerate(records):
             w_cnt = len(r.text.split())
-            r_start = r.started_t if r.started_t > 0.0 else r.created_t
-            within_gap = (
-                r_start <= 0.0
-                or g_last_t <= 0.0
-                or (r_start - g_last_t) <= cls.GROUP_MAX_GAP_S
-            )
-            can_merge = (
-                bool(g_entries)
-                and r.speaker == g_speaker
-                and within_gap
-                and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
+            can_merge = bool(g_entries) and cls._can_merge_into_group(
+                g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
             )
             if can_merge:
                 g_words, g_last_plain = cls._merge_segment_into_group(
@@ -2460,18 +2475,12 @@ class TranscriptLogger:
         g_last_plain = ""
         for idx, r in enumerate(self._records):
             w_cnt = len(r.text.split())
-            r_start = r.started_t if r.started_t > 0.0 else r.created_t
-            within_gap = (
-                r_start <= 0.0
-                or g_last_t <= 0.0
-                or (r_start - g_last_t) <= self.GROUP_MAX_GAP_S
-            )
             can_merge = (
                 idx > 0
                 and bool(g_plains)
-                and r.speaker == g_speaker
-                and within_gap
-                and (g_words + w_cnt <= self.GROUP_MAX_WORDS)
+                and self._can_merge_into_group(
+                    g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
+                )
             )
             if can_merge:
                 deduped = dedupe_boundary_overlap(
