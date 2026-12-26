@@ -813,8 +813,7 @@ class CaptionBuffer:
         self._dual_cache_key: tuple[int, int, tuple[str, ...], str, int] | None = None
         self._dual_cached_prefix_segs: list[tuple[str, int | None, list[str]]] = []
         self._dual_cached_last_seg: tuple[str, int | None, list[str]] | None = None
-        # start_seq -> (end_seq, secondary_text, secondary_lang, primary_text, primary_lang, mode)
-        self._translations: dict[int, tuple[int, str, str, str, str, str]] = {}
+        self._translations: dict[int, tuple[int, str, str]] = {}  # start_seq -> (end_seq, text, lang)
 
     def invalidate_vocab_cache(self) -> None:
         self._vocab_epoch += 1
@@ -989,7 +988,7 @@ class CaptionBuffer:
         return apply_custom_vocab(" ".join(words), self._get_vocab(cfg))
 
     def clear_translations(self) -> None:
-        """Clear cached per-span translations (e.g. when switching Single/Bilingual mode or target languages)."""
+        """Clear cached per-span translations (e.g. when changing target language)."""
         if self._translations:
             self._translations.clear()
             self._items_ver += 1
@@ -1001,29 +1000,14 @@ class CaptionBuffer:
         end_seq: int,
         translation: str,
         lang_code: str = "",
-        *,
-        primary_text: str = "",
-        primary_lang: str = "",
-        mode: str = "",
     ) -> bool:
-        """Attach asynchronous Single or Bilingual translation text to words in [start_seq, end_seq)."""
-        sec = " ".join((translation or "").split()).strip()
-        pri = " ".join((primary_text or "").split()).strip()
-        if (not sec and not pri) or not self.items or end_seq <= start_seq:
+        """Attach an asynchronous translated subtitle line to words in [start_seq, end_seq)."""
+        tr = " ".join((translation or "").split()).strip()
+        if not tr or not self.items or end_seq <= start_seq:
             return False
         if not any(start_seq <= sid < end_seq for sid, _, _ in self.items):
             return False
-        eff_mode = (mode or "").strip().lower()
-        if eff_mode not in ("", "single", "bilingual"):
-            eff_mode = ""
-        self._translations[int(start_seq)] = (
-            int(end_seq),
-            sec,
-            (lang_code or "").strip().upper(),
-            pri,
-            (primary_lang or "").strip().upper(),
-            eff_mode,
-        )
+        self._translations[int(start_seq)] = (int(end_seq), tr, (lang_code or "").strip().upper())
         self._items_ver += 1
         return True
 
@@ -1116,10 +1100,10 @@ class CaptionBuffer:
         show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
         max_chars = max(12, int(cfg.max_chars))
         dual_on = bool(getattr(cfg, "dual_subtitles_enabled", False))
-        tr_mode_cfg = str(getattr(cfg, "translation_mode", "bilingual") or "bilingual").strip().lower()
+        tr_view = str(getattr(cfg, "translation_view", "per_turn") or "per_turn").strip().lower()
         wrapped: list[DisplayLine] = []
 
-        if dual_on and self._translations:
+        if dual_on and tr_view != "original" and self._translations:
             # Dual-line / translated-span path: cache custom_vocab normalization on completed prefix
             # segments so 80 ms partial-word updates stay O(tail_len) rather than re-normalizing all segments.
             dual_key = (self._items_ver, len(self._translations), packs_key, cfg.custom_vocab, self._vocab_epoch)
@@ -1182,35 +1166,19 @@ class CaptionBuffer:
 
             last_seen_sp = ""
             tr_max_chars = max(14, int(round(max_chars / 0.86)))
-            replaced_primary_spans: set[int] = set()
             emitted_secondary_spans: set[int] = set()
+            replaced_primary_spans: set[int] = set()
             for seg_sp, seg_sk, seg_words in norm_segments:
                 if not seg_words:
                     continue
-                span_tr = self._translations.get(seg_sk) if seg_sk is not None else None
-                render_words = seg_words
-                secondary_txt = ""
-                if span_tr is not None and seg_sk is not None:
+                if tr_view == "translation_only" and seg_sk is not None and seg_sk in self._translations:
                     if seg_sk in replaced_primary_spans:
                         continue
-                    _end_s, sec_txt, _sec_lang, pri_txt, _pri_lang, span_mode = span_tr
-                    eff_mode = span_mode or tr_mode_cfg
-                    if eff_mode == "single":
-                        repl_txt = pri_txt or sec_txt
-                        if repl_txt:
-                            render_words = repl_txt.split()
-                            replaced_primary_spans.add(seg_sk)
-                    else:
-                        if pri_txt:
-                            render_words = pri_txt.split()
-                            replaced_primary_spans.add(seg_sk)
-                        if (
-                            sec_txt
-                            and seg_sk not in emitted_secondary_spans
-                            and (not pri_txt or sec_txt.lower() != pri_txt.lower())
-                        ):
-                            secondary_txt = sec_txt
-                            emitted_secondary_spans.add(seg_sk)
+                    replaced_primary_spans.add(seg_sk)
+                    _end_s, tr_only_txt, _tr_lang = self._translations[seg_sk]
+                    render_words = tr_only_txt.split() if tr_only_txt else seg_words
+                else:
+                    render_words = seg_words
                 cur_words: list[str] = []
                 cur_prefix = ""
                 for w in render_words:
@@ -1243,7 +1211,14 @@ class CaptionBuffer:
                     wrapped.append(
                         DisplayLine(" ".join(cur_words), speaker_id=seg_sp, speaker_prefix=cur_prefix)
                     )
-                if secondary_txt:
+                if (
+                    tr_view != "translation_only"
+                    and seg_sk is not None
+                    and seg_sk in self._translations
+                    and seg_sk not in emitted_secondary_spans
+                ):
+                    emitted_secondary_spans.add(seg_sk)
+                    _end_s, secondary_txt, _tr_lang = self._translations[seg_sk]
                     tr_cur: list[str] = []
                     tr_fit = fits_tr_px or fits_px
                     for tw in secondary_txt.split():
@@ -1375,7 +1350,7 @@ class CaptionBuffer:
 
             flush_line()
 
-        min_lines = 2 if (dual_on and tr_mode_cfg != "single") else 1
+        min_lines = 2 if (dual_on and tr_view in ("per_turn", "split_docs")) else 1
         n = max(min_lines, int(cfg.max_lines))
         if cfg.flow_mode == "pop":
             total = len(wrapped)
@@ -1391,26 +1366,134 @@ class CaptionBuffer:
     ) -> list[str]:
         return [dl.full_text for dl in self.display_lines(cfg, fits_px=fits_px, resolve_name=resolve_name)]
 
+    def translation_blocks(
+        self,
+        cfg: OverlayConfig,
+        resolve_name: Callable[[str], str] | None = None,
+        max_turns: int = 10,
+        finalized_before_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Build live-capture blocks for all 4 translation views: turns, translated (with pass-through), native, live."""
+        if not self.items and not self.pending:
+            return {"turns": [], "translated": [], "native": [], "live": None}
 
-def _format_entry_body(
-    text: str,
-    translation: str,
-    translation_lang: str,
-    secondary_translation: str = "",
-    secondary_lang: str = "",
-) -> str:
-    tags: list[str] = []
+        rules = self._get_vocab(cfg)
+        show_sp = bool(cfg.speaker_id_enabled and cfg.speaker_show_on_overlay)
+        active_spans = sorted(self._translations.items(), key=lambda kv: kv[0])
+
+        def _span_for_sid(sid: int) -> int | None:
+            for s_seq, span_val in active_spans:
+                if s_seq <= sid < span_val[0]:
+                    return s_seq
+            return None
+
+        # Partition items into (speaker_id, span_key, is_finalized, words)
+        raw_segs: list[tuple[str, int | None, bool, list[str]]] = []
+        for sid, sp, w in self.items:
+            sk = _span_for_sid(sid)
+            is_fin = (sk is not None) or (finalized_before_seq is not None and sid < finalized_before_seq)
+            if raw_segs and raw_segs[-1][0] == sp and raw_segs[-1][1] == sk and raw_segs[-1][2] == is_fin:
+                raw_segs[-1][3].append(w)
+            else:
+                raw_segs.append((sp, sk, is_fin, [w]))
+
+        turns_out: list[dict[str, str]] = []
+        translated_out: list[dict[str, Any]] = []
+        native_out: list[dict[str, str]] = []
+        live_segments: list[tuple[str, str]] = []
+        emitted_tr_spans: set[int] = set()
+
+        def _sp_prefix(sp_id: str) -> str:
+            if not (show_sp and sp_id):
+                return ""
+            lbl = resolve_name(sp_id) if resolve_name else sp_id
+            return f"{lbl}: " if lbl else ""
+
+        for seg_sp, seg_sk, is_fin, seg_ws in raw_segs:
+            if is_fin:
+                norm_spoken = normalize_surface_text(
+                    apply_custom_vocab(" ".join(seg_ws), rules),
+                    smart_formatting=cfg.smart_formatting,
+                ).strip()
+                pref = _sp_prefix(seg_sp)
+                tr_txt = ""
+                if seg_sk is not None and seg_sk in self._translations and seg_sk not in emitted_tr_spans:
+                    emitted_tr_spans.add(seg_sk)
+                    _end_s, tr_txt, _tr_lang = self._translations[seg_sk]
+                if norm_spoken or tr_txt:
+                    turns_out.append(
+                        {
+                            "speaker_id": seg_sp,
+                            "speaker_prefix": pref,
+                            "native": norm_spoken,
+                            "translated": tr_txt,
+                        }
+                    )
+                if norm_spoken:
+                    native_out.append({"speaker_id": seg_sp, "speaker_prefix": pref, "text": norm_spoken})
+                # Same-language pass-through: if a finalized turn has no separate translation,
+                # pass through the spoken text so Translation Only / Split Docs have zero gaps.
+                eff_tr = tr_txt or norm_spoken
+                if eff_tr:
+                    translated_out.append(
+                        {
+                            "speaker_id": seg_sp,
+                            "speaker_prefix": pref,
+                            "text": eff_tr,
+                            "is_passthrough": not bool(tr_txt),
+                        }
+                    )
+            else:
+                norm_live = normalize_surface_text(
+                    apply_custom_vocab(" ".join(seg_ws), rules),
+                    smart_formatting=cfg.smart_formatting,
+                ).strip()
+                if norm_live:
+                    live_segments.append((seg_sp, norm_live))
+
+        if self.pending:
+            p_norm = normalize_surface_text(
+                apply_custom_vocab(self.pending, rules),
+                smart_formatting=cfg.smart_formatting,
+            ).strip()
+            if p_norm:
+                if live_segments and live_segments[-1][0] == self.pending_speaker:
+                    live_segments[-1] = (self.pending_speaker, f"{live_segments[-1][1]} {p_norm}".strip())
+                else:
+                    live_segments.append((self.pending_speaker, p_norm))
+
+        live_entry: dict[str, str] | None = None
+        if live_segments:
+            last_sp = live_segments[-1][0]
+            # Collect ONLY the contiguous trailing run for the active speaker
+            contig_tail: list[str] = []
+            for sp_i, txt in reversed(live_segments):
+                if sp_i != last_sp:
+                    break
+                contig_tail.append(txt)
+            contig_tail.reverse()
+            live_txt = " ".join(contig_tail).strip() if contig_tail else live_segments[-1][1]
+            if live_txt:
+                live_entry = {
+                    "speaker_id": last_sp,
+                    "speaker_prefix": _sp_prefix(last_sp),
+                    "text": live_txt,
+                }
+
+        cap = max(1, int(max_turns))
+        return {
+            "turns": turns_out[-cap:],
+            "translated": translated_out[-cap:],
+            "native": native_out[-cap:],
+            "live": live_entry,
+        }
+
+
+def _format_entry_body(text: str, translation: str, translation_lang: str) -> str:
     if translation:
         safe_tr = translation.replace("[", "(").replace("]", ")")
         tag = f"{translation_lang.upper()}: " if translation_lang else ""
-        tags.append(f"[{tag}{safe_tr}]")
-    if secondary_translation:
-        safe_tr2 = secondary_translation.replace("[", "(").replace("]", ")")
-        tag2 = f"{secondary_lang.upper()}: " if secondary_lang else ""
-        tags.append(f"[{tag2}{safe_tr2}]")
-    if tags:
-        joined = " ".join(tags)
-        return f"{text} {joined}" if text else joined
+        return f"{text} [{tag}{safe_tr}]" if text else f"[{tag}{safe_tr}]"
     return text
 
 
@@ -1429,17 +1512,9 @@ class TranscriptEntry:
     started_t: float = 0.0
     translation: str = ""
     translation_lang: str = ""
-    translation_secondary: str = ""
-    translation_secondary_lang: str = ""
 
     def body_with_translation(self) -> str:
-        return _format_entry_body(
-            self.text,
-            self.translation,
-            self.translation_lang,
-            self.translation_secondary,
-            self.translation_secondary_lang,
-        )
+        return _format_entry_body(self.text, self.translation, self.translation_lang)
 
     def format_line(self) -> str:
         prefix = f"{self.speaker}: " if self.speaker else ""
@@ -1476,6 +1551,7 @@ class TranscriptLogger:
         self._cur_first_word_t: float = 0.0
         self._last_word_t: float = 0.0
         self.session_file: Path | None = None
+        self.last_translation_file: Path | None = None
         self._bound_file: bool = False
         self._dirty: bool = False
         self._has_pending_snapshot: bool = False
@@ -1495,7 +1571,7 @@ class TranscriptLogger:
         self._disk_lock = threading.Lock()
         self._disk_cond = threading.Condition(self._disk_lock)
         self._disk_io_lock = threading.Lock()
-        self._pending_disk_write: tuple[Path, str | None, int] | None = None
+        self._pending_disk_write: tuple[Path, str | None, int, str] | None = None
         self._disk_write_seq: int = 0
         self._disk_written_seq: int = 0
         self._disk_stop: bool = False
@@ -1545,13 +1621,7 @@ class TranscriptLogger:
             allow_single_word=True,
             allow_empty=True,
         )
-        seg_body = _format_entry_body(
-            deduped_text,
-            r.translation,
-            r.translation_lang,
-            r.translation_secondary,
-            r.translation_secondary_lang,
-        )
+        seg_body = _format_entry_body(deduped_text, r.translation, r.translation_lang)
         if seg_body:
             g_texts.append(seg_body)
         if deduped_text:
@@ -1825,6 +1895,7 @@ class TranscriptLogger:
     def unbind_session(self) -> None:
         self.flush_disk_sync()
         self.session_file = None
+        self.last_translation_file = None
         self._bound_file = False
 
     def clear(self) -> None:
@@ -1845,6 +1916,7 @@ class TranscriptLogger:
             self._cur_speaker = ""
             self._cur_first_word_t = 0.0
             self.session_file = None
+            self.last_translation_file = None
             self._bound_file = False
             self._dirty = False
             self._has_pending_snapshot = False
@@ -1973,6 +2045,95 @@ class TranscriptLogger:
             return self._flush_current(cfg, logging_enabled=logging_enabled, now=self._last_word_t)
         return None
 
+    @staticmethod
+    def derive_translation_path(master_path: Path, lang_code: str) -> Path:
+        """Map `session.txt` + `es` -> `session.es.txt` without ever aliasing master_path."""
+        p = Path(master_path)
+        code = re.sub(r"[^a-z0-9]+", "", (lang_code or "tr").strip().lower()) or "tr"
+        suffix = p.suffix or ".txt"
+        stem = p.stem
+        if stem.lower().endswith(f".{code}"):
+            return p.with_name(f"{stem}.translated{suffix}")
+        return p.with_name(f"{stem}.{code}{suffix}")
+
+    @staticmethod
+    def _resolve_dual_save_lang(cfg: OverlayConfig) -> str:
+        if bool(getattr(cfg, "dual_subtitles_enabled", False)) and bool(
+            getattr(cfg, "dual_log_translations", True)
+        ):
+            code = re.sub(r"[^a-z0-9]+", "", str(getattr(cfg, "target_language", "en") or "en").strip().lower())
+            return code or "en"
+        return ""
+
+    @classmethod
+    def _group_records_dual_docs(cls, records: list[TranscriptEntry]) -> tuple[list[str], list[str]]:
+        """Group consecutive same-speaker turns into (original_master_lines, translation_doc_lines).
+
+        Original Master contains pure spoken text (zero inline [LANG:] tags).
+        Translation Document contains translated text with seamless same-language pass-through.
+        """
+        if not records:
+            return [], []
+        orig_out: list[str] = []
+        tr_out: list[str] = []
+        g_stamp = ""
+        g_speaker = ""
+        g_orig: list[str] = []
+        g_tr: list[str] = []
+        g_words = 0
+        g_last_t = 0.0
+        g_last_plain = ""
+
+        def emit() -> None:
+            if not g_orig and not g_tr:
+                return
+            prefix = f"{g_speaker}: " if g_speaker else ""
+            orig_out.append(f"[{g_stamp}] {prefix}{' '.join(g_orig)}".rstrip())
+            tr_out.append(f"[{g_stamp}] {prefix}{' '.join(g_tr)}".rstrip())
+
+        for r in records:
+            w_cnt = len(r.text.split())
+            r_start = r.started_t if r.started_t > 0.0 else r.created_t
+            within_gap = (
+                r_start <= 0.0
+                or g_last_t <= 0.0
+                or (r_start - g_last_t) <= cls.GROUP_MAX_GAP_S
+            )
+            can_merge = (
+                bool(g_orig)
+                and r.speaker == g_speaker
+                and within_gap
+                and (g_words + w_cnt <= cls.GROUP_MAX_WORDS)
+            )
+            if can_merge:
+                deduped_text = dedupe_boundary_overlap(
+                    g_last_plain,
+                    r.text,
+                    allow_single_word=True,
+                    allow_empty=True,
+                )
+                if deduped_text:
+                    g_orig.append(deduped_text)
+                    g_words += len(deduped_text.split())
+                    g_last_plain = _tail_context_words(g_last_plain, deduped_text)
+                tr_piece = (r.translation or "").strip() or deduped_text
+                if tr_piece:
+                    g_tr.append(tr_piece)
+                if r.created_t > 0.0:
+                    g_last_t = r.created_t
+            else:
+                emit()
+                g_stamp = r.stamp
+                g_speaker = r.speaker
+                g_orig = [r.text] if r.text else []
+                tr_piece = (r.translation or "").strip() or r.text
+                g_tr = [tr_piece] if tr_piece else []
+                g_words = w_cnt
+                g_last_t = r.created_t
+                g_last_plain = _tail_context_words("", r.text)
+        emit()
+        return orig_out, tr_out
+
     def save_to_file(
         self,
         path: Path,
@@ -1980,11 +2141,16 @@ class TranscriptLogger:
         bind_session: bool = True,
         include_pending: bool = True,
     ) -> Path:
-        """Write current session transcript atomically (UTF-8, LF) and optionally bind for live updates."""
+        """Write current session transcript atomically (UTF-8, LF) and optionally bind for live updates.
+
+        When live translation is enabled with dual_log_translations=True, writes TWO separate
+        time-tagged documents: `session.txt` (Original Master) and `session.<lang>.txt` (Translation Doc).
+        """
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        lines = list(self.entries)
-        wrote_pending = False
+        dual_lang = self._resolve_dual_save_lang(cfg)
+
+        pending_line = ""
         if include_pending and self._cur_words:
             p_words = _collapse_phrase_stutters(self._cur_words) if cfg.collapse_stutters else self._cur_words
             rules = self._get_vocab(cfg)
@@ -1994,14 +2160,38 @@ class TranscriptLogger:
             )
             prefix = f"{self._cur_speaker}: " if self._cur_speaker else ""
             stamp = self._cur_stamp or datetime.now().strftime("%H:%M:%S")
-            lines.append(f"[{stamp}] {prefix}{body}")
-            wrote_pending = True
-        payload = ("\n".join(lines) + "\n") if lines else ""
+            pending_line = f"[{stamp}] {prefix}{body}"
+
+        tr_target: Path | None = None
+        tr_payload: str | None = None
+        if dual_lang:
+            with self._records_lock:
+                orig_lines, tr_lines = self._group_records_dual_docs(self._records)
+            if pending_line:
+                orig_lines.append(pending_line)
+                tr_lines.append(pending_line)
+            payload = ("\n".join(orig_lines) + "\n") if orig_lines else ""
+            tr_target = self.derive_translation_path(target, dual_lang)
+            tr_payload = ("\n".join(tr_lines) + "\n") if tr_lines else ""
+        else:
+            lines = list(self.entries)
+            if pending_line:
+                lines.append(pending_line)
+            payload = ("\n".join(lines) + "\n") if lines else ""
+
+        wrote_pending = bool(pending_line)
         with self._disk_cond:
             self._disk_write_seq += 1
             seq = self._disk_write_seq
             self._pending_disk_write = None
-        self._write_payload_atomic(target, payload, seq)
+        self._write_payload_atomic(
+            target,
+            payload,
+            seq,
+            dual_lang=dual_lang,
+            tr_target=tr_target,
+            tr_payload=tr_payload,
+        )
         if bind_session:
             self.session_file = target
             self._bound_file = True
@@ -2077,7 +2267,7 @@ class TranscriptLogger:
             self._invalidate_grouped_from(entry_index)
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
-            self._schedule_disk_rewrite()
+            self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return formatted_line
 
     def set_entry_translation(
@@ -2086,48 +2276,27 @@ class TranscriptLogger:
         translation: str,
         lang_code: str,
         cfg: OverlayConfig,
-        *,
-        secondary_translation: str = "",
-        secondary_lang: str = "",
     ) -> str | None:
-        """Attach asynchronous translated suffix tag(s) `[LANG: ...]` while keeping original spoken text."""
-        tr1 = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
-        lg1 = (lang_code or "").strip().upper()
-        tr2 = " ".join((secondary_translation or "").replace("[", "(").replace("]", ")").split()).strip()
-        lg2 = (secondary_lang or "").strip().upper()
-        if not tr1 and not tr2:
+        """Attach an asynchronous translated subtitle suffix `[LANG: translation]` to a logged entry."""
+        tr = " ".join((translation or "").replace("[", "(").replace("]", ")").split()).strip()
+        if not tr:
             return None
+        lg = (lang_code or "").strip().upper()
         with self._records_lock:
             if entry_index < 0 or entry_index >= len(self._records):
                 return None
             rec = self._records[entry_index]
             src_low = " ".join((rec.text or "").split()).strip().lower()
-            eff_tr1, eff_lg1 = tr1, lg1
-            eff_tr2, eff_lg2 = tr2, lg2
-            # Skip redundant tag identical to original spoken text
-            if src_low and eff_tr1 and eff_tr1.lower() == src_low:
-                eff_tr1, eff_lg1 = "", ""
-            if src_low and eff_tr2 and eff_tr2.lower() == src_low:
-                eff_tr2, eff_lg2 = "", ""
-            if eff_tr1 and eff_tr2 and eff_tr1.lower() == eff_tr2.lower() and eff_lg1 == eff_lg2:
-                eff_tr2, eff_lg2 = "", ""
-            if not eff_tr1 and eff_tr2:
-                eff_tr1, eff_lg1, eff_tr2, eff_lg2 = eff_tr2, eff_lg2, "", ""
-            if (
-                rec.translation == eff_tr1
-                and rec.translation_lang == eff_lg1
-                and rec.translation_secondary == eff_tr2
-                and rec.translation_secondary_lang == eff_lg2
-            ):
+            if src_low and tr.lower() == src_low:
                 return None
-            rec.translation = eff_tr1
-            rec.translation_lang = eff_lg1
-            rec.translation_secondary = eff_tr2
-            rec.translation_secondary_lang = eff_lg2
+            if rec.translation == tr and rec.translation_lang == lg:
+                return None
+            rec.translation = tr
+            rec.translation_lang = lg
             self._invalidate_grouped_from(entry_index)
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
-            self._schedule_disk_rewrite()
+            self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return formatted_line
 
     def replace_entry_speaker(self, entry_index: int, speaker_label: str, cfg: OverlayConfig) -> str | None:
@@ -2143,7 +2312,7 @@ class TranscriptLogger:
             self._invalidate_grouped_from(entry_index)
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
-            self._schedule_disk_rewrite()
+            self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return formatted_line
 
     def remap_speaker(self, old_label: str, new_label: str, cfg: OverlayConfig) -> bool:
@@ -2166,7 +2335,7 @@ class TranscriptLogger:
             if changed and first_changed_idx is not None:
                 self._invalidate_grouped_from(first_changed_idx)
         if changed and self._should_write_disk(cfg) and self.session_file is not None:
-            self._schedule_disk_rewrite()
+            self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return changed
 
     def recent_text(self, n_lines: int) -> str:
@@ -2231,7 +2400,7 @@ class TranscriptLogger:
             if self.session_file is None or (not self._bound_file and self.session_file.parent != self.target_dir(cfg)):
                 out_dir = self.target_dir(cfg)
                 self.session_file = out_dir / self.default_filename()
-            self._schedule_disk_rewrite()
+            self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         else:
             self._dirty = True
         return idx, line
@@ -2242,23 +2411,62 @@ class TranscriptLogger:
                 return ""
             return "\n".join(self._get_grouped()) + "\n"
 
-    def _write_payload_atomic(self, target: Path, payload: str | None, seq: int) -> None:
+    def _materialize_dual_doc_payloads(self) -> tuple[str, str]:
+        with self._records_lock:
+            if not self._records:
+                return "", ""
+            orig_lines, tr_lines = self._group_records_dual_docs(self._records)
+            return (
+                ("\n".join(orig_lines) + "\n") if orig_lines else "",
+                ("\n".join(tr_lines) + "\n") if tr_lines else "",
+            )
+
+    @staticmethod
+    def _atomic_replace_text(dest: Path, text_payload: str) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(text_payload)
+            tmp.replace(dest)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+    def _write_payload_atomic(
+        self,
+        target: Path,
+        payload: str | None,
+        seq: int,
+        *,
+        dual_lang: str = "",
+        tr_target: Path | None = None,
+        tr_payload: str | None = None,
+    ) -> None:
         with self._disk_io_lock:
             if seq > 0 and seq <= self._disk_written_seq:
                 return
-            text_payload = self._materialize_grouped_payload() if payload is None else payload
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(target.suffix + ".tmp")
-            try:
-                with tmp.open("w", encoding="utf-8", newline="\n") as f:
-                    f.write(text_payload)
-                tmp.replace(target)
-            except Exception:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                raise
+            if payload is None:
+                if dual_lang:
+                    text_payload, tr_text = self._materialize_dual_doc_payloads()
+                    eff_tr_target = tr_target or self.derive_translation_path(target, dual_lang)
+                else:
+                    text_payload = self._materialize_grouped_payload()
+                    tr_text = None
+                    eff_tr_target = None
+            else:
+                text_payload = payload
+                tr_text = tr_payload
+                eff_tr_target = tr_target
+            self._atomic_replace_text(target, text_payload)
+            if eff_tr_target is not None and eff_tr_target != target and tr_text is not None:
+                self._atomic_replace_text(eff_tr_target, tr_text)
+                self.last_translation_file = eff_tr_target
+            else:
+                self.last_translation_file = None
             if seq > self._disk_written_seq:
                 self._disk_written_seq = seq
 
@@ -2279,19 +2487,19 @@ class TranscriptLogger:
                 job = self._pending_disk_write
                 self._pending_disk_write = None
             if job is not None:
-                target, payload, seq = job
+                target, payload, seq, dual_lang = job
                 try:
-                    self._write_payload_atomic(target, payload, seq)
+                    self._write_payload_atomic(target, payload, seq, dual_lang=dual_lang)
                 except Exception as exc:
                     logger.warning("Background transcript write failed (%s): %s", target, exc)
 
-    def _schedule_disk_rewrite(self) -> None:
+    def _schedule_disk_rewrite(self, dual_lang: str = "") -> None:
         target = self.session_file
         if target is None:
             return
         with self._disk_cond:
             self._disk_write_seq += 1
-            self._pending_disk_write = (target, None, self._disk_write_seq)
+            self._pending_disk_write = (target, None, self._disk_write_seq, dual_lang)
             if self._disk_thread is None or not self._disk_thread.is_alive():
                 self._disk_stop = False
                 self._disk_thread = threading.Thread(
@@ -2308,9 +2516,9 @@ class TranscriptLogger:
             job = self._pending_disk_write
             self._pending_disk_write = None
         if job is not None:
-            target, payload, seq = job
+            target, payload, seq, dual_lang = job
             try:
-                self._write_payload_atomic(target, payload, seq)
+                self._write_payload_atomic(target, payload, seq, dual_lang=dual_lang)
                 return True
             except Exception as exc:
                 logger.warning("Transcript disk flush failed (%s): %s", target, exc)

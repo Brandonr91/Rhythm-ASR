@@ -871,16 +871,16 @@ export const SettingsTab = React.memo(function SettingsTab({
 
         <div className="setting-row">
           <div className="setting-meta">
-            <span className="setting-label">Live translation subtitles</span>
+            <span className="setting-label">Live translation</span>
             <span className="setting-sub">
-              Translates all incoming speech (any language) into 1 language (Single) or 2 languages
-              (Bilingual) on Overlay, Web, and OBS
+              Translates all incoming speech into your chosen target language (shown in a dedicated
+              translated block above the spoken backlog and live line)
             </span>
           </div>
           <button
             type="button"
             role="switch"
-            aria-label="Enable live translation subtitles"
+            aria-label="Enable live translation"
             aria-checked={config.dual_subtitles_enabled}
             className="switch-btn"
             onClick={() =>
@@ -893,47 +893,15 @@ export const SettingsTab = React.memo(function SettingsTab({
 
         <div className="setting-row">
           <div className="setting-meta">
-            <span className="setting-label">Translation mode</span>
-            <span className="setting-sub">
-              Single replaces live captions with 1 chosen language; Bilingual shows Language 1 on
-              Line 1 and Language 2 in warm gold on Line 2
-            </span>
-          </div>
-          <div className="setting-ctrl">
-            <div className="segmented" role="group" aria-label="Translation mode">
-              <button
-                type="button"
-                disabled={!config.dual_subtitles_enabled}
-                aria-pressed={config.translation_mode === "single"}
-                onClick={() => onPatchConfig({ translation_mode: "single" })}
-              >
-                Single
-              </button>
-              <button
-                type="button"
-                disabled={!config.dual_subtitles_enabled}
-                aria-pressed={config.translation_mode !== "single"}
-                onClick={() => onPatchConfig({ translation_mode: "bilingual" })}
-              >
-                Bilingual
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-meta">
             <label className="setting-label" htmlFor="set-target-lang">
-              {config.translation_mode === "single"
-                ? "Target language and translator"
-                : "Primary (L1) + Secondary (L2) languages and translator"}
+              Target language and translator
             </label>
             <span className="setting-sub">
               {config.dual_subtitles_enabled &&
               config.dual_translator === "canary_ast" &&
               (!config.refiner_enabled || config.refiner_model !== "canary-1b")
                 ? "Requires 2nd-pass GPU refiner enabled with Canary 1B v2 (Multi)"
-                : "All incoming spoken languages translate into your chosen target(s); Local LLM handles all 16 languages and 1-shot Bilingual output"}
+                : "Translates all incoming spoken languages into your chosen target language; Local LLM handles all 16 languages"}
             </span>
           </div>
           <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
@@ -941,12 +909,8 @@ export const SettingsTab = React.memo(function SettingsTab({
               id="set-target-lang"
               name="set-target-lang"
               className="select"
-              aria-label={
-                config.translation_mode === "single"
-                  ? "Target subtitle language"
-                  : "Primary subtitle language (L1)"
-              }
-              style={{ width: 170 }}
+              aria-label="Target subtitle language"
+              style={{ width: 175 }}
               disabled={!config.dual_subtitles_enabled}
               value={config.target_language || "en"}
               onChange={(e) => onPatchConfig({ target_language: e.target.value })}
@@ -957,24 +921,6 @@ export const SettingsTab = React.memo(function SettingsTab({
                 </option>
               ))}
             </select>
-            {config.translation_mode !== "single" && (
-              <select
-                id="set-target-lang-2"
-                name="set-target-lang-2"
-                className="select"
-                aria-label="Secondary subtitle language (L2)"
-                style={{ width: 170 }}
-                disabled={!config.dual_subtitles_enabled}
-                value={config.target_language_secondary || "es"}
-                onChange={(e) => onPatchConfig({ target_language_secondary: e.target.value })}
-              >
-                {SUBTITLE_LANG_OPTIONS.map(([code, name]) => (
-                  <option key={code} value={code}>
-                    {name} ({code})
-                  </option>
-                ))}
-              </select>
-            )}
             <select
               id="set-dual-translator"
               name="set-dual-translator"
@@ -998,10 +944,42 @@ export const SettingsTab = React.memo(function SettingsTab({
 
         <div className="setting-row">
           <div className="setting-meta">
-            <span className="setting-label">Log translations in saved transcript</span>
+            <span className="setting-label">Translation display view</span>
             <span className="setting-sub">
-              Keeps original spoken text and appends [L1: ...] / [L2: ...] tags to Live Log and
-              saved .txt files
+              Choose Per-Turn (Original + Translation paragraphs), Translation Only, Split Docs
+              (two stacked time-tagged documents), or Original Only
+            </span>
+          </div>
+          <div className="setting-ctrl">
+            <div className="segmented" role="group" aria-label="Translation display view">
+              {(
+                [
+                  ["per_turn", "Per-Turn"],
+                  ["translation_only", "Translation"],
+                  ["split_docs", "Split Docs"],
+                  ["original", "Original"],
+                ] as const
+              ).map(([val, lbl]) => (
+                <button
+                  key={val}
+                  type="button"
+                  disabled={!config.dual_subtitles_enabled}
+                  aria-pressed={(config.translation_view || "per_turn") === val}
+                  onClick={() => onPatchConfig({ translation_view: val })}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-meta">
+            <span className="setting-label">Save separate translation document</span>
+            <span className="setting-sub">
+              Writes two clean time-tagged files on Save .txt / autosave: session.txt (Original
+              Master) and session.&lt;lang&gt;.txt (Translation Doc with same-language pass-through)
             </span>
           </div>
           <button

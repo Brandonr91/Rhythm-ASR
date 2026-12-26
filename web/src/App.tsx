@@ -36,12 +36,16 @@ import {
   saveStoredToken,
 } from "./lib/bridge";
 import type {
+  CaptionBlockLine,
+  CaptionBlocks,
   CaptionLine,
+  CaptionTurnBlock,
   HealthResponse,
   OverlayConfig,
   SpeakerInfo,
   StateSnapshot,
   TranscriptDelta,
+  TranslationView,
   UiTheme,
   WsEnvelope,
 } from "./types";
@@ -143,6 +147,7 @@ export function App(): React.ReactElement {
   const [connError, setConnError] = useState("");
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
   const [captions, setCaptions] = useState<CaptionLine[]>([]);
+  const [captionBlocks, setCaptionBlocks] = useState<CaptionBlocks | null>(null);
   const [pendingTranscriptLine, setPendingTranscriptLine] = useState("");
   const [transcriptDelta, setTranscriptDelta] = useState<TranscriptDelta | null>(null);
   const [transcriptRev, setTranscriptRev] = useState(0);
@@ -195,6 +200,8 @@ export function App(): React.ReactElement {
   const probeSeqRef = useRef(0);
   const remotePairPromptedRef = useRef(false);
   const captionStageRef = useRef<HTMLDivElement | null>(null);
+  const capTrBlockRef = useRef<HTMLDivElement | null>(null);
+  const capNativeBlockRef = useRef<HTMLDivElement | null>(null);
   const client = useMemo(() => new BridgeClient(bridgeUrl, token), [bridgeUrl, token]);
 
   const flushAnChunks = useCallback(() => {
@@ -455,6 +462,9 @@ export function App(): React.ReactElement {
               setPendingTranscriptLine(
                 typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
               );
+              if (st.caption_blocks && typeof st.caption_blocks === "object") {
+                setCaptionBlocks(st.caption_blocks);
+              }
             }
             if (Array.isArray(data.captions)) {
               setCaptions(data.captions as CaptionLine[]);
@@ -484,6 +494,9 @@ export function App(): React.ReactElement {
             }
             if (typeof data.pending_line === "string") {
               setPendingTranscriptLine(data.pending_line);
+            }
+            if (data.caption_blocks && typeof data.caption_blocks === "object") {
+              setCaptionBlocks(data.caption_blocks as CaptionBlocks);
             }
             break;
           }
@@ -789,7 +802,15 @@ export function App(): React.ReactElement {
       try {
         const res = await client.runAction(action, params);
         if (action === "save_transcript" && typeof res.filename === "string") {
-          notify(`Saved transcript to ${res.filename}`);
+          const trFn =
+            typeof res.translation_filename === "string" && res.translation_filename
+              ? res.translation_filename
+              : "";
+          notify(
+            trFn
+              ? `Saved Original Master (${res.filename}) + Translation Doc (${trFn})`
+              : `Saved transcript to ${res.filename}`
+          );
           setSnapshot((prev) =>
             prev ? { ...prev, bound_filename: res.filename as string, has_unsaved: false } : prev
           );
@@ -1031,11 +1052,21 @@ export function App(): React.ReactElement {
 
   const captionView = useMemo(() => {
     const cfg = snapshot?.config;
-    const rawFontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 18));
-    const fontSize = Math.min(26, rawFontSize);
-    const lineHeight = Math.max(0.8, Math.min(3.0, Number(cfg?.line_spacing) || 1.35));
+    const rawFontSize = Math.max(12, Math.min(120, Number(cfg?.font_size) || 32));
+    // Default desktop overlay font (32px) maps to 13px (matching --text-sm in the transcript box below)
+    const fontSize = Math.max(12, Math.min(20, Math.round(13 + (rawFontSize - 32) * 0.25)));
+    const lineHeight = Math.max(1.2, Math.min(2.2, Number(cfg?.line_spacing) || 1.45));
+    const translateOn = Boolean(cfg?.dual_subtitles_enabled);
+    const rawTrView = cfg?.translation_view;
+    const translationView: TranslationView =
+      rawTrView === "translation_only" ||
+      rawTrView === "split_docs" ||
+      rawTrView === "original" ||
+      rawTrView === "per_turn"
+        ? rawTrView
+        : "per_turn";
     const minCapLines =
-      cfg?.dual_subtitles_enabled && cfg?.translation_mode !== "single" ? 2 : 1;
+      translateOn && (translationView === "per_turn" || translationView === "split_docs") ? 2 : 1;
     const maxLines = Math.max(minCapLines, Math.min(12, Math.round(Number(cfg?.max_lines) || 3)));
     const boxWidth = Math.max(240, Math.min(5120, Math.round(Number(cfg?.width) || 960)));
     const textOpacity = Math.max(0.1, Math.min(1, (Number(cfg?.text_opacity) || 100) / 100));
@@ -1044,8 +1075,8 @@ export function App(): React.ReactElement {
     const safeFont = (cfg?.font_family || "").replace(/["\\;{}\x00-\x1f\x7f]/g, "").trim();
     const fontFamily = safeFont ? `"${safeFont}", var(--font-sans)` : "var(--font-sans)";
     const reservedPx = Math.max(
-      26,
-      Math.round(maxLines * fontSize * lineHeight + Math.max(0, maxLines - 1) * 4)
+      44,
+      Math.round(maxLines * fontSize * lineHeight + Math.max(0, maxLines - 1) * 4 + 10)
     );
     const animateRollup = (cfg?.flow_mode || "rollup") === "rollup" && cfg?.animate_rollup !== false;
     const flowMode: "rollup" | "pop" = cfg?.flow_mode === "pop" ? "pop" : "rollup";
@@ -1057,6 +1088,61 @@ export function App(): React.ReactElement {
       captions.slice(-maxLines),
       Boolean(cfg?.sentence_breaks)
     );
+    const tgtCode = (cfg?.target_language || "en").toLowerCase();
+    const tgtEntry = SUBTITLE_LANG_OPTIONS.find(([c]) => c === tgtCode);
+    const targetLangLabel = tgtEntry
+      ? `${tgtEntry[1]} (${tgtCode.toUpperCase()})`
+      : tgtCode.toUpperCase();
+
+    // Live-capture blocks mirroring the selected translation view mode:
+    // per_turn | translation_only | split_docs | original (+ bottom LIVE spoken line)
+    let stackedTurns: CaptionTurnBlock[] = [];
+    let stackedTranslated: CaptionBlockLine[] = [];
+    let stackedNative: CaptionBlockLine[] = [];
+    let stackedLive: CaptionBlockLine | null = null;
+    if (translateOn) {
+      if (
+        captionBlocks &&
+        ((captionBlocks.turns && captionBlocks.turns.length > 0) ||
+          captionBlocks.translated.length > 0 ||
+          captionBlocks.native.length > 0 ||
+          captionBlocks.live !== null)
+      ) {
+        stackedTurns = captionBlocks.turns || [];
+        stackedTranslated = captionBlocks.translated;
+        stackedNative = captionBlocks.native;
+        stackedLive = captionBlocks.live;
+      } else {
+        stackedTranslated = reflowPreviewCaptionLines(
+          captions.filter((c) => Boolean(c.is_translation)),
+          false
+        );
+        stackedNative = reflowPreviewCaptionLines(
+          captions.filter((c) => !c.is_translation),
+          false
+        );
+        stackedTurns = stackedNative.map((nat, i) => ({
+          speaker_id: nat.speaker_id,
+          speaker_label: nat.speaker_label,
+          speaker_prefix: nat.speaker_prefix,
+          color: nat.color,
+          speaker_color: nat.speaker_color,
+          native: nat.text,
+          translated: stackedTranslated[i]?.text || "",
+        }));
+      }
+      if (!stackedLive && pendingTranscriptLine.trim()) {
+        const stripped = pendingTranscriptLine.replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, "");
+        const spMatch = /^([^:\[\]\r\n]{1,48}:\s*)(.*)$/.exec(stripped);
+        stackedLive = {
+          speaker_id: "",
+          speaker_prefix: spMatch ? spMatch[1] : "",
+          text: spMatch ? spMatch[2] : stripped,
+          color: "",
+        };
+      }
+    }
+
     return {
       fontSize,
       lineHeight,
@@ -1069,22 +1155,42 @@ export function App(): React.ReactElement {
       animateRollup,
       marginInline,
       linesMargin,
-      bold: cfg ? Boolean(cfg.bold) : true,
+      bold: cfg ? Boolean(cfg.bold) : false,
       italic: Boolean(cfg?.italic),
       uppercase: Boolean(cfg?.uppercase),
       showSpeaker: cfg ? Boolean(cfg.speaker_show_on_overlay) : true,
       useSpeakerColors: cfg ? Boolean(cfg.speaker_colors_enabled) : true,
       flowMode,
+      translateOn,
+      translationView,
+      targetLangLabel,
+      stackedTurns,
+      stackedTranslated,
+      stackedNative,
+      stackedLive,
       visibleLines,
     };
-  }, [captions, snapshot?.config]);
+  }, [captionBlocks, captions, pendingTranscriptLine, snapshot?.config]);
 
   useEffect(() => {
     const el = captionStageRef.current;
     if (el && captionView.flowMode === "rollup") {
       el.scrollTop = el.scrollHeight;
     }
-  }, [captionView.flowMode, captionView.visibleLines]);
+    if (capTrBlockRef.current) {
+      capTrBlockRef.current.scrollTop = capTrBlockRef.current.scrollHeight;
+    }
+    if (capNativeBlockRef.current) {
+      capNativeBlockRef.current.scrollTop = capNativeBlockRef.current.scrollHeight;
+    }
+  }, [
+    captionView.flowMode,
+    captionView.stackedNative,
+    captionView.stackedTranslated,
+    captionView.stackedTurns,
+    captionView.translationView,
+    captionView.visibleLines,
+  ]);
 
   const topbarStatus = useMemo(() => {
     if (!snapshot) {
@@ -1354,92 +1460,30 @@ export function App(): React.ReactElement {
                       className={snapshot.config.dual_subtitles_enabled ? "btn btn-primary" : "btn"}
                       type="button"
                       aria-pressed={Boolean(snapshot.config.dual_subtitles_enabled)}
-                      title="Toggle live translation (translates all incoming languages into your chosen language(s))"
+                      title="Toggle live translation (translates all incoming languages into your chosen target language)"
                       onClick={() => {
                         const nextOn = !snapshot.config.dual_subtitles_enabled;
-                        const trMode =
-                          snapshot.config.translation_mode === "single" ? "single" : "bilingual";
-                        const tgt1 = (snapshot.config.target_language || "en").toUpperCase();
-                        const tgt2 = (
-                          snapshot.config.target_language_secondary || "es"
-                        ).toUpperCase();
+                        const tgtCode = (snapshot.config.target_language || "en").toUpperCase();
                         void handlePatchConfig({ dual_subtitles_enabled: nextOn });
                         if (nextOn) {
-                          notify(
-                            trMode === "single"
-                              ? `Live translation ON (Single -> ${tgt1})`
-                              : `Live translation ON (Bilingual -> ${tgt1} + ${tgt2})`
-                          );
+                          notify(`Live translation ON -> ${tgtCode}`);
                         }
                       }}
                     >
                       {snapshot.config.dual_subtitles_enabled ? "Translate: ON" : "Translate"}
                     </button>
-                    <div
-                      className="segmented caption-mode-seg"
-                      role="group"
-                      aria-label="Live translation mode"
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={snapshot.config.translation_mode === "single"}
-                        title="Single mode: translate all incoming speech into 1 target language"
-                        onClick={() => {
-                          if (snapshot.config.translation_mode !== "single") {
-                            void handlePatchConfig({ translation_mode: "single" });
-                            if (snapshot.config.dual_subtitles_enabled) {
-                              const tgt1 = (
-                                snapshot.config.target_language || "en"
-                              ).toUpperCase();
-                              notify(`Translation mode -> Single (${tgt1})`);
-                            }
-                          }
-                        }}
-                      >
-                        Single
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={snapshot.config.translation_mode !== "single"}
-                        title="Bilingual mode: translate all incoming speech into 2 target languages (L1 + L2)"
-                        onClick={() => {
-                          if (snapshot.config.translation_mode === "single") {
-                            void handlePatchConfig({ translation_mode: "bilingual" });
-                            if (snapshot.config.dual_subtitles_enabled) {
-                              const tgt1 = (
-                                snapshot.config.target_language || "en"
-                              ).toUpperCase();
-                              const tgt2 = (
-                                snapshot.config.target_language_secondary || "es"
-                              ).toUpperCase();
-                              notify(`Translation mode -> Bilingual (${tgt1} + ${tgt2})`);
-                            }
-                          }
-                        }}
-                      >
-                        Bilingual
-                      </button>
-                    </div>
                     <select
                       id="caption-target-lang"
                       name="caption-target-lang"
                       className="select caption-lang-select"
-                      aria-label={
-                        snapshot.config.translation_mode === "single"
-                          ? "Live subtitle target language"
-                          : "Primary subtitle language (Line 1)"
-                      }
-                      title={
-                        snapshot.config.translation_mode === "single"
-                          ? "Select target language for single-language translation"
-                          : "Select primary target language (Line 1)"
-                      }
+                      aria-label="Live translation target language"
+                      title="Select target language for live translation"
                       value={snapshot.config.target_language || "en"}
                       onChange={(e) => {
                         const nextLang = e.target.value;
                         void handlePatchConfig({ target_language: nextLang });
                         if (snapshot.config.dual_subtitles_enabled) {
-                          notify(`Primary translation language -> ${nextLang.toUpperCase()}`);
+                          notify(`Live translation target -> ${nextLang.toUpperCase()}`);
                         }
                       }}
                     >
@@ -1449,36 +1493,6 @@ export function App(): React.ReactElement {
                         </option>
                       ))}
                     </select>
-                    {snapshot.config.translation_mode !== "single" && (
-                      <>
-                        <span className="caption-lang-plus" aria-hidden="true">
-                          +
-                        </span>
-                        <select
-                          id="caption-target-lang-2"
-                          name="caption-target-lang-2"
-                          className="select caption-lang-select"
-                          aria-label="Secondary subtitle language (Line 2)"
-                          title="Select secondary target language (Line 2 warm gold)"
-                          value={snapshot.config.target_language_secondary || "es"}
-                          onChange={(e) => {
-                            const nextLang2 = e.target.value;
-                            void handlePatchConfig({ target_language_secondary: nextLang2 });
-                            if (snapshot.config.dual_subtitles_enabled) {
-                              notify(
-                                `Secondary translation language -> ${nextLang2.toUpperCase()}`
-                              );
-                            }
-                          }}
-                        >
-                          {SUBTITLE_LANG_OPTIONS.map(([code, name]) => (
-                            <option key={code} value={code}>
-                              {name} ({code.toUpperCase()})
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
                   </div>
                   <button
                     className="btn caption-desktop-btn"
@@ -1521,71 +1535,302 @@ export function App(): React.ReactElement {
                 </div>
               </div>
 
-              <div
-                ref={captionStageRef}
-                className="caption-stage"
-                data-flow={captionView.flowMode}
-                style={{ "--caption-stage-h": `${captionView.reservedPx}px` } as React.CSSProperties}
-              >
-                {captionView.visibleLines.length > 0 ? (
-                  <div
-                    className="caption-lines"
-                    aria-live="polite"
-                    style={{
-                      maxWidth: `${captionView.boxWidth}px`,
-                      margin: captionView.linesMargin,
-                      textAlign: captionView.align,
-                      fontFamily: captionView.fontFamily,
-                      "--caption-fs": `${captionView.fontSize}px`,
-                      lineHeight: captionView.lineHeight,
-                      fontWeight: captionView.bold ? 700 : 400,
-                      fontStyle: captionView.italic ? "italic" : "normal",
-                      textTransform: captionView.uppercase ? "uppercase" : "none",
-                      opacity: captionView.textOpacity,
-                    } as React.CSSProperties}
-                  >
-                    {captionView.visibleLines.map((ln, idx) => {
-                      const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
-                      const spColor = captionView.useSpeakerColors
-                        ? validHex && currentTheme !== "Light"
-                          ? ln.color
-                          : "var(--on-primary-container)"
-                        : undefined;
-                      return (
-                        <p
-                          key={idx}
-                          data-translation={ln.is_translation ? "true" : "false"}
-                          className={
-                            captionView.animateRollup
-                              ? "caption-line caption-line-rollup"
-                              : "caption-line"
-                          }
-                        >
-                          {!ln.is_translation && captionView.showSpeaker && ln.speaker_prefix ? (
-                            <span style={spColor ? { color: spColor } : undefined}>
-                              {ln.speaker_prefix}
+              {captionView.translateOn ? (
+                <div
+                  className="caption-stage-stacked"
+                  data-tr-view={captionView.translationView}
+                  aria-live="polite"
+                  style={{
+                    "--caption-fs": `${captionView.fontSize}px`,
+                    lineHeight: captionView.lineHeight,
+                    opacity: captionView.textOpacity,
+                  } as React.CSSProperties}
+                >
+                  {captionView.translationView === "split_docs" ? (
+                    <>
+                      <div className="caption-stack-section caption-stack-tr">
+                        <div className="caption-stack-head">
+                          <span>Translated · {captionView.targetLangLabel}</span>
+                        </div>
+                        <div ref={capTrBlockRef} className="caption-stack-body">
+                          {captionView.stackedTranslated.length > 0 ? (
+                            captionView.stackedTranslated.map((ln, idx) => {
+                              const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                              const spColor = captionView.useSpeakerColors
+                                ? validHex && currentTheme !== "Light"
+                                  ? ln.color
+                                  : "var(--on-primary-container)"
+                                : undefined;
+                              return (
+                                <p
+                                  key={`tr-${idx}`}
+                                  className={
+                                    ln.is_passthrough
+                                      ? "caption-stack-line"
+                                      : "caption-stack-line caption-stack-line-tr"
+                                  }
+                                >
+                                  {captionView.showSpeaker && ln.speaker_prefix ? (
+                                    <span style={spColor ? { color: spColor } : undefined}>
+                                      {ln.speaker_prefix}
+                                    </span>
+                                  ) : null}
+                                  <span>{ln.text}</span>
+                                </p>
+                              );
+                            })
+                          ) : (
+                            <p className="caption-stack-empty">
+                              Translated lines will appear here as sentences finish...
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="caption-stack-section caption-stack-native">
+                        <div className="caption-stack-head">
+                          <span>Original Master</span>
+                        </div>
+                        <div ref={capNativeBlockRef} className="caption-stack-body">
+                          {captionView.stackedNative.length > 0 ? (
+                            captionView.stackedNative.map((ln, idx) => {
+                              const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                              const spColor = captionView.useSpeakerColors
+                                ? validHex && currentTheme !== "Light"
+                                  ? ln.color
+                                  : "var(--on-primary-container)"
+                                : undefined;
+                              return (
+                                <p key={`nat-${idx}`} className="caption-stack-line">
+                                  {captionView.showSpeaker && ln.speaker_prefix ? (
+                                    <span style={spColor ? { color: spColor } : undefined}>
+                                      {ln.speaker_prefix}
+                                    </span>
+                                  ) : null}
+                                  <span>{ln.text}</span>
+                                </p>
+                              );
+                            })
+                          ) : (
+                            <p className="caption-stack-empty">
+                              Original spoken backlog appears here as sentences finish...
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  ) : captionView.translationView === "translation_only" ? (
+                    <div className="caption-stack-section caption-stack-tr">
+                      <div className="caption-stack-head">
+                        <span>Translation Only · {captionView.targetLangLabel}</span>
+                      </div>
+                      <div ref={capTrBlockRef} className="caption-stack-body caption-stack-body-tall">
+                        {captionView.stackedTranslated.length > 0 ? (
+                          captionView.stackedTranslated.map((ln, idx) => {
+                            const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                            const spColor = captionView.useSpeakerColors
+                              ? validHex && currentTheme !== "Light"
+                                ? ln.color
+                                : "var(--on-primary-container)"
+                              : undefined;
+                            return (
+                              <p
+                                key={`to-${idx}`}
+                                className={
+                                  ln.is_passthrough
+                                    ? "caption-stack-line"
+                                    : "caption-stack-line caption-stack-line-tr"
+                                }
+                              >
+                                {captionView.showSpeaker && ln.speaker_prefix ? (
+                                  <span style={spColor ? { color: spColor } : undefined}>
+                                    {ln.speaker_prefix}
+                                  </span>
+                                ) : null}
+                                <span>{ln.text}</span>
+                              </p>
+                            );
+                          })
+                        ) : (
+                          <p className="caption-stack-empty">
+                            Translated lines will appear here as sentences finish...
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ) : captionView.translationView === "original" ? (
+                    <div className="caption-stack-section caption-stack-native">
+                      <div className="caption-stack-head">
+                        <span>Original Master</span>
+                      </div>
+                      <div ref={capNativeBlockRef} className="caption-stack-body caption-stack-body-tall">
+                        {captionView.stackedNative.length > 0 ? (
+                          captionView.stackedNative.map((ln, idx) => {
+                            const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                            const spColor = captionView.useSpeakerColors
+                              ? validHex && currentTheme !== "Light"
+                                ? ln.color
+                                : "var(--on-primary-container)"
+                              : undefined;
+                            return (
+                              <p key={`orig-${idx}`} className="caption-stack-line">
+                                {captionView.showSpeaker && ln.speaker_prefix ? (
+                                  <span style={spColor ? { color: spColor } : undefined}>
+                                    {ln.speaker_prefix}
+                                  </span>
+                                ) : null}
+                                <span>{ln.text}</span>
+                              </p>
+                            );
+                          })
+                        ) : (
+                          <p className="caption-stack-empty">
+                            Original spoken backlog appears here as sentences finish...
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="caption-stack-section caption-stack-per-turn">
+                      <div className="caption-stack-head">
+                        <span>Per-Turn · Original + {captionView.targetLangLabel}</span>
+                      </div>
+                      <div ref={capNativeBlockRef} className="caption-stack-body caption-stack-body-tall">
+                        {captionView.stackedTurns.length > 0 ? (
+                          captionView.stackedTurns.map((turn, idx) => {
+                            const validHex = /^#[0-9a-fA-F]{6}$/.test(turn.color || "");
+                            const spColor = captionView.useSpeakerColors
+                              ? validHex && currentTheme !== "Light"
+                                ? turn.color
+                                : "var(--on-primary-container)"
+                              : undefined;
+                            return (
+                              <div key={`pt-${idx}`} className="caption-turn-pair">
+                                {turn.native ? (
+                                  <p className="caption-stack-line">
+                                    {captionView.showSpeaker && turn.speaker_prefix ? (
+                                      <span style={spColor ? { color: spColor } : undefined}>
+                                        {turn.speaker_prefix}
+                                      </span>
+                                    ) : null}
+                                    <span>{turn.native}</span>
+                                  </p>
+                                ) : null}
+                                {turn.translated ? (
+                                  <p className="caption-stack-line caption-stack-line-tr">
+                                    <span>{turn.translated}</span>
+                                  </p>
+                                ) : null}
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <p className="caption-stack-empty">
+                            Original and translated turn pairs will appear here as sentences finish...
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="caption-stack-live" aria-label="Live spoken caption line">
+                    <span className="caption-stack-live-text">
+                      {captionView.stackedLive ? (
+                        <>
+                          {captionView.showSpeaker && captionView.stackedLive.speaker_prefix ? (
+                            <span
+                              style={
+                                captionView.useSpeakerColors
+                                  ? /^#[0-9a-fA-F]{6}$/.test(captionView.stackedLive.color || "") &&
+                                    currentTheme !== "Light"
+                                    ? { color: captionView.stackedLive.color }
+                                    : { color: "var(--on-primary-container)" }
+                                  : undefined
+                              }
+                            >
+                              {captionView.stackedLive.speaker_prefix}
                             </span>
                           ) : null}
-                          <span>{ln.text}</span>
-                        </p>
-                      );
-                    })}
+                          <span>{captionView.stackedLive.text}</span>
+                        </>
+                      ) : (
+                        <span className="caption-stack-empty">
+                          {snapshot.running
+                            ? "Listening for live speech..."
+                            : "Captions paused. Click Start or press Ctrl+Alt+S."}
+                        </span>
+                      )}
+                    </span>
+                    <span className="log-live-badge">LIVE</span>
                   </div>
-                ) : (
-                  <p
-                    className="caption-empty"
-                    style={{
-                      maxWidth: `${captionView.boxWidth}px`,
-                      margin: captionView.marginInline,
-                      textAlign: captionView.align,
-                    }}
-                  >
-                    {snapshot.running
-                      ? "Listening for speech..."
-                      : "Captions paused. Click Start or press Ctrl+Alt+S."}
-                  </p>
-                )}
-              </div>
+                </div>
+              ) : (
+                <div
+                  ref={captionStageRef}
+                  className="caption-stage"
+                  data-flow={captionView.flowMode}
+                  style={{ "--caption-stage-h": `${captionView.reservedPx}px` } as React.CSSProperties}
+                >
+                  {captionView.visibleLines.length > 0 ? (
+                    <div
+                      className="caption-lines"
+                      aria-live="polite"
+                      style={{
+                        maxWidth: `${captionView.boxWidth}px`,
+                        margin: captionView.linesMargin,
+                        textAlign: captionView.align,
+                        fontFamily: "var(--font-mono)",
+                        "--caption-fs": `${captionView.fontSize}px`,
+                        lineHeight: captionView.lineHeight,
+                        fontWeight: captionView.bold ? 600 : 400,
+                        fontStyle: captionView.italic ? "italic" : "normal",
+                        textTransform: captionView.uppercase ? "uppercase" : "none",
+                        opacity: captionView.textOpacity,
+                      } as React.CSSProperties}
+                    >
+                      {captionView.visibleLines.map((ln, idx) => {
+                        const validHex = /^#[0-9a-fA-F]{6}$/.test(ln.color || "");
+                        const spColor = captionView.useSpeakerColors
+                          ? validHex && currentTheme !== "Light"
+                            ? ln.color
+                            : "var(--on-primary-container)"
+                          : undefined;
+                        return (
+                          <p
+                            key={idx}
+                            data-translation={ln.is_translation ? "true" : "false"}
+                            className={
+                              captionView.animateRollup
+                                ? "caption-line caption-line-rollup"
+                                : "caption-line"
+                            }
+                          >
+                            {!ln.is_translation && captionView.showSpeaker && ln.speaker_prefix ? (
+                              <span style={spColor ? { color: spColor } : undefined}>
+                                {ln.speaker_prefix}
+                              </span>
+                            ) : null}
+                            <span>{ln.text}</span>
+                          </p>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p
+                      className="caption-empty"
+                      style={{
+                        maxWidth: `${captionView.boxWidth}px`,
+                        margin: captionView.marginInline,
+                        textAlign: captionView.align,
+                      }}
+                    >
+                      {snapshot.running
+                        ? "Listening for speech..."
+                        : "Captions paused. Click Start or press Ctrl+Alt+S."}
+                    </p>
+                  )}
+                </div>
+              )}
             </section>
 
             {(() => {
@@ -1693,6 +1938,13 @@ export function App(): React.ReactElement {
                 transcriptRev={transcriptRev}
                 lastDelta={transcriptDelta}
                 pendingLine={pendingTranscriptLine}
+                translateEnabled={Boolean(snapshot.config.dual_subtitles_enabled)}
+                dualLogTranslations={Boolean(snapshot.config.dual_log_translations)}
+                targetLang={snapshot.config.target_language || "en"}
+                translationView={captionView.translationView}
+                onTranslationViewChange={(nextView) => {
+                  void handlePatchConfig({ translation_view: nextView });
+                }}
                 loggingEnabled={snapshot.logging_enabled}
                 keywordWatchEnabled={Boolean(snapshot.config.keyword_watch_enabled)}
                 keywordWatchTerms={snapshot.config.keyword_watch_terms || ""}

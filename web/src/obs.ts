@@ -282,8 +282,9 @@ function computeEffectiveStyle(
   const align: "left" | "center" | "right" =
     ov.align ??
     (cfg.align === "left" || cfg.align === "right" ? cfg.align : "center");
+  const trView = cfg.translation_view || "per_turn";
   const minObsLines =
-    cfg.dual_subtitles_enabled && cfg.translation_mode !== "single" ? 2 : 1;
+    cfg.dual_subtitles_enabled && trView !== "translation_only" && trView !== "original" ? 2 : 1;
   const maxLines =
     ov.maxLines ?? Math.max(minObsLines, Math.min(12, Math.round(Number(cfg.max_lines) || 3)));
 

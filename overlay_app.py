@@ -106,7 +106,6 @@ from text_format import (
 from transcript_analyzer import (
     AnalysisOptions,
     run_catch_me_up,
-    translate_utterance_bilingual_llm,
     translate_utterance_llm,
     validate_catch_me_up_lines,
 )
@@ -210,8 +209,12 @@ def _gaussian_blur_alpha(alpha_2d: np.ndarray, sigma_px: float) -> np.ndarray:
 
 def _block_height(cfg: OverlayConfig) -> int:
     fm = QFontMetricsF(_make_font(cfg))
-    tr_mode = str(getattr(cfg, "translation_mode", "bilingual") or "bilingual").strip().lower()
-    min_lines = 2 if (getattr(cfg, "dual_subtitles_enabled", False) and tr_mode != "single") else 1
+    tr_view = str(getattr(cfg, "translation_view", "per_turn") or "per_turn").strip().lower()
+    min_lines = (
+        2
+        if (getattr(cfg, "dual_subtitles_enabled", False) and tr_view in ("per_turn", "split_docs"))
+        else 1
+    )
     lines = max(min_lines, int(cfg.max_lines))
     return int(
         fm.height()
@@ -1816,6 +1819,7 @@ class QtBridgeAdapter(QObject):
                 "transcript_count": c.transcript.record_count,
                 "transcript_tail": c.transcript.tail_entries(100),
                 "pending_transcript_line": c.transcript.format_pending_line(c.cfg),
+                "caption_blocks": c._serialize_caption_blocks(),
                 "bound_filename": c.transcript.bound_filename,
                 "has_unsaved": c.transcript.has_unsaved,
                 "logging_enabled": bool(c.cfg.transcript_logging_enabled),
@@ -2002,7 +2006,10 @@ class QtBridgeAdapter(QObject):
                 )
                 c.last_saved_transcript_path = saved
                 c._sync_menus()
-                return {"ok": True, "filename": saved.name}
+                out_res: dict[str, Any] = {"ok": True, "filename": saved.name}
+                if c.transcript.last_translation_file is not None:
+                    out_res["translation_filename"] = c.transcript.last_translation_file.name
+                return out_res
             if action == "save_replay_clip":
                 raw_sec = params.get("seconds")
                 sec_arg = int(raw_sec) if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) else None
@@ -2029,7 +2036,7 @@ class QtBridgeAdapter(QObject):
 
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str, int)
-    transcript_translated = Signal(int, str, str, str, str, str, int)
+    transcript_translated = Signal(int, str, str, int)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
     speaker_boundary = Signal(str, str, float, int)
@@ -2077,24 +2084,20 @@ class OverlayApp(QObject):
             precision=self.cfg.refiner_precision,
             source_language=self.cfg.source_language,
             dual_subtitles_enabled=self.cfg.dual_subtitles_enabled,
-            translation_mode=self.cfg.translation_mode,
             target_language=self.cfg.target_language,
-            target_language_secondary=self.cfg.target_language_secondary,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=self.cfg.dual_context_lines,
             refine_timeout_s=self.cfg.refiner_timeout_s,
             min_word_retention=self.cfg.refiner_min_word_retention,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
-            on_translated=lambda idx, p_txt, p_lg, s_txt, s_lg, mode, ep: self.transcript_translated.emit(
-                idx, p_txt, p_lg, s_txt, s_lg, mode, ep
-            ),
+            on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             llm_translate_fn=self._translate_via_llm,
-            llm_bilingual_fn=self._translate_bilingual_via_llm,
         )
         self._turn_start_seq: int = self.buffer.current_seq()
         self._turn_spans: dict[int, tuple[int, int, str]] = {}
         self._logical_caption_lines: list[DisplayLine] = []
         self._last_published_pending_line: str = ""
+        self._last_published_caption_blocks: dict | None = None
         self._last_published_speakers_ver: int = -1
         self.telemetry = TelemetryLogger(
             APP_DIR / "telemetry",
@@ -2242,6 +2245,45 @@ class OverlayApp(QObject):
             )
         return out
 
+    def _serialize_caption_blocks(self) -> dict:
+        if not self.cfg.dual_subtitles_enabled:
+            return {"turns": [], "translated": [], "native": [], "live": None}
+        raw = self.buffer.translation_blocks(
+            self.cfg,
+            resolve_name=self.diarizer.display_name,
+            finalized_before_seq=self._turn_start_seq,
+        )
+        use_colors = bool(self.cfg.speaker_colors_enabled)
+
+        def _enrich(item: dict | None) -> dict | None:
+            if not item:
+                return None
+            sid = str(item.get("speaker_id", "") or "")
+            raw_sp_color = _qt_argb_to_css_hex(speaker_color(sid)) if sid else ""
+            sp_label = self.diarizer.display_name(sid) if sid else ""
+            out_d: dict[str, Any] = {
+                "speaker_id": sid,
+                "speaker_label": sp_label,
+                "speaker_prefix": str(item.get("speaker_prefix", "")),
+                "color": raw_sp_color if use_colors else "",
+                "speaker_color": raw_sp_color,
+            }
+            if "text" in item:
+                out_d["text"] = str(item.get("text", ""))
+            if "is_passthrough" in item:
+                out_d["is_passthrough"] = bool(item.get("is_passthrough", False))
+            if "native" in item or "translated" in item:
+                out_d["native"] = str(item.get("native", ""))
+                out_d["translated"] = str(item.get("translated", ""))
+            return out_d
+
+        return {
+            "turns": [x for x in (_enrich(it) for it in raw.get("turns", [])) if x],
+            "translated": [x for x in (_enrich(it) for it in raw.get("translated", [])) if x],
+            "native": [x for x in (_enrich(it) for it in raw.get("native", [])) if x],
+            "live": _enrich(raw.get("live")),
+        }
+
     def _set_overlay_lines(self, dlines: list[DisplayLine], *, force_publish: bool = False) -> None:
         new_lines = list(dlines)
         unchanged = (not force_publish) and (new_lines == self._logical_caption_lines)
@@ -2249,10 +2291,17 @@ class OverlayApp(QObject):
         self.overlay.set_lines(dlines)
         has_ws = self.web_bridge._ws_clients_count > 0
         pending_ln = self.transcript.format_pending_line(self.cfg) if has_ws else ""
-        if not unchanged or (has_ws and pending_ln != self._last_published_pending_line):
-            self._publish_captions(pending_line=pending_ln)
+        blocks_now = self._serialize_caption_blocks() if has_ws else None
+        blocks_changed = has_ws and (blocks_now != self._last_published_caption_blocks)
+        if not unchanged or blocks_changed or (has_ws and pending_ln != self._last_published_pending_line):
+            self._publish_captions(pending_line=pending_ln, caption_blocks=blocks_now)
 
-    def _publish_captions(self, *, pending_line: str | None = None) -> None:
+    def _publish_captions(
+        self,
+        *,
+        pending_line: str | None = None,
+        caption_blocks: dict | None = None,
+    ) -> None:
         if self.web_bridge._ws_clients_count <= 0:
             return
         pend = (
@@ -2260,12 +2309,15 @@ class OverlayApp(QObject):
             if pending_line is None
             else pending_line
         )
+        blocks = self._serialize_caption_blocks() if caption_blocks is None else caption_blocks
         self._last_published_pending_line = pend
+        self._last_published_caption_blocks = blocks
         self.web_bridge.publish(
             "caption",
             {
                 "lines": self._serialize_caption_lines(),
                 "pending_line": pend,
+                "caption_blocks": blocks,
             },
         )
         if self.telemetry.enabled and self._effective_attribution_trace():
@@ -3041,7 +3093,14 @@ class OverlayApp(QObject):
                 include_pending=bool(self.cfg.transcript_logging_enabled),
             )
             self.last_saved_transcript_path = saved
-            self._notify_tray(f"Saved transcript to {saved.name}.", ms=2500)
+            tr_saved = self.transcript.last_translation_file
+            if tr_saved is not None:
+                self._notify_tray(
+                    f"Saved {saved.name} + {tr_saved.name}.",
+                    ms=2500,
+                )
+            else:
+                self._notify_tray(f"Saved transcript to {saved.name}.", ms=2500)
         except Exception as exc:
             logger.exception("Failed to save transcript")
             self._notify_tray(f"Save failed: {exc}", QSystemTrayIcon.MessageIcon.Warning, 3000)
@@ -3143,9 +3202,7 @@ class OverlayApp(QObject):
             precision=cfg.refiner_precision,
             source_language=cfg.source_language,
             dual_subtitles_enabled=cfg.dual_subtitles_enabled,
-            translation_mode=cfg.translation_mode,
             target_language=cfg.target_language,
-            target_language_secondary=cfg.target_language_secondary,
             dual_translator=cfg.dual_translator,
             dual_context_lines=cfg.dual_context_lines,
             refine_timeout_s=cfg.refiner_timeout_s,
@@ -3291,26 +3348,20 @@ class OverlayApp(QObject):
             seconds=int(self.cfg.replay_buffer_seconds),
         )
         prev_dual = bool(self.refiner.dual_subtitles_enabled)
-        prev_mode = self.refiner.translation_mode
         prev_tgt = self.refiner.target_language
-        prev_tgt2 = self.refiner.target_language_secondary
         prev_src = self.refiner.source_language
         prev_translator = self.refiner.dual_translator
         self.refiner.configure(
             source_language=self.cfg.source_language,
             dual_subtitles_enabled=bool(self.cfg.dual_subtitles_enabled),
-            translation_mode=self.cfg.translation_mode,
             target_language=self.cfg.target_language,
-            target_language_secondary=self.cfg.target_language_secondary,
             dual_translator=self.cfg.dual_translator,
             dual_context_lines=int(self.cfg.dual_context_lines),
             refine_timeout_s=float(self.cfg.refiner_timeout_s),
             min_word_retention=float(self.cfg.refiner_min_word_retention),
         )
         tr_params_changed = (
-            self.refiner.translation_mode != prev_mode
-            or self.refiner.target_language != prev_tgt
-            or self.refiner.target_language_secondary != prev_tgt2
+            self.refiner.target_language != prev_tgt
             or self.refiner.source_language != prev_src
             or self.refiner.dual_translator != prev_translator
         )
@@ -3381,9 +3432,12 @@ class OverlayApp(QObject):
         allow_same_language: bool = False,
     ) -> str:
         cfg_snap, keep_alive, vocab_terms = self._llm_translation_runtime_opts(text)
+        # Always pass source_lang="auto" so any incoming spoken language (even a 3rd language
+        # or non-English speech while source_language defaults to "en") translates to tgt_lang.
+        _ = src_lang
         return translate_utterance_llm(
             text,
-            source_lang=src_lang,
+            source_lang="auto",
             target_lang=tgt_lang,
             provider=cfg_snap.summary_provider,
             model=cfg_snap.summary_model,
@@ -3396,32 +3450,6 @@ class OverlayApp(QObject):
             vocab_terms=vocab_terms,
             cancel_evt=cancel_evt,
             allow_same_language=allow_same_language,
-        )
-
-    def _translate_bilingual_via_llm(
-        self,
-        text: str,
-        tgt_lang_1: str,
-        tgt_lang_2: str,
-        cancel_evt: threading.Event | None = None,
-        *,
-        context_lines: tuple[str, ...] = (),
-    ) -> tuple[str, str]:
-        cfg_snap, keep_alive, vocab_terms = self._llm_translation_runtime_opts(text)
-        return translate_utterance_bilingual_llm(
-            text,
-            target_lang_1=tgt_lang_1,
-            target_lang_2=tgt_lang_2,
-            provider=cfg_snap.summary_provider,
-            model=cfg_snap.summary_model,
-            base_url=cfg_snap.summary_base_url,
-            api_key_env=cfg_snap.summary_api_key_env,
-            keep_alive=keep_alive,
-            timeout=12.0,
-            num_ctx=1024,
-            context_lines=context_lines,
-            vocab_terms=vocab_terms,
-            cancel_evt=cancel_evt,
         )
 
     def _get_turn_pass1_text(self, entry_idx: int) -> str:
@@ -3728,54 +3756,26 @@ class OverlayApp(QObject):
     def _on_transcript_translated(
         self,
         entry_idx: int,
-        primary_text: str,
-        primary_lang: str,
-        secondary_text: str,
-        secondary_lang: str,
-        tr_mode: str,
+        translated_text: str,
+        lang_code: str,
         job_epoch: int,
     ) -> None:
         if job_epoch != self.refiner.current_epoch():
             return
-        if not self.cfg.dual_subtitles_enabled or (not primary_text and not secondary_text):
+        if not self.cfg.dual_subtitles_enabled or not translated_text:
             return
-        # Guard against QueuedConnection stale translation signals after a live mode/language switch
-        cfg_mode = (self.cfg.translation_mode or "bilingual").strip().lower()
-        cfg_l1 = (self.cfg.target_language or "en").strip().lower()
-        cfg_l2 = (self.cfg.target_language_secondary or "es").strip().lower()
-        em_mode = (tr_mode or "bilingual").strip().lower()
-        p_lg = (primary_lang or "").strip().lower()
-        s_lg = (secondary_lang or "").strip().lower()
-        if cfg_mode == "single":
-            if em_mode != "single" or (p_lg or s_lg) != cfg_l1:
-                return
-        else:
-            if cfg_l1 == cfg_l2:
-                if em_mode != "single" or p_lg != cfg_l1 or bool(s_lg):
-                    return
-            else:
-                matches_bi = em_mode == "bilingual" and p_lg == cfg_l1 and (not s_lg or s_lg == cfg_l2)
-                matches_canary_ast = (not primary_text) and s_lg == cfg_l1
-                if not matches_bi and not matches_canary_ast:
-                    return
+        # Guard against QueuedConnection stale translation signals after a live target-language switch
+        cfg_tgt = (self.cfg.target_language or "en").strip().lower()
+        if (lang_code or "").strip().lower() != cfg_tgt:
+            return
         updated: str | None = None
         if self.cfg.dual_log_translations:
-            if primary_text:
-                updated = self.transcript.set_entry_translation(
-                    entry_idx,
-                    primary_text,
-                    primary_lang,
-                    self.cfg,
-                    secondary_translation=secondary_text,
-                    secondary_lang=secondary_lang,
-                )
-            else:
-                updated = self.transcript.set_entry_translation(
-                    entry_idx,
-                    secondary_text,
-                    secondary_lang,
-                    self.cfg,
-                )
+            updated = self.transcript.set_entry_translation(
+                entry_idx,
+                translated_text,
+                lang_code,
+                self.cfg,
+            )
             if updated:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
@@ -3787,10 +3787,9 @@ class OverlayApp(QObject):
                 sp_lbl = ""
                 if entry_idx in self._turn_spans and self._turn_spans[entry_idx][2]:
                     sp_lbl = self.diarizer.display_name(self._turn_spans[entry_idx][2])
-                kw_payload = " ".join(t for t in (primary_text, secondary_text) if t)
                 self._check_keyword_watch_turn(
                     entry_idx,
-                    kw_payload,
+                    translated_text,
                     fallback_speaker=sp_lbl,
                     body_only=False,
                 )
@@ -3798,15 +3797,7 @@ class OverlayApp(QObject):
         sp_id_at_apply = ""
         if entry_idx in self._turn_spans:
             start_seq, end_seq, sp_id_at_apply = self._turn_spans[entry_idx]
-            if self.buffer.set_span_translation(
-                start_seq,
-                end_seq,
-                secondary_text,
-                secondary_lang,
-                primary_text=primary_text,
-                primary_lang=primary_lang,
-                mode=tr_mode,
-            ):
+            if self.buffer.set_span_translation(start_seq, end_seq, translated_text, lang_code):
                 overlay_updated = True
                 self._render_buffer()
         if self.telemetry.enabled and self._effective_attribution_trace():
@@ -3815,10 +3806,8 @@ class OverlayApp(QObject):
                 surface="translation_apply",
                 entry_idx=int(entry_idx),
                 speaker_id=sp_id_at_apply,
-                mode=tr_mode,
-                lang_code=primary_lang or secondary_lang,
-                secondary_lang=secondary_lang,
-                translated_len=len(primary_text) + len(secondary_text),
+                lang_code=lang_code,
+                translated_len=len(translated_text),
                 logged_to_transcript=bool(updated),
                 overlay_updated=overlay_updated,
                 ws_clients=int(self.web_bridge._ws_clients_count),

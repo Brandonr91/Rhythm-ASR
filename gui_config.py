@@ -16,7 +16,7 @@ logger = logging.getLogger("parakeet_config")
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 VALID_UI_MODES = frozenset({"native_gui", "local_web", "hosted_pwa"})
-VALID_TRANSLATION_MODES = frozenset({"single", "bilingual"})
+VALID_TRANSLATION_VIEWS = frozenset({"per_turn", "translation_only", "split_docs", "original"})
 VALID_DUAL_TRANSLATORS = frozenset({"auto", "canary_ast", "local_llm"})
 VALID_SPEAKER_MODELS = frozenset({"redimnet2_b6", "redimnet2_plus", "resnet293", "campplus"})
 
@@ -171,9 +171,8 @@ class OverlayConfig:
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
     source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
     dual_subtitles_enabled: bool = False  # opt-in Live Translation Subtitles (#9, #25)
-    translation_mode: str = "bilingual"   # single (1 target replaces captions) | bilingual (2 targets: L1 + L2)
-    target_language: str = "en"       # primary target ISO code from VALID_TARGET_LANGUAGES
-    target_language_secondary: str = "es"  # secondary target ISO code for bilingual mode
+    target_language: str = "en"       # target ISO code from VALID_TARGET_LANGUAGES
+    translation_view: str = "per_turn"  # per_turn | translation_only | split_docs | original
     dual_translator: str = "auto"     # auto | canary_ast | local_llm
     dual_log_translations: bool = True  # append [LANG: translation] to TranscriptLogger entries
     dual_flush_gap_s: float = 1.15    # 0.50..3.00 s pause-gated utterance boundary emission when dual subtitles active
@@ -561,19 +560,12 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
         if "source_language" in filtered:
             sl = str(filtered["source_language"]).strip() if isinstance(filtered["source_language"], str) else ""
             filtered["source_language"] = sl.lower() if sl.lower() in VALID_SOURCE_LANGUAGES else "en"
-        if "translation_mode" in filtered:
-            tm = str(filtered["translation_mode"]).strip() if isinstance(filtered["translation_mode"], str) else ""
-            filtered["translation_mode"] = tm.lower() if tm.lower() in VALID_TRANSLATION_MODES else "bilingual"
         if "target_language" in filtered:
             tl = str(filtered["target_language"]).strip() if isinstance(filtered["target_language"], str) else ""
             filtered["target_language"] = tl.lower() if tl.lower() in VALID_TARGET_LANGUAGES else "en"
-        if "target_language_secondary" in filtered:
-            tl2 = (
-                str(filtered["target_language_secondary"]).strip()
-                if isinstance(filtered["target_language_secondary"], str)
-                else ""
-            )
-            filtered["target_language_secondary"] = tl2.lower() if tl2.lower() in VALID_TARGET_LANGUAGES else "es"
+        if "translation_view" in filtered:
+            tv = str(filtered["translation_view"]).strip() if isinstance(filtered["translation_view"], str) else ""
+            filtered["translation_view"] = tv.lower() if tv.lower() in VALID_TRANSLATION_VIEWS else "per_turn"
         if "dual_translator" in filtered:
             dt = str(filtered["dual_translator"]).strip() if isinstance(filtered["dual_translator"], str) else ""
             filtered["dual_translator"] = dt.lower() if dt.lower() in VALID_DUAL_TRANSLATORS else "auto"

@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.15 | updated=2026-12-26 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.16 | updated=2026-12-26 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -26,7 +26,7 @@
   * `replay_buffer_enabled: bool = False`, `replay_buffer_seconds: int = 60` (`15..120`).
   * `recap_window_min: int = 5` (`1..30`).
   * `keyword_watch_enabled: bool = False`, `keyword_watch_terms: str = ""`, `keyword_watch_cooldown_s: int = 30` (`5..300`), `keyword_watch_notify_tray: bool = True`.
-  * `source_language: str = "en"` (`VALID_SOURCE_LANGUAGES`: `auto` + 16 ISO codes), `dual_subtitles_enabled: bool = False`, `translation_mode: str = "bilingual"` (`VALID_TRANSLATION_MODES`: `single` replaces live captions with L1 only and relaxes `min_lines` to 1; `bilingual` translates all incoming languages via 1-shot `<L1>`/`<L2>` LLM into L1 on Line 1 + warm-gold L2 on Line 2 with `min_lines=2`), `target_language: str = "en"` (`VALID_TARGET_LANGUAGES`), `target_language_secondary: str = "es"` (`VALID_TARGET_LANGUAGES`), `dual_translator: str = "auto"` (`auto` | `canary_ast` | `local_llm`), `dual_log_translations: bool = True` (preserves original spoken text in Transcript log and appends non-redundant `[L1: ...]` / `[L2: ...]` tags).
+  * `source_language: str = "en"` (`VALID_SOURCE_LANGUAGES`: `auto` + 16 ISO codes), `dual_subtitles_enabled: bool = False`, `target_language: str = "en"` (`VALID_TARGET_LANGUAGES`), `translation_view: str = "per_turn"` (`VALID_TRANSLATION_VIEWS`: `per_turn` | `translation_only` | `split_docs` | `original`, mirrored across Live-Capture, Transcript tabs, Desktop Overlay, and `/obs`), `dual_translator: str = "auto"` (`auto` | `canary_ast` | `local_llm`), `dual_log_translations: bool = True` (writes two atomic time-tagged files on Save / autosave when Translate is ON: `session.txt` Original Master + `session.<lang>.txt` Translation Doc with seamless same-language pass-through and non-aliasing `.translated.txt` fallback).
 * **ML Pipeline Optimization & Safety Guards Config (`v1.14`, Issues `#16`, `#17`, `#18`):**
   * Speaker embedding & diarization controls: `speaker_model: str = "redimnet2_plus"` accepts `VALID_SPEAKER_MODELS` (`redimnet2_plus` | `redimnet2_b6` | `resnet293` | `campplus`), `speaker_ambiguity_margin: float = 0.035` (`0.0..0.25`), `speaker_enroll_min_quality: float = 0.52` (`0.20..0.95`), `speaker_collar_ms: int = 120` (`0..400`), `speaker_min_turn_s: float = 0.45` (`0.20..2.00`), `speaker_asnorm_enabled: bool = True` (engages automatically when a version-matched `models/speaker/cohorts/asnorm_cohort_<model>.npz` file exists; clean calibrated fallback otherwise), `speaker_strict_cuda: bool = True`.
   * Dual-subtitle & Pass 2 safety controls: `dual_flush_gap_s: float = 1.15` (`0.50..3.00`), `dual_context_lines: int = 2` (`0..4`), `dual_vocab_hints_enabled: bool = True`, `refiner_timeout_s: float = 6.0` (`1.0..20.0`), `refiner_min_word_retention: float = 0.40` (`0.0..0.85`).

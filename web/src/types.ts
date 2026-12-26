@@ -1,5 +1,6 @@
 export type UiTheme = "Dark" | "OLED" | "Light";
 export type UiMode = "native_gui" | "local_web" | "hosted_pwa";
+export type TranslationView = "per_turn" | "translation_only" | "split_docs" | "original";
 export type EngineState = "live" | "loading" | "off" | "error";
 
 export interface HealthResponse {
@@ -111,9 +112,8 @@ export interface OverlayConfig {
   overlay_polish_enabled: boolean;
   source_language: string;
   dual_subtitles_enabled: boolean;
-  translation_mode: "single" | "bilingual";
   target_language: string;
-  target_language_secondary: string;
+  translation_view: TranslationView;
   dual_translator: "auto" | "canary_ast" | "local_llm";
   dual_log_translations: boolean;
   dual_flush_gap_s: number;
@@ -147,6 +147,33 @@ export interface CaptionLine {
   color: string;
   speaker_color?: string;
   is_translation?: boolean;
+}
+
+export interface CaptionBlockLine {
+  text: string;
+  speaker_id: string;
+  speaker_label?: string;
+  speaker_prefix: string;
+  color: string;
+  speaker_color?: string;
+  is_passthrough?: boolean;
+}
+
+export interface CaptionTurnBlock {
+  speaker_id: string;
+  speaker_label?: string;
+  speaker_prefix: string;
+  color: string;
+  speaker_color?: string;
+  native: string;
+  translated: string;
+}
+
+export interface CaptionBlocks {
+  turns?: CaptionTurnBlock[];
+  translated: CaptionBlockLine[];
+  native: CaptionBlockLine[];
+  live: CaptionBlockLine | null;
 }
 
 export interface MergeCandidate {
@@ -200,6 +227,7 @@ export interface StateSnapshot {
   transcript_count: number;
   transcript_tail: string[];
   pending_transcript_line?: string;
+  caption_blocks?: CaptionBlocks;
   bound_filename: string;
   has_unsaved: boolean;
   logging_enabled: boolean;
