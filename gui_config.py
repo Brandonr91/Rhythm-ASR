@@ -168,6 +168,9 @@ class OverlayConfig:
     refiner_precision: str = "fp32"   # fp32 | q4f16 | int8
     refiner_timeout_s: float = 6.0    # 1.0..20.0 s soft latency ceiling before falling back cleanly to Pass 1
     refiner_min_word_retention: float = 0.40  # 0.0..0.85 Pass 1->Pass 2 retention/similarity floor (EN)
+    pass3_refiner_enabled: bool = False  # opt-in 3rd-pass 5-min context LLM copy-editor + 5x60s audio ring (#28)
+    pass3_window_s: int = 45          # 30..60 s settled lookback refinement block window (presets 30/45/60s)
+    pass3_min_token_retention: float = 0.78  # 0.60..0.95 fail-closed Pass 3 content-token retention floor
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
     source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
     dual_subtitles_enabled: bool = False  # opt-in Live Translation Subtitles (#9, #25)
@@ -516,6 +519,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("keyword_watch_cooldown_s", 5, 300, 30),
             ("speaker_collar_ms", 0, 400, 120),
             ("dual_context_lines", 0, 4, 2),
+            ("pass3_window_s", 30, 60, 45),
         ):
             if key in filtered:
                 val = filtered[key]
@@ -539,6 +543,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("dual_flush_gap_s", 0.50, 3.00, 1.15),
             ("refiner_timeout_s", 1.0, 20.0, 6.0),
             ("refiner_min_word_retention", 0.0, 0.85, 0.40),
+            ("pass3_min_token_retention", 0.60, 0.95, 0.78),
         ):
             if fkey in filtered:
                 fval = filtered[fkey]
@@ -554,6 +559,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("speaker_asnorm_enabled", True),
             ("speaker_strict_cuda", True),
             ("dual_vocab_hints_enabled", True),
+            ("pass3_refiner_enabled", False),
         ):
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef

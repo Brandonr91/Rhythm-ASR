@@ -1921,8 +1921,8 @@ class SettingsWindow(QWidget):
         )
 
         self.adv_refiner_disc = IOSDisclosureSection(
-            "Advanced Pass 2 Safety Guards",
-            "6.0s timeout · 0.40 retention",
+            "Advanced Pass 2 & Pass 3 Refiner",
+            "6.0s timeout · 0.40 retention · Pass 3 OFF",
             stacked_summary=True,
         )
         adv_ref_card = IOSCard()
@@ -1947,11 +1947,49 @@ class SettingsWindow(QWidget):
             self.refiner_retention_spin,
             subtitle="Diff-guard floor preventing Pass 2 over-rewrites or truncations",
         )
+        self.pass3_enabled_switch = self._new_switch(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "3rd-Pass Context Copy-Editor",
+            self.pass3_enabled_switch,
+            subtitle="Opt-in 5-min context LLM polish + 5x60s RAM audio ring (~9.2 MB RAM, 0 MB extra VRAM)",
+        )
+        pass3_win_row = QWidget()
+        pass3_win_lay = QHBoxLayout(pass3_win_row)
+        pass3_win_lay.setContentsMargins(0, 0, 0, 0)
+        pass3_win_lay.setSpacing(4)
+        self.pass3_preset_btns: list[tuple[int, IOSPillToggle]] = []
+        for preset_s in (30, 45, 60):
+            pbtn = IOSPillToggle(f"{preset_s}s", tint=True)
+            pbtn.clicked.connect(lambda _checked=False, s=preset_s: self._set_pass3_window_preset(s))
+            pass3_win_lay.addWidget(pbtn)
+            self.pass3_preset_btns.append((preset_s, pbtn))
+        self.pass3_window_spin = QSpinBox()
+        self.pass3_window_spin.setRange(30, 60)
+        self.pass3_window_spin.setSingleStep(5)
+        self.pass3_window_spin.setSuffix(" s")
+        self.pass3_window_spin.setFixedWidth(74)
+        self.pass3_window_spin.valueChanged.connect(self._on_captions_changed)
+        pass3_win_lay.addWidget(self.pass3_window_spin)
+        adv_ref_card.add_row(
+            "Pass 3 Lookback Window",
+            pass3_win_row,
+            subtitle="Contiguous settled same-speaker block span (30 to 60 s)",
+        )
+        self.pass3_retention_spin = QDoubleSpinBox()
+        self.pass3_retention_spin.setRange(0.60, 0.95)
+        self.pass3_retention_spin.setSingleStep(0.02)
+        self.pass3_retention_spin.setDecimals(2)
+        self.pass3_retention_spin.valueChanged.connect(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "Pass 3 Min Token Retention",
+            self.pass3_retention_spin,
+            subtitle="Fail-closed verbatim floor (0.60 to 0.95) rejecting summaries or inventions",
+        )
         self.btn_reset_ref_adv = QPushButton("Reset to Calibrated Defaults")
         self.btn_reset_ref_adv.setObjectName("compactPillBtn")
         self.btn_reset_ref_adv.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset_ref_adv.clicked.connect(self._reset_advanced_refiner_defaults)
-        adv_ref_card.add_row("Safety Guard Defaults", self.btn_reset_ref_adv)
+        adv_ref_card.add_row("Refiner Guard Defaults", self.btn_reset_ref_adv)
         self.adv_refiner_disc.body_lay.addWidget(adv_ref_card)
         mod_card.add_widget_row(self.adv_refiner_disc, pad_x=0, pad_y=0)
 
@@ -3481,13 +3519,24 @@ class SettingsWindow(QWidget):
         self.overlay_polish_switch.set_checked_instant(bool(cfg.overlay_polish_enabled))
         self.refiner_timeout_spin.setValue(float(cfg.refiner_timeout_s))
         self.refiner_retention_spin.setValue(float(cfg.refiner_min_word_retention))
+        self.pass3_enabled_switch.set_checked_instant(bool(cfg.pass3_refiner_enabled))
+        p3_win = max(30, min(60, int(cfg.pass3_window_s)))
+        self.pass3_window_spin.setValue(p3_win)
+        self.pass3_retention_spin.setValue(float(cfg.pass3_min_token_retention))
         ref_on = bool(cfg.refiner_enabled)
+        p3_on = bool(cfg.pass3_refiner_enabled)
         self.overlay_polish_switch.setEnabled(ref_on)
         self.refiner_timeout_spin.setEnabled(ref_on)
         self.refiner_retention_spin.setEnabled(ref_on)
-        self.btn_reset_ref_adv.setEnabled(ref_on)
+        self.pass3_window_spin.setEnabled(p3_on)
+        self.pass3_retention_spin.setEnabled(p3_on)
+        for preset_s, pbtn in self.pass3_preset_btns:
+            pbtn.setEnabled(p3_on)
+            pbtn.setChecked(p3_win == preset_s)
+        self.btn_reset_ref_adv.setEnabled(ref_on or p3_on)
+        p3_tag = f"Pass 3 ON ({p3_win}s)" if p3_on else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
-            f"{float(cfg.refiner_timeout_s):.1f}s timeout · {float(cfg.refiner_min_word_retention):.2f} retention"
+            f"{float(cfg.refiner_timeout_s):.1f}s timeout · {float(cfg.refiner_min_word_retention):.2f} retention · {p3_tag}"
         )
 
         idx_fl = self.flow_combo.findData(cfg.flow_mode)
@@ -3724,12 +3773,21 @@ class SettingsWindow(QWidget):
         cfg.overlay_polish_enabled = self.overlay_polish_switch.isChecked()
         cfg.refiner_timeout_s = round(float(self.refiner_timeout_spin.value()), 1)
         cfg.refiner_min_word_retention = round(float(self.refiner_retention_spin.value()), 2)
+        cfg.pass3_refiner_enabled = self.pass3_enabled_switch.isChecked()
+        cfg.pass3_window_s = max(30, min(60, int(self.pass3_window_spin.value())))
+        cfg.pass3_min_token_retention = round(float(self.pass3_retention_spin.value()), 2)
         self.overlay_polish_switch.setEnabled(cfg.refiner_enabled)
         self.refiner_timeout_spin.setEnabled(cfg.refiner_enabled)
         self.refiner_retention_spin.setEnabled(cfg.refiner_enabled)
-        self.btn_reset_ref_adv.setEnabled(cfg.refiner_enabled)
+        self.pass3_window_spin.setEnabled(cfg.pass3_refiner_enabled)
+        self.pass3_retention_spin.setEnabled(cfg.pass3_refiner_enabled)
+        for preset_s, pbtn in self.pass3_preset_btns:
+            pbtn.setEnabled(cfg.pass3_refiner_enabled)
+            pbtn.setChecked(cfg.pass3_window_s == preset_s)
+        self.btn_reset_ref_adv.setEnabled(cfg.refiner_enabled or cfg.pass3_refiner_enabled)
+        p3_tag = f"Pass 3 ON ({cfg.pass3_window_s}s)" if cfg.pass3_refiner_enabled else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
-            f"{cfg.refiner_timeout_s:.1f}s timeout · {cfg.refiner_min_word_retention:.2f} retention"
+            f"{cfg.refiner_timeout_s:.1f}s timeout · {cfg.refiner_min_word_retention:.2f} retention · {p3_tag}"
         )
         cfg.source_language = str(self.src_lang_combo.currentData() or "en")
         cfg.dual_subtitles_enabled = self.dual_sub_switch.isChecked()
@@ -4015,10 +4073,22 @@ class SettingsWindow(QWidget):
         )
         self.ctrl.apply_overlay_settings()
 
+    def _set_pass3_window_preset(self, seconds: int) -> None:
+        if self._syncing:
+            return
+        target = max(30, min(60, int(seconds)))
+        if int(self.pass3_window_spin.value()) != target:
+            self.pass3_window_spin.setValue(target)
+        else:
+            for preset_s, pbtn in self.pass3_preset_btns:
+                pbtn.setChecked(preset_s == target)
+
     def _reset_advanced_refiner_defaults(self) -> None:
         cfg = self.ctrl.cfg
         cfg.refiner_timeout_s = 6.0
         cfg.refiner_min_word_retention = 0.40
+        cfg.pass3_window_s = 45
+        cfg.pass3_min_token_retention = 0.78
         self.ctrl.apply_overlay_settings()
         self.refresh()
 

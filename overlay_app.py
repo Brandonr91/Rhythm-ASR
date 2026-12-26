@@ -81,8 +81,9 @@ from gui_config import (
     save_config,
 )
 from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
+from pass3_refiner import Pass3ApplyResult, Pass3JobResult, Pass3Refiner, copyedit_pass3_block_llm
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
-from replay_clip import AudioRingBuffer, save_replay_clip_files
+from replay_clip import AudioRingBuffer, RollingAudioSlotRing, save_replay_clip_files
 from settings_window import (
     CatchMeUpDialog,
     PairApprovalDialog,
@@ -585,6 +586,10 @@ class CaptureWorker(QObject):
             seconds=int(cfg.replay_buffer_seconds),
             sample_rate=SAMPLE_RATE,
         )
+        self.pass3_audio_ring = RollingAudioSlotRing(
+            enabled=bool(cfg.pass3_refiner_enabled),
+            sample_rate=SAMPLE_RATE,
+        )
         self._active_label: str = ""
         self._active_sp_tag: str = ""
         self._active_block_ms: int = 10
@@ -663,6 +668,7 @@ class CaptureWorker(QObject):
         self._active_label = ""
         self.clear_utterance_audio()
         self.replay_buf.clear()
+        self.pass3_audio_ring.clear()
         if emit_state:
             self.state_changed.emit("off", "Paused (Ctrl+Alt+S to resume)")
 
@@ -889,6 +895,8 @@ class CaptureWorker(QObject):
 
                                 if self.cfg.replay_buffer_enabled:
                                     self.replay_buf.push(pcm_16k)
+                                if self.cfg.pass3_refiner_enabled:
+                                    self.pass3_audio_ring.push(pcm_16k)
 
                                 telem_on = telem is not None and telem.enabled
                                 chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
@@ -2036,8 +2044,10 @@ class QtBridgeAdapter(QObject):
 
 class OverlayApp(QObject):
     transcript_refined = Signal(int, str, int)
+    transcript_refine_done = Signal(int, int)
     transcript_translated = Signal(int, str, str, int)
     transcript_translate_ready = Signal(int, str, int)
+    pass3_block_ready = Signal(object)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
     speaker_boundary = Signal(str, str, float, int)
@@ -2091,6 +2101,7 @@ class OverlayApp(QObject):
             refine_timeout_s=self.cfg.refiner_timeout_s,
             min_word_retention=self.cfg.refiner_min_word_retention,
             on_refined=lambda idx, txt, ep: self.transcript_refined.emit(idx, txt, ep),
+            on_refine_done=lambda idx, ep: self.transcript_refine_done.emit(idx, ep),
             on_translated=lambda idx, txt, lg, ep: self.transcript_translated.emit(idx, txt, lg, ep),
             on_llm_translate_ready=lambda idx, txt, ep: self.transcript_translate_ready.emit(idx, txt, ep),
             llm_translate_fn=self._translate_via_llm,
@@ -2118,6 +2129,17 @@ class OverlayApp(QObject):
             host=self.cfg.web_bridge_host,
             port=self.cfg.web_bridge_port,
             allowed_origins=self.cfg.web_bridge_allowed_origins,
+        )
+        self.pass3_refiner = Pass3Refiner(
+            transcript=self.transcript,
+            get_config=lambda: self.bridge_adapter.get_config(),
+            get_vocab_rules=lambda cfg_snap: self.transcript._get_vocab(cfg_snap),
+            is_refiner_active=lambda: bool(self.cfg.refiner_enabled and self.refiner.is_available()),
+            llm_edit_fn=self._copyedit_pass3_via_llm,
+            on_block_ready=lambda res: self.pass3_block_ready.emit(res),
+            enabled=bool(self.cfg.pass3_refiner_enabled),
+            window_s=int(self.cfg.pass3_window_s),
+            min_token_retention=float(self.cfg.pass3_min_token_retention),
         )
         self._sync_telemetry_callbacks()
         self._reminder_pending: bool = False
@@ -2147,8 +2169,10 @@ class OverlayApp(QObject):
         self.worker.idle_auto_stopped.connect(self._on_idle_auto_stopped)
         self.standby_watchdog.audio_reminder.connect(self._on_standby_audio_reminder)
         self.transcript_refined.connect(self._on_transcript_refined)
+        self.transcript_refine_done.connect(self._on_transcript_refine_done)
         self.transcript_translated.connect(self._on_transcript_translated)
         self.transcript_translate_ready.connect(self._on_llm_translate_ready)
+        self.pass3_block_ready.connect(self._on_pass3_block_ready)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
         self.speaker_boundary.connect(self._on_speaker_boundary)
@@ -2450,6 +2474,8 @@ class OverlayApp(QObject):
         self._reminder_ts = 0.0
         self.standby_watchdog.stop()
         self.worker.start()
+        if self.cfg.pass3_refiner_enabled:
+            self.pass3_refiner.start()
 
     def _sync_standby_watchdog(self, *, clear_cooldown: bool = False) -> None:
         if self.worker.running or not self.cfg.standby_audio_remind_enabled:
@@ -2927,6 +2953,7 @@ class OverlayApp(QObject):
 
     def clear_transcript(self) -> None:
         self.refiner.bump_epoch()
+        self.pass3_refiner.bump_epoch()
         self.diarizer.clear_pending_utterances()
         self.transcript.clear()
         self._kw_tracker.reset()
@@ -2982,6 +3009,7 @@ class OverlayApp(QObject):
 
     def unload_gpu_models(self) -> None:
         """Release all loaded ONNX models from GPU VRAM while paused."""
+        self.pass3_refiner.stop()
         if self.worker.running:
             self._flush_trailing_before_stop()
             self.worker.stop()
@@ -3122,6 +3150,7 @@ class OverlayApp(QObject):
         """Pause cleanly after prolonged continuous silence, optionally releasing GPU VRAM."""
         if self.worker.running or (session_gen and session_gen != self.worker.session_gen):
             return
+        self.pass3_refiner.stop()
         self._flush_trailing_before_stop()
         self.worker.stop(emit_state=False)
         self.buffer.clear()
@@ -3173,6 +3202,7 @@ class OverlayApp(QObject):
 
     def toggle_live(self) -> None:
         if self.worker.running:
+            self.pass3_refiner.stop()
             self._flush_trailing_before_stop()
             self.worker.stop()
             self.buffer.clear()
@@ -3193,6 +3223,7 @@ class OverlayApp(QObject):
         save_config(cfg)
         was_running = self.worker.running
         logger.info("Switching models (%s): stopping active workers and releasing old sessions", reason)
+        self.pass3_refiner.stop()
         self.worker.stop()
 
         # Always drain & release refiner if disabled or provider/model/precision changed
@@ -3297,6 +3328,10 @@ class OverlayApp(QObject):
             "refiner_queue_depth": int(self.refiner._q.qsize()),
             "translator_queue_depth": int(self.refiner._tr_q.qsize()),
             "turn_spans": len(self._turn_spans),
+            "pass3_running": bool(self.pass3_refiner.is_running),
+            "pass3_ring_slots": int(self.worker.pass3_audio_ring.slot_count),
+            "pass3_ring_evicted": int(self.worker.pass3_audio_ring.evicted_slots),
+            "pass3_ring_bytes": int(self.worker.pass3_audio_ring.allocated_bytes),
         }
         try:
             out["speaker_count"] = len(self.diarizer.list_speakers())
@@ -3308,6 +3343,7 @@ class OverlayApp(QObject):
         cb = self._emit_telemetry if self.telemetry.enabled else None
         self.diarizer.on_telemetry = cb
         self.refiner.on_telemetry = cb
+        self.pass3_refiner.on_telemetry = cb
         attr_on = bool(self.telemetry.enabled and self._effective_attribution_trace())
         self.diarizer.debug_attribution_trace = attr_on
         self.refiner.debug_attribution_trace = attr_on
@@ -3333,6 +3369,9 @@ class OverlayApp(QObject):
             refiner_enabled=bool(self.cfg.refiner_enabled),
             refiner_model=self.cfg.refiner_model,
             refiner_precision=self.cfg.refiner_precision,
+            pass3_refiner_enabled=bool(self.cfg.pass3_refiner_enabled),
+            pass3_window_s=int(self.cfg.pass3_window_s),
+            pass3_min_token_retention=float(self.cfg.pass3_min_token_retention),
             speaker_id_enabled=bool(self.cfg.speaker_id_enabled),
             speaker_model=self.cfg.speaker_model,
             speaker_threshold=float(self.cfg.speaker_threshold),
@@ -3354,6 +3393,14 @@ class OverlayApp(QObject):
             enabled=bool(self.cfg.replay_buffer_enabled),
             seconds=int(self.cfg.replay_buffer_seconds),
         )
+        self.worker.pass3_audio_ring.configure(enabled=bool(self.cfg.pass3_refiner_enabled))
+        self.pass3_refiner.configure(
+            enabled=bool(self.cfg.pass3_refiner_enabled),
+            window_s=int(self.cfg.pass3_window_s),
+            min_token_retention=float(self.cfg.pass3_min_token_retention),
+        )
+        if self.cfg.pass3_refiner_enabled and self.worker.running:
+            self.pass3_refiner.start()
         prev_dual = bool(self.refiner.dual_subtitles_enabled)
         prev_tgt = self.refiner.target_language
         prev_src = self.refiner.source_language
@@ -3464,6 +3511,29 @@ class OverlayApp(QObject):
             allow_same_language=allow_same_language,
         )
 
+    def _copyedit_pass3_via_llm(
+        self,
+        block_text: str,
+        *,
+        speaker: str = "",
+        context_lines: tuple[str, ...] = (),
+        vocab_terms: tuple[str, ...] = (),
+        cancel_evt: threading.Event | None = None,
+    ) -> str:
+        cfg_snap, keep_alive, _ = self._llm_translation_runtime_opts(block_text)
+        return copyedit_pass3_block_llm(
+            block_text,
+            speaker=speaker,
+            context_lines=context_lines,
+            vocab_terms=vocab_terms,
+            provider=cfg_snap.summary_provider,
+            model=cfg_snap.summary_model,
+            base_url=cfg_snap.summary_base_url,
+            api_key_env=cfg_snap.summary_api_key_env,
+            keep_alive=keep_alive,
+            cancel_evt=cancel_evt,
+        )
+
     def _get_turn_pass1_text(self, entry_idx: int) -> str:
         if 0 <= entry_idx < len(self.transcript._records):
             return self.transcript._records[entry_idx].text
@@ -3478,6 +3548,7 @@ class OverlayApp(QObject):
         fallback_text: str = "",
         *,
         force_tail: bool = False,
+        force_retranslate: bool = False,
     ) -> None:
         """Queue LLM translation on the refined grouped paragraph when logging is active, else on entry_idx."""
         if not self.cfg.dual_subtitles_enabled:
@@ -3493,7 +3564,11 @@ class OverlayApp(QObject):
                         return
                     target_idx = g_end
                 if group_text:
-                    if self.refiner.submit_text_translation(target_idx, group_text):
+                    if self.refiner.submit_text_translation(
+                        target_idx,
+                        group_text,
+                        force=force_retranslate,
+                    ):
                         q_spans = self._pending_group_tr_spans.get(target_idx)
                         if q_spans is None:
                             q_spans = deque(maxlen=4)
@@ -3504,7 +3579,7 @@ class OverlayApp(QObject):
                     return
         txt = (fallback_text or self._get_turn_pass1_text(entry_idx)).strip()
         if txt:
-            self.refiner.submit_text_translation(entry_idx, txt)
+            self.refiner.submit_text_translation(entry_idx, txt, force=force_retranslate)
 
     def _on_llm_translate_ready(self, entry_idx: int, fallback_text: str, job_epoch: int) -> None:
         was_refined_change = entry_idx in self._refined_changed_indices
@@ -3613,22 +3688,41 @@ class OverlayApp(QObject):
                         pass1_text=p1_t,
                         vocab_rules=self.transcript._get_vocab(self.cfg),
                     )
-                    if not submitted and need_dual and p1_t:
+                    if not submitted:
+                        if f_idx >= 0:
+                            self.transcript.mark_pass2_settled(f_idx)
+                        if need_dual and p1_t:
+                            self._submit_grouped_or_entry_translation(f_idx, p1_t)
+                else:
+                    if f_idx >= 0:
+                        self.transcript.mark_pass2_settled(f_idx)
+                    if need_dual and p1_t:
                         self._submit_grouped_or_entry_translation(f_idx, p1_t)
-                elif need_dual and p1_t:
-                    self._submit_grouped_or_entry_translation(f_idx, p1_t)
                 if need_sp:
                     self.diarizer.submit_utterance(f_idx, sub_audio)
-            elif need_dual and p1_t:
-                self._submit_grouped_or_entry_translation(f_idx, p1_t)
+            else:
+                if f_idx >= 0:
+                    self.transcript.mark_pass2_settled(f_idx)
+                if need_dual and p1_t:
+                    self._submit_grouped_or_entry_translation(f_idx, p1_t)
+        if not need_ref and self.cfg.pass3_refiner_enabled:
+            self.pass3_refiner.notify()
     def _maybe_submit_refine(self, entry_idx: int, keep_tail_s: float = CaptureWorker.PRE_ROLL_S) -> None:
         need_ref = self.cfg.refiner_enabled and self.refiner.is_available()
         need_sp = self.cfg.speaker_id_enabled and self.diarizer.is_loaded
         need_dual = bool(self.cfg.dual_subtitles_enabled)
         if not need_ref and not need_sp and not need_dual:
+            if entry_idx >= 0:
+                self.transcript.mark_pass2_settled(entry_idx)
+                if self.cfg.pass3_refiner_enabled:
+                    self.pass3_refiner.notify()
             return
         p1_text = self._get_turn_pass1_text(entry_idx)
         if not need_ref and not need_sp:
+            if entry_idx >= 0:
+                self.transcript.mark_pass2_settled(entry_idx)
+                if self.cfg.pass3_refiner_enabled:
+                    self.pass3_refiner.notify()
             if need_dual and p1_text:
                 self._submit_grouped_or_entry_translation(entry_idx, p1_text)
             return
@@ -3644,14 +3738,29 @@ class OverlayApp(QObject):
                     pass1_text=p1_text,
                     vocab_rules=self.transcript._get_vocab(self.cfg),
                 )
-                if not submitted and need_dual and p1_text:
+                if not submitted:
+                    if entry_idx >= 0:
+                        self.transcript.mark_pass2_settled(entry_idx)
+                        if self.cfg.pass3_refiner_enabled:
+                            self.pass3_refiner.notify()
+                    if need_dual and p1_text:
+                        self._submit_grouped_or_entry_translation(entry_idx, p1_text)
+            else:
+                if entry_idx >= 0:
+                    self.transcript.mark_pass2_settled(entry_idx)
+                    if self.cfg.pass3_refiner_enabled:
+                        self.pass3_refiner.notify()
+                if need_dual and p1_text:
                     self._submit_grouped_or_entry_translation(entry_idx, p1_text)
-            elif need_dual and p1_text:
-                self._submit_grouped_or_entry_translation(entry_idx, p1_text)
             if need_sp:
                 self.diarizer.submit_utterance(entry_idx, audio)
-        elif need_dual and p1_text:
-            self._submit_grouped_or_entry_translation(entry_idx, p1_text)
+        else:
+            if entry_idx >= 0:
+                self.transcript.mark_pass2_settled(entry_idx)
+                if self.cfg.pass3_refiner_enabled:
+                    self.pass3_refiner.notify()
+            if need_dual and p1_text:
+                self._submit_grouped_or_entry_translation(entry_idx, p1_text)
 
     def get_keyword_matcher(self) -> KeywordWatchMatcher:
         if not self.cfg.keyword_watch_enabled:
@@ -3809,6 +3918,105 @@ class OverlayApp(QObject):
             start_seq, end_seq, sp_id = self._turn_spans[entry_idx]
             if self.buffer.replace_span(start_seq, end_seq, polished_text, sp_id, self.cfg):
                 self._render_buffer()
+        if entry_idx >= 0:
+            self.transcript.mark_pass2_settled(entry_idx)
+            if self.cfg.pass3_refiner_enabled:
+                self.pass3_refiner.notify()
+
+    def _on_transcript_refine_done(self, entry_idx: int, job_epoch: int) -> None:
+        if job_epoch != self.refiner.current_epoch() or entry_idx < 0:
+            return
+        self.transcript.mark_pass2_settled(entry_idx)
+        if self.cfg.pass3_refiner_enabled:
+            self.pass3_refiner.notify()
+
+    def _on_pass3_block_ready(self, job: object) -> None:
+        if not isinstance(job, Pass3JobResult):
+            return
+        try:
+            if job.epoch != self.pass3_refiner.current_epoch():
+                return
+            if not self.cfg.pass3_refiner_enabled or job.status in ("error", "stale"):
+                return
+            tr_mode = str(getattr(self.cfg, "dual_translator", "auto") or "auto").strip().lower()
+            ref_obj = getattr(self, "refiner", None)
+            has_llm_tr = (ref_obj is None) or (getattr(ref_obj, "llm_translate_fn", None) is not None)
+            can_retranslate = (
+                bool(self.cfg.dual_subtitles_enabled)
+                and tr_mode in ("auto", "local_llm")
+                and has_llm_tr
+            )
+            should_clear_tr = can_retranslate and bool(getattr(self.cfg, "dual_log_translations", True))
+            if job.status == "rejected":
+                marked = self.transcript.mark_pass3_done(
+                    job.start_idx,
+                    job.end_idx,
+                    expected_speaker=job.speaker,
+                    expected_texts=job.orig_texts,
+                )
+                res = Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason=job.reason or ("concurrent_change" if marked == 0 else "rejected"),
+                    start_idx=job.start_idx,
+                    end_idx=job.end_idx,
+                )
+            else:
+                res = self.transcript.apply_pass3_block(
+                    job.start_idx,
+                    job.end_idx,
+                    job.candidate_text,
+                    self.cfg,
+                    expected_speaker=job.speaker,
+                    expected_texts=job.orig_texts,
+                    clear_translations=should_clear_tr,
+                )
+            if res.changed:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event(res.ws_action or "remap")
+                if can_retranslate:
+                    for tail_idx in res.affected_group_tails:
+                        self._submit_grouped_or_entry_translation(
+                            tail_idx,
+                            force_tail=True,
+                            force_retranslate=True,
+                        )
+                if self.cfg.keyword_watch_enabled and res.updated_text:
+                    self._check_keyword_watch_turn(
+                        res.start_idx,
+                        res.updated_text,
+                        fallback_speaker=job.speaker,
+                        body_only=False,
+                    )
+            if self.telemetry.enabled:
+                final_status = (
+                    "applied"
+                    if res.changed
+                    else ("unchanged" if res.applied else "rejected")
+                )
+                metrics_map = dict(res.metrics) if res.metrics else (job.metrics or {})
+                self.telemetry.emit_pass3_job(
+                    start_idx=int(job.start_idx),
+                    end_idx=int(job.end_idx),
+                    entry_count=int(job.end_idx - job.start_idx + 1),
+                    epoch=int(job.epoch),
+                    status=final_status,
+                    reason=str(res.rejected_reason or job.reason),
+                    changed=bool(res.changed),
+                    infer_ms=float(job.infer_ms),
+                    orig_words=len(job.combined_orig.split()),
+                    cand_words=len(job.candidate_text.split()),
+                    token_retention=float(metrics_map.get("token_retention", 0.0)),
+                    word_delta_pct=float(metrics_map.get("word_delta_pct", 0.0)),
+                    context_lines=int(job.context_line_count),
+                    ws_action=str(res.ws_action),
+                    ring_slots=int(self.worker.pass3_audio_ring.slot_count),
+                    ring_evicted=int(self.worker.pass3_audio_ring.evicted_slots),
+                    model=str(job.model),
+                )
+        finally:
+            self.pass3_refiner.release_dispatched(job.start_idx, job.end_idx, job.epoch)
 
     def _on_transcript_translated(
         self,
@@ -3857,7 +4065,12 @@ class OverlayApp(QObject):
             if updated:
                 if self.settings_win and self.settings_win.isVisible():
                     self.settings_win.schedule_transcript_sync()
-                self._publish_transcript_event("update")
+                tr_ws_action = (
+                    self.transcript.ws_action_for_entry(entry_idx, tail_size=8)
+                    if entry_idx >= 0
+                    else "update"
+                )
+                self._publish_transcript_event(tr_ws_action)
         if self.cfg.keyword_watch_enabled:
             if updated:
                 self._check_keyword_watch_turn(entry_idx, updated, body_only=True)
@@ -4162,8 +4375,10 @@ class OverlayApp(QObject):
         self.bridge_adapter.begin_shutdown()
         self.web_bridge.stop()
         self.standby_watchdog.stop()
+        self.pass3_refiner.stop()
         self.worker.stop()
         self.worker.replay_buf.clear()
+        self.worker.pass3_audio_ring.configure(enabled=False)
         self.worker.unload_engine()
         self.diarizer.unload()
         self.refiner.stop()

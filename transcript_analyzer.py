@@ -560,6 +560,7 @@ def _stream_chat_request(
     system_prompt: str,
     user_prompt: str,
     fast_no_think: bool,
+    temperature: float = 0.2,
     num_ctx: int = 16384,
     num_predict: int | None = None,
     keep_alive: int | str = 0,
@@ -575,9 +576,10 @@ def _stream_chat_request(
         {"role": "user", "content": user_prompt},
     ]
 
+    temp_val = max(0.0, min(2.0, float(temperature)))
     if p == "ollama":
         url = f"{base}/api/chat"
-        oll_opts: dict[str, object] = {"temperature": 0.2, "num_ctx": int(num_ctx)}
+        oll_opts: dict[str, object] = {"temperature": temp_val, "num_ctx": int(num_ctx)}
         if num_predict is not None and int(num_predict) > 0:
             oll_opts["num_predict"] = int(num_predict)
         payload: dict[str, object] = {
@@ -595,7 +597,7 @@ def _stream_chat_request(
             "model": model,
             "messages": messages,
             "stream": True,
-            "temperature": 0.2,
+            "temperature": temp_val,
         }
         if num_predict is not None and int(num_predict) > 0:
             payload["max_tokens"] = int(num_predict)

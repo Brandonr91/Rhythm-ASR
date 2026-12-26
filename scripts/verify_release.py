@@ -97,6 +97,7 @@ def stage_2_syntax_ps51_hygiene() -> None:
             "gui_config.py",
             "web_bridge.py",
             "replay_clip.py",
+            "pass3_refiner.py",
             "setup.ps1",
             "launch.bat",
             "config.example.json",
@@ -572,13 +573,14 @@ def stage_4_unit_regressions() -> None:
     _test_ml_opt_batch4_pass1_cleanup()
     _test_ml_opt_batch5_pass2_cohere()
     _test_speaker_confidence_automerge_v2()
+    _test_pass3_phase1()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
         "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
         "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5, Keyword Watch & Mention Pings #6, "
-        "Live Dual-Language Subtitles #9)"
+        "Live Dual-Language Subtitles #9, Pass 3C & 5x60s Rolling Buffer #28 Phase 1)"
     )
 
 
@@ -937,9 +939,12 @@ def _test_web_bridge_v2_wave0() -> None:
                 "dual_vocab_hints_enabled": False,
                 "refiner_timeout_s": 8.5,
                 "refiner_min_word_retention": 0.55,
+                "pass3_refiner_enabled": True,
+                "pass3_window_s": 60,
+                "pass3_min_token_retention": 0.84,
             }
             st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(adv_ok_payload).encode("utf-8"))
-            assert st == 200, f"Expected 200 for valid 11-field ML tuning patch, got {st}"
+            assert st == 200, f"Expected 200 for valid 14-field ML/Pass3 tuning patch, got {st}"
             for fk, fv in adv_ok_payload.items():
                 got_v = getattr(adapter.cfg, fk)
                 if isinstance(fv, float):
@@ -958,6 +963,12 @@ def _test_web_bridge_v2_wave0() -> None:
                 {"dual_vocab_hints_enabled": "false"},
                 {"refiner_timeout_s": 0.2},
                 {"refiner_min_word_retention": 0.95},
+                {"pass3_refiner_enabled": "true"},
+                {"pass3_window_s": 20},
+                {"pass3_window_s": 75},
+                {"pass3_window_s": True},
+                {"pass3_min_token_retention": 0.50},
+                {"pass3_min_token_retention": 0.99},
             ):
                 st, _h, _b = _raw_http(port, "PATCH", "/api/config", headers=auth_hdr, body=json.dumps(bad_adv_patch).encode("utf-8"))
                 assert st == 400, f"Expected 400 for out-of-bounds ML patch {bad_adv_patch}, got {st}"
@@ -3646,6 +3657,893 @@ def _test_speaker_confidence_automerge_v2() -> None:
         ["three", "four", "five", "six", "seven"],
         True,
     ) == 3
+
+
+def _test_pass3_phase1() -> None:
+    import threading
+    import analyze_telemetry
+    import gui_config
+    import pass3_refiner
+    import replay_clip
+    import text_format
+
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    # 1. RollingAudioSlotRing: 0 bytes when OFF, 5 x 60 s (< 10 MiB), O(1) slot #6 eviction, exact slicing
+    ring_off = replay_clip.RollingAudioSlotRing(enabled=False)
+    assert ring_off.allocated_bytes == 0 and ring_off.slot_count == 0 and ring_off.buffered_seconds == 0.0
+    if np is not None:
+        ring_off.push(np.full(1600, 0.25, dtype=np.float32), mono_t=10.1)
+    else:
+        ring_off.push([0.25] * 1600, mono_t=10.1)
+    assert ring_off.allocated_bytes == 0 and ring_off.slot_count == 0
+    assert len(ring_off.extract_range(0.0, 20.0)) == 0
+
+    ring = pass3_refiner.RollingAudioSlotRing(enabled=True)
+    assert ring.max_slots == 5 and ring.slot_seconds == 60 and ring.total_capacity_seconds == 300
+    expected_bytes = 5 * 60 * 16_000 * 2
+    assert ring.allocated_bytes == expected_bytes, f"Expected {expected_bytes} B, got {ring.allocated_bytes}"
+    assert ring.allocated_bytes < 10 * 1024 * 1024, f"5x60s ring must stay < 10 MiB, got {ring.allocated_bytes}"
+
+    # Fill 5 full 60 s slots with distinct amplitudes (0.10 .. 0.50) across t = [100.0, 400.0]
+    sr = 16_000
+    for slot_i in range(5):
+        amp = 0.10 * (slot_i + 1)
+        t_end = 100.0 + (slot_i + 1) * 60.0
+        chunk = np.full(60 * sr, amp, dtype=np.float32) if np is not None else [amp] * (60 * sr)
+        ring.push(chunk, mono_t=t_end)
+    assert ring.slot_count == 5 and ring.evicted_slots == 0
+    assert abs(ring.buffered_seconds - 300.0) < 1e-6
+    assert ring.allocated_bytes == expected_bytes
+    tb0, tb1 = ring.time_bounds()
+    assert abs(tb0 - 100.0) < 1e-6 and abs(tb1 - 400.0) < 1e-6
+
+    # Seam-straddling extract_range across slot 0 (0.10) and slot 1 (0.20)
+    seam = ring.extract_range(159.0, 161.0)
+    assert len(seam) == 2 * sr, f"Expected 32000 samples across seam, got {len(seam)}"
+    if np is not None:
+        assert seam.dtype == np.float32
+        assert abs(float(np.mean(seam[:sr])) - 0.10) < 5e-4
+        assert abs(float(np.mean(seam[sr:])) - 0.20) < 5e-4
+        seam_i16 = ring.extract_range(159.0, 160.0, as_float32=False)
+        assert seam_i16.dtype == np.int16 and seam_i16.size == sr
+
+    # Push 6th 60 s slot (t = [400.0, 460.0], amp = 0.60) -> O(1) oldest-slot eviction, constant bytes
+    chunk6 = np.full(60 * sr, 0.60, dtype=np.float32) if np is not None else [0.60] * (60 * sr)
+    ring.push(chunk6, mono_t=460.0)
+    assert ring.slot_count == 5 and ring.evicted_slots == 1
+    assert ring.allocated_bytes == expected_bytes
+    tb0_after, tb1_after = ring.time_bounds()
+    assert abs(tb0_after - 160.0) < 1e-6 and abs(tb1_after - 460.0) < 1e-6
+    assert len(ring.extract_range(100.0, 159.5)) == 0, "Evicted slot 0 must not be extractable"
+    tail_s6 = ring.extract_range(400.0, 460.0)
+    assert len(tail_s6) == 60 * sr
+    if np is not None:
+        assert abs(float(np.mean(tail_s6)) - 0.60) < 5e-4
+
+    # Edge cases: invalid/reversed/non-finite bounds, gap rollover, clear, and disable -> 0 bytes
+    assert len(ring.extract_range(300.0, 200.0)) == 0
+    assert len(ring.extract_range(float("nan"), 300.0)) == 0
+    assert len(ring.extract_range(200.0, float("inf"))) == 0
+    gap_chunk = np.full(sr, 0.70, dtype=np.float32) if np is not None else [0.70] * sr
+    ring.push(gap_chunk, mono_t=521.0)  # 60 s discontinuity -> evicts slot 1, opens fresh slot at 520..521
+    assert ring.evicted_slots == 2 and ring.slot_count == 5
+    gap_out = ring.extract_range(520.0, 521.0)
+    assert len(gap_out) == sr
+    ring.clear()
+    assert ring.slot_count == 0 and ring.buffered_samples == 0 and ring.allocated_bytes == expected_bytes
+    ring.configure(enabled=False)
+    assert ring.allocated_bytes == 0 and ring.slot_count == 0
+
+    # 2. Config clamping & 111/111 cross-surface parity
+    all_cfg_keys = {f.name for f in fields(gui_config.OverlayConfig)}
+    assert len(all_cfg_keys) == 111, f"Expected 111 config keys for CONTRACTS@v1.17, got {len(all_cfg_keys)}"
+    with tempfile.TemporaryDirectory() as td_cfg:
+        p_def = Path(td_cfg) / "p3_def.json"
+        p_def.write_text(json.dumps({}), encoding="utf-8")
+        c_def = gui_config.load_config(p_def)
+        assert c_def.pass3_refiner_enabled is False
+        assert c_def.pass3_window_s == 45
+        assert abs(c_def.pass3_min_token_retention - 0.78) < 1e-6
+
+        p_clamp = Path(td_cfg) / "p3_clamp.json"
+        p_clamp.write_text(
+            json.dumps({
+                "pass3_refiner_enabled": "yes",
+                "pass3_window_s": 120,
+                "pass3_min_token_retention": 0.25,
+            }),
+            encoding="utf-8",
+        )
+        c_clamp = gui_config.load_config(p_clamp)
+        assert c_clamp.pass3_refiner_enabled is False
+        assert c_clamp.pass3_window_s == 60
+        assert abs(c_clamp.pass3_min_token_retention - 0.60) < 1e-6
+
+        p_bad = Path(td_cfg) / "p3_bad.json"
+        p_bad.write_text(
+            json.dumps({
+                "pass3_refiner_enabled": True,
+                "pass3_window_s": True,
+                "pass3_min_token_retention": True,
+            }),
+            encoding="utf-8",
+        )
+        c_bad = gui_config.load_config(p_bad)
+        assert c_bad.pass3_refiner_enabled is True
+        assert c_bad.pass3_window_s == 45
+        assert abs(c_bad.pass3_min_token_retention - 0.78) < 1e-6
+
+    sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    st_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+    ts_src = (REPO_ROOT / "web" / "src" / "types.ts").read_text(encoding="utf-8")
+    dist_js = "\n".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / "web" / "dist" / "assets").glob("*.js"))
+    for p3_key in ("pass3_refiner_enabled", "pass3_window_s", "pass3_min_token_retention"):
+        assert p3_key in sw_src, f"settings_window.py missing {p3_key}"
+        assert p3_key in st_src, f"SettingsTab.tsx missing {p3_key}"
+        assert p3_key in ts_src, f"web/src/types.ts missing {p3_key}"
+        assert p3_key in dist_js, f"Built web/dist/assets/*.js missing {p3_key}"
+
+    # 3. Eligibility settle delay (>= 20 s), refiner gating, 5-min context & speaker boundary
+    sample_entries = [
+        text_format.TranscriptEntry("12:00:00", "Host", "Old context from six minutes ago about legacy systems.", polished=True, pass3_done=True, started_t=50.0, created_t=60.0),
+        text_format.TranscriptEntry("12:04:00", "Host", "Earlier we talked about Kubernetes and NVIDIA Blackwell GPUs.", polished=True, pass3_done=True, started_t=390.0, created_t=400.0),
+        text_format.TranscriptEntry("12:06:00", "Alice", "So when we looked at the quarterly.", polished=True, pass3_done=False, started_t=500.0, created_t=510.0),
+        text_format.TranscriptEntry("12:06:12", "Alice", "Numbers from open ai they actually", polished=True, pass3_done=False, started_t=511.0, created_t=522.0),
+        text_format.TranscriptEntry("12:06:24", "Alice", "actually beat consensus by 12 percent.", polished=True, pass3_done=False, started_t=523.0, created_t=534.0),
+        text_format.TranscriptEntry("12:06:36", "Bob", "That matches what our analyst desk saw this morning.", polished=False, pass3_done=False, started_t=535.0, created_t=546.0),
+    ]
+    # Before 20 s settle delay after Alice's block (now=545 -> entry 4 is only 11 s old; wait: entries 2..3 are >=20s but Alice continues at entry 4!)
+    blk_early, _ = pass3_refiner.select_pass3_candidate_block(
+        sample_entries, now=545.0, window_s=45, settle_delay_s=20.0, refiner_enabled=True
+    )
+    assert blk_early is None, f"Expected wait while trailing same-speaker entry settles, got {blk_early}"
+    # Single entry < 20 s old must not be selected
+    blk_too_fresh, _ = pass3_refiner.select_pass3_candidate_block(
+        [sample_entries[2]], now=529.0, window_s=45, settle_delay_s=20.0, refiner_enabled=True
+    )
+    assert blk_too_fresh is None, "Entry trailing now by 19 s (< 20 s) must not be selected"
+    # Unpolished entry must wait when refiner_enabled=True, but is eligible when refiner_enabled=False
+    blk_unpol_on, _ = pass3_refiner.select_pass3_candidate_block(
+        [sample_entries[5]], now=570.0, window_s=45, settle_delay_s=20.0, refiner_enabled=True
+    )
+    assert blk_unpol_on is None, "Unpolished entry must wait when Pass 2 refiner is ON"
+    blk_unpol_off, _ = pass3_refiner.select_pass3_candidate_block(
+        [sample_entries[5]], now=570.0, window_s=45, settle_delay_s=20.0, refiner_enabled=False
+    )
+    assert blk_unpol_off is not None and blk_unpol_off.start_idx == 0 and blk_unpol_off.speaker == "Bob"
+
+    # At now=556.0, Alice's entries [2..4] are >= 20 s old and bounded by Bob at [5]
+    blk_alice, _ = pass3_refiner.select_pass3_candidate_block(
+        sample_entries, now=556.0, window_s=45, settle_delay_s=20.0, refiner_enabled=True
+    )
+    assert blk_alice is not None
+    assert blk_alice.start_idx == 2 and blk_alice.end_idx == 4 and blk_alice.speaker == "Alice"
+    # 5-min context window excludes entry 0 (440 s prior) and includes entry 1 (100 s prior)
+    assert len(blk_alice.context_lines) == 1 and "Blackwell" in blk_alice.context_lines[0]
+
+    # 4. Fail-closed diff guard (passes_pass3_diff_guard)
+    vocab_rules = text_format.parse_custom_vocab("open ai => OpenAI\nin video => NVIDIA")
+    orig_seam = "So when we looked at the quarterly. Numbers from OpenAI they actually actually beat consensus by 12 percent."
+    good_seam = "So when we looked at the quarterly numbers from OpenAI, they actually beat consensus by 12 percent."
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, good_seam, min_retention=0.78, rules=vocab_rules) is True
+    # Summarization / omission (-35% words) -> rejected
+    bad_summary = "We looked at quarterly numbers from OpenAI and they beat consensus."
+    ok_sum, rsn_sum, _, _ = pass3_refiner.evaluate_pass3_diff_guard(orig_seam, bad_summary, min_retention=0.78, rules=vocab_rules)
+    assert not ok_sum and rsn_sum == "word_delta_below_floor"
+    # Invention / hallucinated expansion (+30% words) -> rejected
+    bad_expand = good_seam + " Investors cheered wildly and bought billions of shares immediately afterward."
+    ok_exp, rsn_exp, _, _ = pass3_refiner.evaluate_pass3_diff_guard(orig_seam, bad_expand, min_retention=0.78, rules=vocab_rules)
+    assert not ok_exp and rsn_exp == "word_delta_above_ceil"
+    # Same-length hallucinated substitution -> rejected by token retention
+    bad_subst = "So when we cooked the spicy tacos from OpenAI, penguins swam quickly across Antarctica at 12 noon."
+    ok_sub, rsn_sub, _, _ = pass3_refiner.evaluate_pass3_diff_guard(orig_seam, bad_subst, min_retention=0.78, rules=vocab_rules)
+    assert not ok_sub and rsn_sub == "token_retention_below_floor"
+    # Injected speaker label (upper or lower) / timestamp / meta-commentary / em dash / dropped canonical vocab -> all rejected
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, f"Alice: {good_seam}", rules=vocab_rules) is False
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, f"speaker 1: {good_seam}", rules=vocab_rules) is False
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, f"[12:06:00] {good_seam}", rules=vocab_rules) is False
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, f"Here is the corrected transcript: {good_seam}", rules=vocab_rules) is False
+    assert pass3_refiner.passes_pass3_diff_guard(orig_seam, good_seam.replace(",", "\u2014"), rules=vocab_rules) is False
+    ok_vdrop, rsn_vdrop, _, _ = pass3_refiner.evaluate_pass3_diff_guard(
+        orig_seam, good_seam.replace("OpenAI", "Anthropic"), rules=vocab_rules
+    )
+    assert not ok_vdrop and rsn_vdrop == "canonical_vocab_dropped"
+    # Short canonical acronym must be checked at word boundaries (e.g. 'AI' cannot match inside 'WAIT')
+    ai_rules = text_format.parse_custom_vocab("a i => AI")
+    ok_ai_sub, rsn_ai_sub, _, _ = pass3_refiner.evaluate_pass3_diff_guard(
+        "We discussed AI models and quarterly infrastructure scaling across cloud clusters today.",
+        "We discussed WAIT models and quarterly infrastructure scaling across cloud clusters today.",
+        rules=ai_rules,
+    )
+    assert not ok_ai_sub and rsn_ai_sub == "canonical_vocab_dropped"
+    # Canonical .vocab lock restores casing drift deterministically
+    ok_vlock, _rsn_vl, locked_out, _ = pass3_refiner.evaluate_pass3_diff_guard(
+        orig_seam, good_seam.replace("OpenAI", "openai"), rules=vocab_rules
+    )
+    assert ok_vlock and "OpenAI" in locked_out
+    # Non-Latin Unicode (Hebrew) punctuation polish passes cleanly
+    he_orig = "\u05e9\u05dc\u05d5\u05dd \u05dc\u05db\u05d5\u05dc\u05dd \u05d4\u05d9\u05d5\u05dd. \u05d0\u05e0\u05d7\u05e0\u05d5 \u05de\u05d3\u05d1\u05e8\u05d9\u05dd \u05e2\u05dc \u05d4\u05e9\u05d5\u05e7 \u05d4\u05d7\u05d3\u05e9."
+    he_good = "\u05e9\u05dc\u05d5\u05dd \u05dc\u05db\u05d5\u05dc\u05dd, \u05d4\u05d9\u05d5\u05dd \u05d0\u05e0\u05d7\u05e0\u05d5 \u05de\u05d3\u05d1\u05e8\u05d9\u05dd \u05e2\u05dc \u05d4\u05e9\u05d5\u05e7 \u05d4\u05d7\u05d3\u05e9."
+    assert pass3_refiner.passes_pass3_diff_guard(he_orig, he_good, min_retention=0.78) is True
+
+    # 5. TranscriptLogger.apply_pass3_block: speaker lock, idempotency, dual-doc sync, update vs remap
+    with tempfile.TemporaryDirectory() as td_p3:
+        cfg_p3 = gui_config.OverlayConfig(
+            pass3_refiner_enabled=True,
+            pass3_window_s=45,
+            pass3_min_token_retention=0.78,
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_log_translations=True,
+            custom_vocab="open ai => OpenAI",
+            transcript_autosave=True,
+            transcript_dir=td_p3,
+        )
+        tx = text_format.TranscriptLogger(Path(td_p3))
+        tx._records.extend([
+            text_format.TranscriptEntry("12:06:00", "Alice", "So when we looked at the quarterly.", polished=True, started_t=500.0, created_t=510.0),
+            text_format.TranscriptEntry("12:06:12", "Alice", "Numbers from OpenAI they actually", polished=True, started_t=511.0, created_t=522.0),
+            text_format.TranscriptEntry("12:06:24", "Alice", "actually beat consensus by 12 percent.", polished=True, started_t=523.0, created_t=534.0, group_translation="Traduccion vieja", group_translation_lang="ES", group_translation_start=0),
+            text_format.TranscriptEntry("12:06:36", "Bob", "That matches our forecast from last week.", polished=True, started_t=535.0, created_t=546.0, group_translation="Eso coincide con nuestro pronostico.", group_translation_lang="ES", group_translation_start=3),
+        ])
+        tx._invalidate_grouped_cache()
+        sess_file = Path(td_p3) / "session.txt"
+        tx.save_to_file(sess_file, cfg_p3, bind_session=True, include_pending=False)
+
+        # Cross-speaker range must fail closed without touching text or pass3_done
+        res_xsp = tx.apply_pass3_block(2, 3, "merged across speakers", cfg_p3)
+        assert not res_xsp.applied and res_xsp.rejected_reason == "cross_speaker_boundary"
+        assert not tx._records[2].pass3_done and not tx._records[3].pass3_done
+
+        # Diff-guard failure preserves Pass 2 untouched AND marks pass3_done=True (never loops)
+        res_rej = tx.apply_pass3_block(3, 3, "Short summary.", cfg_p3, expected_speaker="Bob")
+        assert not res_rej.applied and not res_rej.changed and res_rej.rejected_reason == "word_delta_below_floor"
+        assert tx._records[3].text == "That matches our forecast from last week."
+        assert tx._records[3].pass3_done is True
+
+        # Valid 3-entry seam polish updates atomically, clears stale group_translation, syncs dual-doc files
+        res_ok = tx.apply_pass3_block(0, 2, good_seam, cfg_p3, expected_speaker="Alice")
+        assert res_ok.applied and res_ok.changed
+        assert res_ok.ws_action == "update", f"Expected 'update' inside 8-row tail, got {res_ok.ws_action!r}"
+        assert res_ok.affected_group_tails == (2,)
+        assert all(tx._records[i].pass3_done for i in (0, 1, 2))
+        assert all(tx._records[i].speaker == "Alice" for i in (0, 1, 2))
+        assert tx._records[2].group_translation == "", "Stale pre-Pass-3 group_translation must be cleared"
+        assert tx._records[3].group_translation == "Eso coincide con nuestro pronostico.", "Unrelated Bob translation must stay intact"
+        assert tx.entries == text_format.TranscriptLogger._group_records(tx._records)
+        assert "quarterly numbers from OpenAI, they actually beat consensus by 12 percent." in tx.entries[0]
+
+        # Re-attach 1 fresh grouped translation and verify atomic dual-doc disk sync
+        tx.set_group_translation(2, "Asi que cuando miramos los numeros trimestrales de OpenAI, superaron el consenso en un 12 por ciento.", "es", cfg_p3)
+        tx.flush_disk_sync()
+        es_file = text_format.TranscriptLogger.derive_translation_path(sess_file, "es")
+        assert sess_file.is_file() and es_file.is_file()
+        master_txt = sess_file.read_text(encoding="utf-8")
+        tr_txt = es_file.read_text(encoding="utf-8")
+        assert "quarterly numbers from OpenAI" in master_txt and "[ES:" not in master_txt
+        assert "superaron el consenso" in tr_txt
+        tx.close()
+
+        # Verify ws_action == 'remap' when editing a block > 8 grouped rows behind the tail
+        tx_deep = text_format.TranscriptLogger(Path(td_p3))
+        for k in range(12):
+            sp_name = f"Speaker {(k % 2) + 1}"
+            tx_deep._records.append(
+                text_format.TranscriptEntry(
+                    f"12:{k:02d}:00",
+                    sp_name,
+                    f"Sentence number {k} discussing open ai quarterly results and revenue targets.",
+                    polished=True,
+                    started_t=float(k * 20),
+                    created_t=float(k * 20 + 10),
+                )
+            )
+        tx_deep._invalidate_grouped_cache()
+        res_deep = tx_deep.apply_pass3_block(
+            0,
+            0,
+            "Sentence number 0 discussing OpenAI quarterly results, and revenue targets.",
+            cfg_p3,
+            expected_speaker="Speaker 1",
+        )
+        assert res_deep.applied and res_deep.changed
+        assert res_deep.ws_action == "remap", f"Expected 'remap' outside 8-row tail, got {res_deep.ws_action!r}"
+        tx_deep.close()
+
+    # 6. Pass3Refiner zero-thread OFF invariant, temperature=0.0, idempotency & epoch isolation
+    with tempfile.TemporaryDirectory() as td_w:
+        tx_w = text_format.TranscriptLogger(Path(td_w))
+        cfg_off = gui_config.OverlayConfig(pass3_refiner_enabled=False)
+        p3_off = pass3_refiner.Pass3Refiner(
+            transcript=tx_w,
+            get_config=lambda: cfg_off,
+            enabled=False,
+        )
+        assert p3_off.start() is False and p3_off.is_running is False
+        assert not any(th.name == "rhythm-pass3-refiner" for th in threading.enumerate())
+
+        # Verify copyedit_pass3_block_llm enforces temperature=0.0 and cleans tags/em dashes
+        captured_kwargs: dict = {}
+        def _fake_chat(**kwargs):
+            captured_kwargs.update(kwargs)
+            return "<block>So when we looked at the quarterly numbers from OpenAI \u2014 they beat consensus.</block>"
+
+        with unittest.mock.patch.object(pass3_refiner, "_stream_chat_request", side_effect=_fake_chat):
+            out_llm = pass3_refiner.copyedit_pass3_block_llm(
+                orig_seam,
+                speaker="Alice",
+                context_lines=("[12:04:00] Host: Earlier we discussed OpenAI.",),
+                vocab_terms=("OpenAI",),
+                model="qwen3.5:9b",
+            )
+        assert captured_kwargs.get("temperature") == 0.0
+        assert captured_kwargs.get("fast_no_think") is True
+        assert "\u2014" not in out_llm and "<block>" not in out_llm and "OpenAI" in out_llm
+
+        # End-to-end headless process_once() + idempotency + pass3_job telemetry + analyze_telemetry
+        cfg_on = gui_config.OverlayConfig(pass3_refiner_enabled=True, custom_vocab="open ai => OpenAI")
+        tx_w._records.extend([
+            text_format.TranscriptEntry("12:06:00", "Alice", "So when we looked at the quarterly.", polished=True, started_t=500.0, created_t=510.0),
+            text_format.TranscriptEntry("12:06:12", "Alice", "Numbers from open ai they actually", polished=True, started_t=511.0, created_t=522.0),
+            text_format.TranscriptEntry("12:06:24", "Alice", "actually beat consensus by 12 percent.", polished=True, started_t=523.0, created_t=534.0),
+        ])
+        tx_w._invalidate_grouped_cache()
+        telem_events: list[tuple[str, dict]] = []
+        p3_on = pass3_refiner.Pass3Refiner(
+            transcript=tx_w,
+            get_config=lambda: cfg_on,
+            get_vocab_rules=lambda c: tx_w._get_vocab(c),
+            llm_edit_fn=lambda blk, **_kw: good_seam,
+            on_telemetry=lambda ev, fields_d: telem_events.append((ev, fields_d)),
+            enabled=True,
+        )
+        r1 = p3_on.process_once(now=560.0)
+        assert r1 is not None and r1.status == "ready"
+        assert all(r.pass3_done for r in tx_w._records)
+        assert "quarterly numbers from OpenAI, they actually beat consensus by 12 percent." in tx_w.entries[0]
+        assert len(telem_events) == 1 and telem_events[0][0] == "pass3_job" and telem_events[0][1]["status"] == "applied"
+        # Second process_once() must return None (idempotent, never loops)
+        assert p3_on.process_once(now=570.0) is None
+        # bump_epoch() cancels isolated _pass3_cancel_evt cleanly
+        old_ce = p3_on._pass3_cancel_evt
+        ep2 = p3_on.bump_epoch()
+        assert ep2 == 1 and old_ce.is_set() and not p3_on._pass3_cancel_evt.is_set()
+        tx_w.close()
+
+        # Verify analyze_telemetry parses pass3_job into scorecard
+        jf = Path(td_w) / "telemetry-pass3.jsonl"
+        p3_jsonl = [
+            {"ts": "2026-12-26T00:00:00Z", "t_s": 0.0, "ev": "session_start", "pass3_refiner_enabled": True},
+            {"ts": "2026-12-26T00:01:00Z", "t_s": 60.0, "ev": "pass3_job", "status": "applied", "changed": True, "infer_ms": 620.0, "token_retention": 0.94, "ws_action": "update"},
+            {"ts": "2026-12-26T00:02:00Z", "t_s": 120.0, "ev": "pass3_job", "status": "rejected", "reason": "word_delta_below_floor", "changed": False, "infer_ms": 580.0, "token_retention": 0.62, "ws_action": ""},
+        ]
+        jf.write_text("\n".join(json.dumps(x) for x in p3_jsonl) + "\n", encoding="utf-8")
+        rep = analyze_telemetry.analyze_jsonl(jf)
+        assert rep["pass3"]["total"] == 2 and rep["pass3"]["applied"] == 1 and rep["pass3"]["rejected"] == 1
+        assert rep["pass3"]["reject_reasons"].get("word_delta_below_floor") == 1
+        card_txt = analyze_telemetry.format_scorecard(rep)
+        assert "PASS 3 CONTEXT COPY-EDITOR" in card_txt and "word_delta_below_floor" in card_txt
+
+        # Verify TranscriptRefiner.submit_text_translation(..., force=True) overrides lowercase dedupe
+        import refiner as _ref_mod
+        tr_calls: list[str] = []
+        ref_stub = _ref_mod.TranscriptRefiner(
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_translator="local_llm",
+            llm_translate_fn=lambda txt, *_a, **_kw: (tr_calls.append(txt), "hola")[1],
+        )
+        try:
+            assert ref_stub.submit_text_translation(2, "apple quarterly update") is True
+            assert ref_stub.submit_text_translation(2, "Apple quarterly update") is False
+            assert ref_stub.submit_text_translation(2, "Apple quarterly update", force=True) is True
+        finally:
+            ref_stub.unload()
+
+        # 7. Hardening regressions: jitter seam, NaN safety, mid-block injection, empty rec.text,
+        #    group split/merge translation sync, ws_action_for_entry, pass2_settled & release_dispatched
+        r_jit = replay_clip.RollingAudioSlotRing(enabled=True, max_slots=5, slot_seconds=1)
+        s1 = np.full(sr, 0.10, dtype=np.float32) if np is not None else [0.10] * sr
+        s2 = np.full(sr, 0.20, dtype=np.float32) if np is not None else [0.20] * sr
+        r_jit.push(s1, mono_t=101.000)
+        r_jit.push(s2, mono_t=101.995)  # 5 ms early WASAPI jitter across slot boundary
+        ext_jit = r_jit.extract_range(100.5, 101.5)
+        assert len(ext_jit) == sr, f"Expected exact {sr} samples across jittered rollover, got {len(ext_jit)}"
+        # Non-finite samples sanitize cleanly with zero warnings/exceptions
+        if np is not None:
+            import warnings as _warn_mod
+            with _warn_mod.catch_warnings(record=True) as w_rec:
+                _warn_mod.simplefilter("always")
+                r_jit.push(np.array([0.0, np.nan, np.inf, -np.inf], dtype=np.float32), mono_t=102.01)
+                assert not w_rec, f"Unexpected warning on non-finite audio push: {[str(w.message) for w in w_rec]}"
+        else:
+            r_jit.push([0.0, float("nan"), float("inf"), -float("inf")], mono_t=102.01)
+
+        # Mid-block speaker & timestamp injection caught even after sanitize_pass3_output collapses newlines
+        san_sp = pass3_refiner.sanitize_pass3_output(
+            "So when we looked at the quarterly numbers from OpenAI.\nBob: They actually beat consensus by 12 percent.",
+            orig_text=orig_seam,
+            speaker="Alice",
+        )
+        ok_msp, rsn_msp, _, _ = text_format.evaluate_pass3_diff_guard(orig_seam, san_sp, speaker="Alice")
+        assert not ok_msp and rsn_msp == "speaker_label_injected", f"Mid-block Bob: bypassed guard: {ok_msp} {rsn_msp}"
+        san_ts = pass3_refiner.sanitize_pass3_output(
+            "So when we looked at the quarterly numbers from OpenAI.\n[12:06:12] They actually beat consensus by 12 percent.",
+            orig_text=orig_seam,
+            speaker="Alice",
+        )
+        ok_mts, rsn_mts, _, _ = text_format.evaluate_pass3_diff_guard(orig_seam, san_ts, speaker="Alice")
+        assert not ok_mts and rsn_mts == "timestamp_injected", f"Mid-block [ts] bypassed guard: {ok_mts} {rsn_mts}"
+        ok_usp, rsn_usp, _, _ = text_format.evaluate_pass3_diff_guard(
+            orig_seam, f"Jos\u00e9: {good_seam}", speaker="Jos\u00e9"
+        )
+        assert not ok_usp and rsn_usp == "speaker_label_injected"
+        # Legitimate spoken colon + hyphen normalization stay allowed
+        assert pass3_refiner.passes_pass3_diff_guard(
+            "Note we built a real time pipeline for quarterly results and beat consensus.",
+            "Note: we built a real-time pipeline for quarterly results, and beat consensus.",
+            speaker="Alice",
+        ) is True
+
+        # Long Hebrew block scales num_predict > 512 and num_ctx >= 8192
+        he_long = " ".join(["\u05e9\u05dc\u05d5\u05dd\u05dc\u05db\u05d5\u05dc\u05dd"] * 150)
+        cap_he: dict = {}
+        with unittest.mock.patch.object(
+            pass3_refiner,
+            "_stream_chat_request",
+            side_effect=lambda **kw: (cap_he.update(kw), he_long)[1],
+        ):
+            pass3_refiner.copyedit_pass3_block_llm(he_long, speaker="Alice", model="qwen3.5:9b")
+        assert int(cap_he.get("num_ctx", 0)) >= 8192 and int(cap_he.get("num_predict", 0)) > 512
+
+        # Empty rec.text after distribution produces 0 ghost blank lines and exact cache == _group_records parity
+        tx_emp = text_format.TranscriptLogger(Path(td_w))
+        cfg_e = gui_config.OverlayConfig(pass3_refiner_enabled=True, dual_subtitles_enabled=True, target_language="es", dual_log_translations=True)
+        w66 = " ".join([f"word{i}" for i in range(66)]) + "."
+        tx_emp._records.extend([
+            text_format.TranscriptEntry("12:00:00", "Alice", w66, polished=True, started_t=10.0, created_t=30.0),
+            text_format.TranscriptEntry("12:00:31", "Alice", "Um", polished=True, started_t=31.0, created_t=32.0),
+        ])
+        tx_emp._invalidate_grouped_cache()
+        res_emp = tx_emp.apply_pass3_block(0, 1, w66.replace("word0", "Word0"), cfg_e, expected_speaker="Alice")
+        assert res_emp.applied and res_emp.changed
+        assert len(tx_emp.entries) == 1 and tx_emp.entries == text_format.TranscriptLogger._group_records(tx_emp._records)
+        tx_emp.close()
+
+        # Group split returns BOTH tails in affected_group_tails; group merge clears stale sibling group_translation
+        tx_sp = text_format.TranscriptLogger(Path(td_w))
+        w60 = " ".join([f"alpha{i}" for i in range(60)])
+        w15 = "Beta " + " ".join([f"beta{i}" for i in range(14)]) + "."
+        tx_sp._records.extend([
+            text_format.TranscriptEntry("12:00:00", "Alice", w60, polished=True, started_t=10.0, created_t=25.0),
+            text_format.TranscriptEntry("12:00:26", "Alice", w15, polished=True, started_t=26.0, created_t=35.0, group_translation="Vieja", group_translation_lang="ES", group_translation_start=0),
+        ])
+        tx_sp._invalidate_grouped_cache()
+        res_sp = tx_sp.apply_pass3_block(0, 0, w60 + ".", cfg_e, expected_speaker="Alice")
+        assert res_sp.applied and res_sp.changed and len(tx_sp.entries) == 2
+        assert tx_sp._records[1].group_translation == ""
+        assert res_sp.affected_group_tails == (0, 1), f"Split must re-translate both groups, got {res_sp.affected_group_tails}"
+        tx_sp.close()
+
+        tx_mg = text_format.TranscriptLogger(Path(td_w))
+        tx_mg._records.extend([
+            text_format.TranscriptEntry("12:00:00", "Alice", w60 + ".", polished=True, started_t=10.0, created_t=25.0, group_translation="Tr0", group_translation_lang="ES", group_translation_start=0),
+            text_format.TranscriptEntry("12:00:26", "Alice", w15, polished=True, started_t=26.0, created_t=35.0, group_translation="Tr1", group_translation_lang="ES", group_translation_start=1),
+        ])
+        tx_mg._invalidate_grouped_cache()
+        res_mg = tx_mg.apply_pass3_block(0, 0, w60 + ",", cfg_e, expected_speaker="Alice")
+        assert res_mg.applied and res_mg.changed and len(tx_mg.entries) == 1
+        assert tx_mg._records[1].group_translation == "", "Merge must clear stale partial sibling translation"
+        assert res_mg.affected_group_tails == (1,)
+        tx_mg.close()
+
+        # ws_action_for_entry returns 'remap' outside 8-row tail and 'update' inside tail
+        tx_tail = text_format.TranscriptLogger(Path(td_w))
+        for k in range(12):
+            tx_tail._records.append(
+                text_format.TranscriptEntry(f"12:{k:02d}:00", f"Speaker {(k % 2) + 1}", f"Turn number {k} with enough text.", polished=True, started_t=float(k * 10), created_t=float(k * 10 + 5))
+            )
+        tx_tail._invalidate_grouped_cache()
+        assert tx_tail.ws_action_for_entry(0, tail_size=8) == "remap"
+        assert tx_tail.ws_action_for_entry(11, tail_size=8) == "update"
+        tx_tail.close()
+
+        # pass2_settled, is_refiner_active, live cfg retention & release_dispatched after concurrent speaker change
+        tx_conc = text_format.TranscriptLogger(Path(td_w))
+        cfg_c = gui_config.OverlayConfig(
+            pass3_refiner_enabled=True,
+            refiner_enabled=True,
+            pass3_min_token_retention=0.85,
+            custom_vocab="open ai => OpenAI",
+        )
+        tx_conc._records.append(
+            text_format.TranscriptEntry("12:00:00", "Speaker 1", "We reviewed the quarterly numbers from open ai today.", polished=False, started_t=10.0, created_t=15.0)
+        )
+        tx_conc._invalidate_grouped_cache()
+        # Unpolished & unsettled with active Pass 2 -> must wait until mark_pass2_settled
+        p3_wait = pass3_refiner.Pass3Refiner(
+            transcript=tx_conc,
+            get_config=lambda: cfg_c,
+            get_vocab_rules=lambda c: tx_conc._get_vocab(c),
+            is_refiner_active=lambda: True,
+            llm_edit_fn=lambda blk, **_kw: "We reviewed the quarterly numbers from OpenAI today.",
+            enabled=True,
+        )
+        assert p3_wait.process_once(now=60.0) is None, "Unsettled Pass 2 entry must wait when Pass 2 is active"
+        # When Pass 2 is unavailable (is_refiner_active=False), entry is eligible immediately
+        p3_unavail = pass3_refiner.Pass3Refiner(
+            transcript=tx_conc,
+            get_config=lambda: cfg_c,
+            get_vocab_rules=lambda c: tx_conc._get_vocab(c),
+            is_refiner_active=lambda: False,
+            llm_edit_fn=lambda blk, **_kw: "We reviewed the quarterly figures from OpenAI today.",
+            on_block_ready=lambda _j: None,
+            enabled=True,
+        )
+        # 7/8 = 0.875? Actually 'numbers'->'figures' is 7/8=0.875; test 2-word drift (6/8=0.75 < 0.85) honors live cfg_c.pass3_min_token_retention=0.85
+        p3_unavail.llm_edit_fn = lambda blk, **_kw: "We inspected the quarterly figures from OpenAI today."
+        j_strict = p3_unavail.process_once(now=60.0)
+        assert j_strict is not None and j_strict.status == "rejected", f"Expected live cfg 0.85 floor rejection, got {j_strict}"
+
+        # Now mark_pass2_settled unlocks entry even when Pass 2 IS active
+        assert tx_conc.mark_pass2_settled(0) is True
+        dispatched_jobs: list = []
+        p3_conc = pass3_refiner.Pass3Refiner(
+            transcript=tx_conc,
+            get_config=lambda: cfg_c,
+            get_vocab_rules=lambda c: tx_conc._get_vocab(c),
+            is_refiner_active=lambda: True,
+            llm_edit_fn=lambda blk, **_kw: "We reviewed the quarterly numbers from OpenAI today.",
+            on_block_ready=lambda j: dispatched_jobs.append(j),
+            enabled=True,
+        )
+        j1 = p3_conc.process_once(now=60.0)
+        assert j1 is not None and j1.status == "ready"
+        # Simulate concurrent rename -> apply_pass3_block fails closed, release_dispatched enables clean re-evaluation
+        tx_conc.remap_speaker("Speaker 1", "Alice", cfg_c)
+        res_c1 = tx_conc.apply_pass3_block(j1.start_idx, j1.end_idx, j1.candidate_text, cfg_c, expected_speaker=j1.speaker, expected_texts=j1.orig_texts)
+        assert not res_c1.applied and res_c1.rejected_reason == "speaker_changed_concurrently"
+        p3_conc.release_dispatched(j1.start_idx, j1.end_idx, j1.epoch)
+        j2 = p3_conc.process_once(now=65.0)
+        assert j2 is not None and j2.speaker == "Alice"
+        res_c2 = tx_conc.apply_pass3_block(j2.start_idx, j2.end_idx, j2.candidate_text, cfg_c, expected_speaker=j2.speaker, expected_texts=j2.orig_texts)
+        assert res_c2.applied and res_c2.changed
+        tx_conc.close()
+
+        # 8. canary_ast translation preservation (text_format + pass3_refiner + overlay_app._on_pass3_block_ready)
+        #    and VirtualLog scroll-anchor integration checks
+        import types as _types
+
+        # 8a. TranscriptRefiner.submit_text_translation returns False in audio-only canary_ast mode
+        ref_canary = _ref_mod.TranscriptRefiner(
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_translator="canary_ast",
+            llm_translate_fn=lambda *_a, **_kw: "should_not_run",
+        )
+        try:
+            assert ref_canary.submit_text_translation(0, "quarterly update", force=True) is False
+        finally:
+            ref_canary.unload()
+
+        # 8b. apply_pass3_block(..., clear_translations=False) preserves per-entry & group translations
+        #     and folds translations cleanly when leading/trailing segments empty out
+        cfg_can = gui_config.OverlayConfig(
+            pass3_refiner_enabled=True,
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_translator="canary_ast",
+            dual_log_translations=True,
+            custom_vocab="open ai => OpenAI",
+        )
+        tx_can = text_format.TranscriptLogger(Path(td_w))
+        tx_can._records.extend([
+            text_format.TranscriptEntry(
+                "12:10:00",
+                "Alice",
+                "We reviewed the quarterly numbers from open ai today.",
+                polished=True,
+                started_t=100.0,
+                created_t=105.0,
+                translation="Revisamos las cifras trimestrales de OpenAI hoy.",
+                translation_lang="ES",
+                group_translation="Revisamos las cifras trimestrales de OpenAI hoy.",
+                group_translation_lang="ES",
+                group_translation_start=0,
+            ),
+        ])
+        tx_can._invalidate_grouped_cache()
+        res_can_keep = tx_can.apply_pass3_block(
+            0,
+            0,
+            "We reviewed the quarterly numbers from OpenAI today.",
+            cfg_can,
+            expected_speaker="Alice",
+            clear_translations=False,
+        )
+        assert res_can_keep.applied and res_can_keep.changed
+        assert tx_can._records[0].group_translation == "Revisamos las cifras trimestrales de OpenAI hoy."
+        assert tx_can._records[0].translation == "Revisamos las cifras trimestrales de OpenAI hoy."
+        assert "[ES: Revisamos las cifras trimestrales de OpenAI hoy.]" in tx_can.entries[0]
+        assert tx_can.entries == text_format.TranscriptLogger._group_records(tx_can._records)
+        tx_can.close()
+
+        # Trailing emptied filler folds group_translation onto surviving record; leading emptied filler advances group_translation_start
+        tx_fold = text_format.TranscriptLogger(Path(td_w))
+        tx_fold._records.extend([
+            text_format.TranscriptEntry(
+                "12:11:00",
+                "Alice",
+                w66,
+                polished=True,
+                started_t=200.0,
+                created_t=220.0,
+                translation="Tr0",
+                translation_lang="ES",
+            ),
+            text_format.TranscriptEntry(
+                "12:11:21",
+                "Alice",
+                "Um",
+                polished=True,
+                started_t=221.0,
+                created_t=222.0,
+                group_translation="TrGroup01",
+                group_translation_lang="ES",
+                group_translation_start=0,
+            ),
+        ])
+        tx_fold._invalidate_grouped_cache()
+        res_fold_trail = tx_fold.apply_pass3_block(
+            0, 1, w66.replace("word0", "Word0"), cfg_can, expected_speaker="Alice", clear_translations=False
+        )
+        assert res_fold_trail.applied and res_fold_trail.changed
+        assert len(tx_fold.entries) == 1
+        assert "[ES: TrGroup01]" in tx_fold.entries[0]
+        assert tx_fold.entries == text_format.TranscriptLogger._group_records(tx_fold._records)
+        tx_fold.close()
+
+        tx_lead = text_format.TranscriptLogger(Path(td_w))
+        tx_lead._records.extend([
+            text_format.TranscriptEntry(
+                "12:12:00",
+                "Alice",
+                "Um",
+                polished=True,
+                started_t=300.0,
+                created_t=301.0,
+            ),
+            text_format.TranscriptEntry(
+                "12:12:02",
+                "Alice",
+                "We reviewed the quarterly numbers from open ai today.",
+                polished=True,
+                started_t=302.0,
+                created_t=308.0,
+                group_translation="Revisamos las cifras de OpenAI hoy.",
+                group_translation_lang="ES",
+                group_translation_start=0,
+            ),
+        ])
+        tx_lead._invalidate_grouped_cache()
+        res_fold_lead = tx_lead.apply_pass3_block(
+            0, 1, "We reviewed the quarterly numbers from OpenAI today.", cfg_can, expected_speaker="Alice", clear_translations=False
+        )
+        assert res_fold_lead.applied and res_fold_lead.changed
+        assert len(tx_lead.entries) == 1 and tx_lead._records[1].group_translation_start == 1
+        assert "[ES: Revisamos las cifras de OpenAI hoy.]" in tx_lead.entries[0]
+        assert tx_lead.entries == text_format.TranscriptLogger._group_records(tx_lead._records)
+        tx_lead.close()
+
+        # Leading emptied fillers preserve chronological translation order & never overwrite fuller group_translation
+        tx_chr = text_format.TranscriptLogger(Path(td_w))
+        long_body = "We reviewed all fourteen quarterly revenue metrics across every regional engineering division today."
+        tx_chr._records.extend([
+            text_format.TranscriptEntry("12:12:10", "Alice", "Uh", polished=True, started_t=310.0, created_t=311.0, translation="Eh", translation_lang="ES"),
+            text_format.TranscriptEntry("12:12:12", "Alice", "Um", polished=True, started_t=312.0, created_t=313.0, translation="Mm", translation_lang="ES"),
+            text_format.TranscriptEntry("12:12:14", "Alice", long_body, polished=True, started_t=314.0, created_t=318.0, translation="Revisamos todas las metricas hoy.", translation_lang="ES"),
+        ])
+        tx_chr._invalidate_grouped_cache()
+        res_chr = tx_chr.apply_pass3_block(0, 2, long_body.replace(".", "!"), cfg_can, expected_speaker="Alice", clear_translations=False)
+        assert res_chr.applied and res_chr.changed
+        assert tx_chr._records[2].translation == "Eh Mm Revisamos todas las metricas hoy.", tx_chr._records[2].translation
+        assert tx_chr.entries == text_format.TranscriptLogger._group_records(tx_chr._records)
+        tx_chr.close()
+
+        tx_no_clobber = text_format.TranscriptLogger(Path(td_w))
+        tx_no_clobber._records.extend([
+            text_format.TranscriptEntry("12:12:20", "Alice", "Uh", polished=True, started_t=320.0, created_t=321.0, group_translation="PARTIAL_OLD", group_translation_lang="ES", group_translation_start=0),
+            text_format.TranscriptEntry("12:12:22", "Alice", "We shipped the quarterly release today.", polished=True, started_t=322.0, created_t=325.0, group_translation="FULL_GROUP_TR", group_translation_lang="ES", group_translation_start=0),
+        ])
+        tx_no_clobber._invalidate_grouped_cache()
+        res_nc = tx_no_clobber.apply_pass3_block(0, 1, "We shipped the quarterly release today!", cfg_can, expected_speaker="Alice", clear_translations=False)
+        assert res_nc.applied and res_nc.changed
+        assert tx_no_clobber._records[1].group_translation == "FULL_GROUP_TR"
+        assert tx_no_clobber._records[1].group_translation_start == 1
+        assert "[ES: FULL_GROUP_TR]" in tx_no_clobber.entries[0]
+        tx_no_clobber.close()
+
+        # Middle emptied record preserves subsequent sub-group group_translation in BOTH grouped log and dual-docs
+        tx_mid = text_format.TranscriptLogger(Path(td_w))
+        tx_mid._records.extend([
+            text_format.TranscriptEntry("12:12:30", "Alice", "First sentence about quarterly numbers.", polished=True, started_t=330.0, created_t=332.0, group_translation="Primera oracion.", group_translation_lang="ES", group_translation_start=0),
+            text_format.TranscriptEntry("12:12:33", "Alice", "Um", polished=True, started_t=333.0, created_t=334.0),
+            text_format.TranscriptEntry("12:12:35", "Alice", "Second sentence about revenue growth.", polished=True, started_t=335.0, created_t=338.0, group_translation="Segunda oracion.", group_translation_lang="ES", group_translation_start=2),
+        ])
+        tx_mid._invalidate_grouped_cache()
+        res_mid = tx_mid.apply_pass3_block(
+            0,
+            2,
+            "First sentence about quarterly numbers. Second sentence about revenue growth!",
+            cfg_can,
+            expected_speaker="Alice",
+            clear_translations=False,
+        )
+        assert res_mid.applied and res_mid.changed
+        assert "[ES: Primera oracion. Segunda oracion.]" in tx_mid.entries[0], tx_mid.entries
+        assert tx_mid.entries == text_format.TranscriptLogger._group_records(tx_mid._records)
+        _orig_mid, tr_mid = text_format.TranscriptLogger._group_records_dual_docs(tx_mid._records)
+        assert "Primera oracion. Segunda oracion." in tr_mid[0], tr_mid
+        tx_mid.close()
+
+        # Cross-group emptied filler never leaks group_translation onto an unrelated paragraph
+        tx_xg = text_format.TranscriptLogger(Path(td_w))
+        tx_xg._records.extend([
+            text_format.TranscriptEntry("12:12:40", "Alice", "Um", polished=True, started_t=340.0, created_t=341.0, group_translation="TrG1_UM", group_translation_lang="ES", group_translation_start=0),
+            text_format.TranscriptEntry("12:13:00", "Alice", "We shipped the quarterly release today.", polished=True, started_t=360.0, created_t=365.0, translation="TrG2_REAL", translation_lang="ES"),
+        ])
+        tx_xg._invalidate_grouped_cache()
+        res_xg = tx_xg.apply_pass3_block(0, 1, "We shipped the quarterly release today!", cfg_can, expected_speaker="Alice", clear_translations=False)
+        assert res_xg.applied and res_xg.changed
+        assert tx_xg._records[1].group_translation == ""
+        assert tx_xg._records[1].translation == "TrG2_REAL"
+        assert "[ES: TrG2_REAL]" in tx_xg.entries[0]
+        tx_xg.close()
+
+        # 8c. Headless Pass3Refiner respects dual_translator == "canary_ast" (preserves group_translation)
+        tx_hl_can = text_format.TranscriptLogger(Path(td_w))
+        tx_hl_can._records.append(
+            text_format.TranscriptEntry(
+                "12:13:00",
+                "Alice",
+                "We reviewed the quarterly numbers from open ai today.",
+                polished=True,
+                started_t=400.0,
+                created_t=405.0,
+                group_translation="Revisamos las cifras hoy.",
+                group_translation_lang="ES",
+                group_translation_start=0,
+            )
+        )
+        tx_hl_can._invalidate_grouped_cache()
+        p3_hl_can = pass3_refiner.Pass3Refiner(
+            transcript=tx_hl_can,
+            get_config=lambda: cfg_can,
+            get_vocab_rules=lambda c: tx_hl_can._get_vocab(c),
+            llm_edit_fn=lambda blk, **_kw: "We reviewed the quarterly numbers from OpenAI today.",
+            enabled=True,
+        )
+        r_hl_can = p3_hl_can.process_once(now=450.0)
+        assert r_hl_can is not None and r_hl_can.status == "ready"
+        assert "[ES: Revisamos las cifras hoy.]" in tx_hl_can.entries[0]
+        tx_hl_can.close()
+
+        # 8d. Execute real overlay_app.AppController._on_pass3_block_ready via AST (zero Qt import)
+        #     comparing canary_ast (preserve translation, 0 LLM submits) vs local_llm (clear + re-submit)
+        ov_tree_p3 = ast.parse((REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8"))
+        on_p3_fn_node = None
+        for node_p3 in ast.walk(ov_tree_p3):
+            if isinstance(node_p3, ast.FunctionDef) and node_p3.name == "_on_pass3_block_ready":
+                on_p3_fn_node = node_p3
+                break
+        assert on_p3_fn_node is not None, "overlay_app.py missing _on_pass3_block_ready"
+        p3_ns: dict = {
+            "Pass3JobResult": pass3_refiner.Pass3JobResult,
+            "Pass3ApplyResult": pass3_refiner.Pass3ApplyResult,
+        }
+        exec(compile(ast.Module(body=[on_p3_fn_node], type_ignores=[]), "overlay_app.py", "exec"), p3_ns)
+        on_p3_ready = p3_ns["_on_pass3_block_ready"]
+
+        for mode_name, log_tr_flag, ref_has_llm, expect_cleared, expect_submits in (
+            ("canary_ast", True, True, False, 0),
+            ("local_llm", True, True, True, 1),
+            ("auto", True, False, False, 0),
+            ("local_llm", False, True, False, 1),
+        ):
+            tx_ov = text_format.TranscriptLogger(Path(td_w))
+            cfg_ov = gui_config.OverlayConfig(
+                pass3_refiner_enabled=True,
+                dual_subtitles_enabled=True,
+                target_language="es",
+                dual_translator=mode_name,
+                dual_log_translations=log_tr_flag,
+                custom_vocab="open ai => OpenAI",
+            )
+            tx_ov._records.append(
+                text_format.TranscriptEntry(
+                    "12:14:00",
+                    "Alice",
+                    "We reviewed the quarterly numbers from open ai today.",
+                    polished=True,
+                    started_t=500.0,
+                    created_t=505.0,
+                    translation="Cifras trimestrales.",
+                    translation_lang="ES",
+                    group_translation="Revisamos las cifras trimestrales de OpenAI hoy.",
+                    group_translation_lang="ES",
+                    group_translation_start=0,
+                )
+            )
+            tx_ov._invalidate_grouped_cache()
+            p3_ov = pass3_refiner.Pass3Refiner(
+                transcript=tx_ov,
+                get_config=lambda c=cfg_ov: c,
+                enabled=True,
+            )
+            pub_actions: list[str] = []
+            tr_submits: list[int] = []
+            stub_ctrl = _types.SimpleNamespace(
+                cfg=cfg_ov,
+                transcript=tx_ov,
+                pass3_refiner=p3_ov,
+                refiner=_types.SimpleNamespace(
+                    llm_translate_fn=(lambda *_a, **_kw: "ok") if ref_has_llm else None
+                ),
+                settings_win=None,
+                telemetry=_types.SimpleNamespace(enabled=False),
+                worker=_types.SimpleNamespace(
+                    pass3_audio_ring=_types.SimpleNamespace(slot_count=0, evicted_slots=0)
+                ),
+                _publish_transcript_event=lambda act: pub_actions.append(act),
+                _submit_grouped_or_entry_translation=lambda idx, **_kw: tr_submits.append(idx),
+                _check_keyword_watch_turn=lambda *_a, **_kw: None,
+            )
+            job_ov = pass3_refiner.Pass3JobResult(
+                start_idx=0,
+                end_idx=0,
+                speaker="Alice",
+                orig_texts=("We reviewed the quarterly numbers from open ai today.",),
+                combined_orig="We reviewed the quarterly numbers from open ai today.",
+                candidate_text="We reviewed the quarterly numbers from OpenAI today.",
+                epoch=p3_ov.current_epoch(),
+                status="ready",
+            )
+            on_p3_ready(stub_ctrl, job_ov)
+            assert len(pub_actions) == 1, f"{mode_name}: expected transcript publish"
+            assert len(tr_submits) == expect_submits, (
+                f"{mode_name} (log={log_tr_flag}, llm={ref_has_llm}): expected {expect_submits} submits, got {tr_submits}"
+            )
+            if expect_cleared:
+                assert tx_ov._records[0].group_translation == ""
+                assert tx_ov._records[0].translation == ""
+            else:
+                assert tx_ov._records[0].group_translation == "Revisamos las cifras trimestrales de OpenAI hoy."
+                assert tx_ov._records[0].translation == "Cifras trimestrales."
+                assert "[ES: Revisamos las cifras trimestrales de OpenAI hoy.]" in tx_ov.entries[0]
+            tx_ov.close()
+
+        # 8e. Verify VirtualLog historical scroll-anchor module & wiring exist
+        anchor_ts_path = REPO_ROOT / "web" / "src" / "lib" / "scrollAnchor.ts"
+        assert anchor_ts_path.is_file(), "Missing web/src/lib/scrollAnchor.ts"
+        anchor_ts_src = anchor_ts_path.read_text(encoding="utf-8")
+        for req_anchor_tok in ("nextTimestamp", "tsOnlyFallbackPos", "resolveScrollAnchor"):
+            assert req_anchor_tok in anchor_ts_src, f"scrollAnchor.ts missing {req_anchor_tok}"
+        vlog_p3_src = (REPO_ROOT / "web" / "src" / "components" / "VirtualLog.tsx").read_text(encoding="utf-8")
+        for req_tok in (
+            "buildScrollAnchor",
+            "resolveScrollAnchor",
+            "pendingScrollAnchorRef",
+            "captureVisibleScrollAnchor",
+            "applyProgrammaticScrollTop",
+            "programmaticScrollTopRef",
+            "vp.clientTop",
+            "scrollAnchor?: ScrollAnchor | null",
+        ):
+            assert req_tok in vlog_p3_src, f"VirtualLog.tsx missing scroll-anchor wiring: {req_tok}"
 
 
 def stage_5_audit_stamps() -> None:

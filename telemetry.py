@@ -238,6 +238,10 @@ class TelemetryLogger:
         except queue.Full:
             self._dropped_events += 1
 
+    def emit_pass3_job(self, **fields: Any) -> None:
+        """Enqueue a structured `pass3_job` telemetry event when telemetry is enabled."""
+        self.emit("pass3_job", **fields)
+
     def _collect_resource_record(self) -> dict[str, Any]:
         rec: dict[str, Any] = {
             "ts": datetime.now().isoformat(timespec="milliseconds"),

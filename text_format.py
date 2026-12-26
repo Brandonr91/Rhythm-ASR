@@ -7,8 +7,10 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
+import difflib
 from pathlib import Path
 from typing import Callable
 
@@ -185,6 +187,274 @@ def passes_refiner_diff_guard(
         return True
     word_ret, char_sim = compute_refiner_diff_metrics(pass1_text, pass2_text, rules=rules)
     return max(word_ret, char_sim) >= floor
+
+
+_PASS3_UNICODE_NON_WORD_RE = re.compile(r"[^\w']+", re.UNICODE)
+_PASS3_SPLIT_SEP_RE = re.compile(r"[\s\-/]+")
+_PASS3_TS_PREFIX_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]\s+")
+_PASS3_ANY_TS_RE = re.compile(r"\[\d{2}:\d{2}:\d{2}\]")
+_PASS3_SPEAKER_NUM_RE = re.compile(r"(?:^|[\s.!?(\[])speaker\s+\d+:\s+", re.IGNORECASE)
+_PASS3_SP_PREFIX_RE = re.compile(
+    r"^([^\W\d_][\w.-]{0,30}(?:\s+[\w.-]{1,20})?):\s+",
+    re.UNICODE,
+)
+_PASS3_INLINE_SP_RE = re.compile(
+    r"(?:^|[.!?]\s+|\n\s*)([^\W\d_][\w.-]{0,24}(?:\s+[^\W\d_][\w.-]{0,18})?):\s+|"
+    r"(?:\s)([^\W\d_][\w.-]{0,24}):\s+",
+    re.UNICODE,
+)
+_PASS3_EMBEDDED_SP_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[\d{2}:\d{2}:\d{2}\]\s+)?(?:speaker\s+\d+|[^\W\d_][\w.-]{0,30}):\s+",
+    re.IGNORECASE | re.UNICODE,
+)
+_PASS3_META_PREFIX_RE = re.compile(
+    r"^(?:here(?:'s| is)\s+(?:the\s+)?(?:corrected|cleaned|edited|polished|revised)|"
+    r"(?:corrected|cleaned|edited|polished|revised)(?:\s+(?:transcript|text|block))?:|"
+    r"sure[,!:]\s+|i\s+have\s+(?:corrected|cleaned|edited|polished|revised))",
+    re.IGNORECASE,
+)
+
+
+def _pass3_norm_tokens(text: str) -> list[str]:
+    """Extract Unicode-safe normalized content tokens (splitting hyphens/slashes, skipping English fillers)."""
+    toks: list[str] = []
+    for raw in _PASS3_SPLIT_SEP_RE.split(text or ""):
+        if not raw or is_filler(raw):
+            continue
+        cleaned = _PASS3_UNICODE_NON_WORD_RE.sub("", raw.casefold()).strip("'")
+        if cleaned:
+            toks.append(cleaned)
+    return toks
+
+
+def _contains_token_subseq(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    m = len(needle)
+    for i in range(len(haystack) - m + 1):
+        if haystack[i : i + m] == needle:
+            return True
+    return False
+
+
+def evaluate_pass3_diff_guard(
+    orig_text: str,
+    candidate_text: str,
+    *,
+    min_retention: float = 0.78,
+    rules: CustomVocabRules | None = None,
+    speaker: str = "",
+    max_shrink: float = 0.15,
+    max_grow: float = 0.12,
+) -> tuple[bool, str, str, dict[str, float]]:
+    """Fail-closed Pass 3C diff guard enforcing verbatim retention, word-count delta, vocab lock, and speaker lock.
+
+    Returns `(passed, reject_reason, locked_candidate_text, metrics)`.
+    """
+    raw_cand = candidate_text or ""
+    orig = " ".join((orig_text or "").split()).strip()
+    cand = " ".join(raw_cand.split()).strip()
+    empty_metrics = {
+        "token_retention": 0.0,
+        "backward_retention": 0.0,
+        "seq_ratio": 0.0,
+        "word_delta_pct": 0.0,
+    }
+    if not orig or not cand:
+        return False, "empty_output", "", empty_metrics
+    if not any(ch.isalnum() for ch in cand):
+        return False, "no_alnum", "", empty_metrics
+    if "\u2014" in cand:
+        return False, "em_dash_present", "", empty_metrics
+
+    # Guard against injected timestamps, speaker labels, or assistant meta-commentary (start or mid-block)
+    if _PASS3_ANY_TS_RE.search(cand) and not _PASS3_ANY_TS_RE.search(orig):
+        return False, "timestamp_injected", "", empty_metrics
+    if _PASS3_META_PREFIX_RE.match(cand) and not _PASS3_META_PREFIX_RE.match(orig):
+        return False, "meta_commentary", "", empty_metrics
+    if _PASS3_SPEAKER_NUM_RE.search(cand) and not _PASS3_SPEAKER_NUM_RE.search(orig):
+        return False, "speaker_label_injected", "", empty_metrics
+    sp_clean = " ".join((speaker or "").split()).strip()
+    if sp_clean:
+        sp_pat = re.compile(rf"(?:^|[\s.!?(\[])({re.escape(sp_clean)}):\s+", re.IGNORECASE)
+        if sp_pat.search(cand) and not sp_pat.search(orig):
+            return False, "speaker_label_injected", "", empty_metrics
+    if "\n" in raw_cand and _PASS3_EMBEDDED_SP_RE.search(raw_cand) and not _PASS3_EMBEDDED_SP_RE.search(orig_text or ""):
+        return False, "speaker_label_injected", "", empty_metrics
+    orig_raw_toks = _pass3_norm_tokens(orig)
+    m_sp = _PASS3_SP_PREFIX_RE.match(cand)
+    if m_sp and not _PASS3_SP_PREFIX_RE.match(orig):
+        pref_toks = _pass3_norm_tokens(m_sp.group(1))
+        orig_lead = orig_raw_toks[: len(pref_toks)]
+        if not pref_toks or pref_toks != orig_lead:
+            return False, "speaker_label_injected", "", empty_metrics
+    for m_in in _PASS3_INLINE_SP_RE.finditer(cand):
+        if m_in.start() == 0:
+            continue
+        lbl_raw = m_in.group(1) or m_in.group(2) or ""
+        if not lbl_raw or re.search(rf"(?<!\w){re.escape(lbl_raw)}:\s+", orig, re.IGNORECASE):
+            continue
+        lbl_toks = _pass3_norm_tokens(lbl_raw)
+        if not lbl_toks or not _contains_token_subseq(orig_raw_toks, lbl_toks):
+            return False, "speaker_label_injected", "", empty_metrics
+
+    # Apply canonical .vocab rules + locking and verify no canonical term from orig was dropped
+    if rules is not None and bool(rules):
+        orig_v = rules.apply(orig)
+        cand_v = rules.apply(cand)
+        locked = rules.lock_canonical_terms(orig_v, cand_v).strip()
+        canon_terms = rules.extract_canonical_terms(orig_v, max_terms=16)
+        for ct in canon_terms:
+            pre_b = r"(?<!\w)" if (ct[0].isalnum() or ct[0] == "_") else ""
+            post_b = r"(?!\w)" if (ct[-1].isalnum() or ct[-1] == "_") else ""
+            if not re.search(f"{pre_b}{re.escape(ct)}{post_b}", locked):
+                return False, "canonical_vocab_dropped", locked, empty_metrics
+    else:
+        orig_v = orig
+        locked = cand
+
+    n_orig = len(orig_v.split())
+    n_cand = len(locked.split())
+    if n_orig <= 0 or n_cand <= 0:
+        return False, "empty_words", locked, empty_metrics
+
+    delta = (n_cand - n_orig) / float(n_orig)
+    delta_pct = round(delta * 100.0, 2)
+    if delta < (-float(max_shrink) - 1e-9):
+        return False, "word_delta_below_floor", locked, {**empty_metrics, "word_delta_pct": delta_pct}
+    if delta > (float(max_grow) + 1e-9):
+        return False, "word_delta_above_ceil", locked, {**empty_metrics, "word_delta_pct": delta_pct}
+
+    orig_toks = _pass3_norm_tokens(orig_v)
+    cand_toks = _pass3_norm_tokens(locked)
+    if not orig_toks or not cand_toks:
+        return False, "no_content_tokens", locked, {**empty_metrics, "word_delta_pct": delta_pct}
+
+    c_orig = Counter(orig_toks)
+    c_cand = Counter(cand_toks)
+    exact_overlap = c_orig & c_cand
+    matched = sum(exact_overlap.values())
+    rem_orig = list((c_orig - exact_overlap).elements())
+    rem_cand = list((c_cand - exact_overlap).elements())
+    if rem_orig and rem_cand:
+        used_cand = [False] * len(rem_cand)
+        for t1 in rem_orig:
+            if len(t1) < 5:
+                continue
+            for j, t2 in enumerate(rem_cand):
+                if used_cand[j] or len(t2) < 5 or abs(len(t1) - len(t2)) > 1:
+                    continue
+                if _within_one_edit(t1, t2):
+                    used_cand[j] = True
+                    matched += 1
+                    break
+
+    fwd_ret = float(matched) / float(len(orig_toks))
+    bwd_ret = float(matched) / float(len(cand_toks))
+    seq_ratio = difflib.SequenceMatcher(None, orig_toks, cand_toks, autojunk=False).ratio()
+    metrics = {
+        "token_retention": round(fwd_ret, 4),
+        "backward_retention": round(bwd_ret, 4),
+        "seq_ratio": round(seq_ratio, 4),
+        "word_delta_pct": delta_pct,
+    }
+
+    floor = max(0.0, min(1.0, float(min_retention)))
+    if fwd_ret < (floor - 1e-9):
+        return False, "token_retention_below_floor", locked, metrics
+    if bwd_ret < (max(0.60, floor - 0.10) - 1e-9):
+        return False, "hallucinated_tokens", locked, metrics
+    if seq_ratio < (max(0.55, floor - 0.16) - 1e-9):
+        return False, "order_or_paraphrase_drift", locked, metrics
+    return True, "", locked, metrics
+
+
+def passes_pass3_diff_guard(
+    orig_text: str,
+    candidate_text: str,
+    *,
+    min_retention: float = 0.78,
+    rules: CustomVocabRules | None = None,
+    speaker: str = "",
+    max_shrink: float = 0.15,
+    max_grow: float = 0.12,
+) -> bool:
+    """Boolean fail-closed Pass 3C diff guard (strict content-token retention + word delta + vocab/speaker lock)."""
+    ok, _reason, _locked, _metrics = evaluate_pass3_diff_guard(
+        orig_text,
+        candidate_text,
+        min_retention=min_retention,
+        rules=rules,
+        speaker=speaker,
+        max_shrink=max_shrink,
+        max_grow=max_grow,
+    )
+    return ok
+
+
+def _distribute_polished_block(orig_texts: list[str], polished_text: str) -> list[str]:
+    """Align a combined Pass 3 polished string back across contiguous per-entry slices monotonically.
+
+    Guarantees `' '.join(p for p in out if p) == ' '.join(polished_text.split())` with `len(out) == len(orig_texts)`.
+    """
+    n_entries = len(orig_texts)
+    if n_entries <= 0:
+        return []
+    pol_words = (polished_text or "").split()
+    if n_entries == 1:
+        return [" ".join(pol_words)]
+
+    orig_words: list[str] = []
+    boundaries: list[int] = []
+    for txt in orig_texts:
+        ws = (txt or "").split()
+        orig_words.extend(ws)
+        boundaries.append(len(orig_words))
+
+    n_orig = len(orig_words)
+    n_pol = len(pol_words)
+    if n_orig == 0:
+        return [" ".join(pol_words)] + [""] * (n_entries - 1)
+
+    orig_norm = [_PASS3_UNICODE_NON_WORD_RE.sub("", w.casefold()) or w.casefold() for w in orig_words]
+    pol_norm = [_PASS3_UNICODE_NON_WORD_RE.sub("", w.casefold()) or w.casefold() for w in pol_words]
+    opcodes = difflib.SequenceMatcher(None, orig_norm, pol_norm, autojunk=False).get_opcodes()
+
+    def _map_orig_pos(pos: int) -> int:
+        if pos <= 0:
+            return 0
+        if pos >= n_orig:
+            return n_pol
+        for tag, i1, i2, j1, j2 in opcodes:
+            if pos < i1:
+                return j1
+            if i1 <= pos <= i2:
+                if tag == "equal":
+                    return j1 + (pos - i1)
+                if tag == "delete":
+                    return j1
+                if tag == "insert":
+                    return j2
+                span_i = max(1, i2 - i1)
+                return j1 + int(round((pos - i1) * (j2 - j1) / float(span_i)))
+        return n_pol
+
+    cuts: list[int] = []
+    prev_c = 0
+    for b_idx, b_pos in enumerate(boundaries):
+        if b_idx == n_entries - 1:
+            c = n_pol
+        else:
+            c = max(prev_c, min(n_pol, _map_orig_pos(b_pos)))
+        cuts.append(c)
+        prev_c = c
+
+    out: list[str] = []
+    start_c = 0
+    for end_c in cuts:
+        out.append(" ".join(pol_words[start_c:end_c]))
+        start_c = end_c
+    return out
 
 
 def _norm_key(word: str) -> str:
@@ -1530,6 +1800,8 @@ class TranscriptEntry:
     speaker: str
     text: str
     polished: bool = False
+    pass2_settled: bool = False
+    pass3_done: bool = False
     created_t: float = 0.0
     started_t: float = 0.0
     translation: str = ""
@@ -1546,6 +1818,21 @@ class TranscriptEntry:
     def format_line(self) -> str:
         prefix = f"{self.speaker}: " if self.speaker else ""
         return f"[{self.stamp}] {prefix}{self.body_with_translation()}"
+
+
+@dataclass(frozen=True)
+class Pass3ApplyResult:
+    applied: bool
+    changed: bool
+    rejected_reason: str = ""
+    start_idx: int = -1
+    end_idx: int = -1
+    min_grouped_idx: int = -1
+    total_grouped: int = 0
+    ws_action: str = ""
+    affected_group_tails: tuple[int, ...] = ()
+    updated_text: str = ""
+    metrics: tuple[tuple[str, float], ...] = ()
 
 
 class TranscriptLogger:
@@ -1595,7 +1882,7 @@ class TranscriptLogger:
             int,
             str,
             str,
-            list[tuple[str, str, str, str, str, int]],
+            list[tuple[str, str, str, str, str, int, int]],
             int,
             float,
             str,
@@ -1604,7 +1891,15 @@ class TranscriptLogger:
             tuple[
                 int,
                 int,
-                tuple[int, str, str, tuple[tuple[str, str, str, str, str, int], ...], int, float, str] | None,
+                tuple[
+                    int,
+                    str,
+                    str,
+                    tuple[tuple[str, str, str, str, str, int, int], ...],
+                    int,
+                    float,
+                    str,
+                ] | None,
             ]
         ] = []
         # Coalesced non-blocking atomic disk writer (monotonic seq prevents stale overwrites)
@@ -1650,54 +1945,79 @@ class TranscriptLogger:
 
     @staticmethod
     def _collect_group_translations(
-        g_entries: list[tuple[str, str, str, str, str, int]],
+        g_entries: list[tuple[str, str, str, str, str, int, int]]
+        | list[tuple[str, str, str, str, str, int]],
         group_start_idx: int = -1,
     ) -> list[tuple[str, str, str]]:
         """Walk grouped entries into ordered (plain_fallback, translation, lang) covering non-overlapping sub-groups."""
         out: list[tuple[str, str, str]] = []
         n = len(g_entries)
+
+        def _entry_rec_idx(pos_i: int) -> int:
+            ent = g_entries[pos_i]
+            if len(ent) >= 7:
+                return int(ent[6])
+            return (group_start_idx + pos_i) if group_start_idx >= 0 else -1
+
         pos = 0
         while pos < n:
-            sub_start = (group_start_idx + pos) if group_start_idx >= 0 else -1
+            cur_rec_idx = _entry_rec_idx(pos)
+            prev_rec_idx = _entry_rec_idx(pos - 1) if pos > 0 else -1
             match_j = -1
             for j in range(n - 1, pos - 1, -1):
                 g_tr = g_entries[j][3]
                 g_st = g_entries[j][5]
                 if not g_tr:
                     continue
-                if sub_start >= 0:
-                    if g_st == sub_start or (pos == 0 and g_st < 0):
+                if cur_rec_idx >= 0:
+                    if pos == 0:
+                        if g_st < 0 or (group_start_idx <= g_st <= cur_rec_idx):
+                            match_j = j
+                            break
+                    elif g_st == cur_rec_idx or (prev_rec_idx >= 0 and prev_rec_idx < g_st <= cur_rec_idx):
                         match_j = j
                         break
                 elif pos == 0:
                     match_j = j
                     break
             if match_j >= 0:
-                plain_span = " ".join(t for t, *_ in g_entries[pos : match_j + 1] if t)
+                plain_span = " ".join(ent[0] for ent in g_entries[pos : match_j + 1] if ent[0])
                 out.append((plain_span, g_entries[match_j][3], g_entries[match_j][4]))
                 pos = match_j + 1
             else:
-                t, tr, tl, _gt, _gl, _gs = g_entries[pos]
-                out.append((t, tr, tl))
+                ent = g_entries[pos]
+                out.append((ent[0], ent[1], ent[2]))
                 pos += 1
         return out
 
     @classmethod
     def _format_group_entries(
         cls,
-        g_entries: list[tuple[str, str, str, str, str, int]],
+        g_entries: list[tuple[str, str, str, str, str, int, int]]
+        | list[tuple[str, str, str, str, str, int]],
         group_start_idx: int = -1,
     ) -> str:
-        """Format grouped segment tuples (plain, tr, tr_lang, group_tr, group_tr_lang, group_tr_start) into one line body."""
+        """Format grouped segment tuples into one line body."""
         if not g_entries:
             return ""
+        last_ent = g_entries[-1]
+        group_end_idx = (
+            (int(last_ent[6]) if len(last_ent) >= 7 else (group_start_idx + len(g_entries) - 1))
+            if group_start_idx >= 0
+            else -1
+        )
         has_valid_group_tr = any(
-            gt and (group_start_idx < 0 or gs < 0 or group_start_idx <= gs < group_start_idx + len(g_entries))
-            for _t, _tr, _tl, gt, _gl, gs in g_entries
+            ent[3]
+            and (
+                group_start_idx < 0
+                or ent[5] < 0
+                or group_start_idx <= ent[5] <= group_end_idx
+            )
+            for ent in g_entries
         )
         if has_valid_group_tr:
             spans = cls._collect_group_translations(g_entries, group_start_idx)
-            plain_body = " ".join(t for t, *_ in g_entries if t)
+            plain_body = " ".join(ent[0] for ent in g_entries if ent[0])
             grouped_badges: list[tuple[str, list[str]]] = []
             for _p, tr, lg in spans:
                 if not tr:
@@ -1714,18 +2034,19 @@ class TranscriptLogger:
                 out = _format_entry_body(out, " ".join(tr_parts).strip(), lg)
             return out
         parts = [
-            _format_entry_body(t, tr, tl)
-            for t, tr, tl, _gt, _gl, _gs in g_entries
-            if t or tr
+            _format_entry_body(ent[0], ent[1], ent[2])
+            for ent in g_entries
+            if ent[0] or ent[1]
         ]
         return " ".join(parts)
 
     @staticmethod
     def _merge_segment_into_group(
-        g_entries: list[tuple[str, str, str, str, str, int]],
+        g_entries: list[tuple[str, str, str, str, str, int, int]],
         g_words: int,
         g_last_plain: str,
         r: TranscriptEntry,
+        rec_idx: int = -1,
     ) -> tuple[int, str]:
         deduped_text = dedupe_boundary_overlap(
             g_last_plain,
@@ -1742,6 +2063,7 @@ class TranscriptLogger:
                     r.group_translation,
                     r.group_translation_lang,
                     r.group_translation_start,
+                    rec_idx,
                 )
             )
         if deduped_text:
@@ -1781,6 +2103,10 @@ class TranscriptLogger:
         next_starts_lower = bool(next_toks and _first_alpha_case(next_toks[0]) == "lower")
         return prev_incomplete or next_starts_lower
 
+    @staticmethod
+    def _is_empty_record(r: TranscriptEntry) -> bool:
+        return not (r.text and r.text.strip()) and not r.translation and not r.group_translation
+
     @classmethod
     def _group_records(cls, records: list[TranscriptEntry]) -> list[str]:
         """Group consecutive same-speaker sentences into readable paragraphs."""
@@ -1790,7 +2116,7 @@ class TranscriptLogger:
         g_start_idx = 0
         g_stamp = ""
         g_speaker = ""
-        g_entries: list[tuple[str, str, str, str, str, int]] = []
+        g_entries: list[tuple[str, str, str, str, str, int, int]] = []
         g_words = 0
         g_last_t = 0.0
         g_last_plain = ""
@@ -1805,13 +2131,15 @@ class TranscriptLogger:
             out.append(f"[{g_stamp}] {prefix}{body}")
 
         for rec_idx, r in enumerate(records):
+            if cls._is_empty_record(r):
+                continue
             w_cnt = len(r.text.split())
             can_merge = bool(g_entries) and cls._can_merge_into_group(
                 g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
             )
             if can_merge:
                 g_words, g_last_plain = cls._merge_segment_into_group(
-                    g_entries, g_words, g_last_plain, r
+                    g_entries, g_words, g_last_plain, r, rec_idx
                 )
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -1828,6 +2156,7 @@ class TranscriptLogger:
                         r.group_translation,
                         r.group_translation_lang,
                         r.group_translation_start,
+                        rec_idx,
                     )
                 ]
                 g_words = w_cnt
@@ -1850,7 +2179,15 @@ class TranscriptLogger:
         chosen_cp: tuple[
             int,
             int,
-            tuple[int, str, str, tuple[tuple[str, str, str, str, str, int], ...], int, float, str] | None,
+            tuple[
+                int,
+                str,
+                str,
+                tuple[tuple[str, str, str, str, str, int, int], ...],
+                int,
+                float,
+                str,
+            ] | None,
         ] | None = None
         keep_n = 0
         for idx_cp, cp in enumerate(self._group_checkpoints):
@@ -1898,7 +2235,13 @@ class TranscriptLogger:
             g_start_idx, g_stamp, g_speaker, g_entries, g_words, g_last_t, g_last_plain = self._g_tail_state
             completed_len = max(0, len(self._grouped_cache) - 1)
             snap_tail: tuple[
-                int, str, str, tuple[tuple[str, str, str, str, str, int], ...], int, float, str
+                int,
+                str,
+                str,
+                tuple[tuple[str, str, str, str, str, int, int], ...],
+                int,
+                float,
+                str,
             ] | None = (
                 g_start_idx,
                 g_stamp,
@@ -1915,6 +2258,10 @@ class TranscriptLogger:
 
     def _step_grouped_record(self, r: TranscriptEntry, rec_count_after: int) -> None:
         assert self._grouped_cache is not None
+        if self._is_empty_record(r):
+            self._grouped_cache_len = rec_count_after
+            self._maybe_save_group_checkpoint(rec_count_after)
+            return
         rec_idx = rec_count_after - 1
         w_cnt = len(r.text.split())
         if self._g_tail_state is not None:
@@ -1923,7 +2270,7 @@ class TranscriptLogger:
                 g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
             ):
                 g_words, g_last_plain = self._merge_segment_into_group(
-                    g_entries, g_words, g_last_plain, r
+                    g_entries, g_words, g_last_plain, r, rec_idx
                 )
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -1950,6 +2297,7 @@ class TranscriptLogger:
             r.group_translation,
             r.group_translation_lang,
             r.group_translation_start,
+            rec_idx,
         )
         prefix = f"{r.speaker}: " if r.speaker else ""
         self._grouped_cache.append(
@@ -2271,7 +2619,7 @@ class TranscriptLogger:
         g_start_idx = 0
         g_stamp = ""
         g_speaker = ""
-        g_entries: list[tuple[str, str, str, str, str, int]] = []
+        g_entries: list[tuple[str, str, str, str, str, int, int]] = []
         g_words = 0
         g_last_t = 0.0
         g_last_plain = ""
@@ -2279,7 +2627,7 @@ class TranscriptLogger:
         def emit() -> None:
             if not g_entries:
                 return
-            orig_body = " ".join(t for t, *_ in g_entries if t)
+            orig_body = " ".join(ent[0] for ent in g_entries if ent[0])
             spans = cls._collect_group_translations(g_entries, g_start_idx)
             has_any_tr = any(tr for _p, tr, _lg in spans)
             tr_parts: list[str] = []
@@ -2295,13 +2643,15 @@ class TranscriptLogger:
             tr_out.append(f"[{g_stamp}] {prefix}{tr_body}".rstrip())
 
         for rec_idx, r in enumerate(records):
+            if cls._is_empty_record(r):
+                continue
             w_cnt = len(r.text.split())
             can_merge = bool(g_entries) and cls._can_merge_into_group(
                 g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
             )
             if can_merge:
                 g_words, g_last_plain = cls._merge_segment_into_group(
-                    g_entries, g_words, g_last_plain, r
+                    g_entries, g_words, g_last_plain, r, rec_idx
                 )
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
@@ -2318,6 +2668,7 @@ class TranscriptLogger:
                         r.group_translation,
                         r.group_translation_lang,
                         r.group_translation_start,
+                        rec_idx,
                     )
                 ]
                 g_words = w_cnt
@@ -2451,32 +2802,488 @@ class TranscriptLogger:
                         allow_single_word=(prev_rec.speaker == rec.speaker),
                     )
             if rec.polished and rec.text == cleaned:
+                rec.pass2_settled = True
                 return None
             rec.stamp = orig_stamp
             rec.speaker = orig_speaker
             rec.text = cleaned
             rec.polished = True
+            rec.pass2_settled = True
             self._invalidate_grouped_from(entry_index)
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return formatted_line
 
+    def mark_pass2_settled(self, entry_index: int) -> bool:
+        """Mark entry_index as settled by Pass 2 (skipped < 1.0 s, rejected, or timed out) for Pass 3C."""
+        with self._records_lock:
+            if entry_index < 0 or entry_index >= len(self._records):
+                return False
+            rec = self._records[entry_index]
+            if rec.pass2_settled:
+                return False
+            rec.pass2_settled = True
+            return True
+
+    def snapshot_pass3_records(
+        self,
+    ) -> list[tuple[int, str, str, str, bool, bool, float, float]]:
+        """Return immutable snapshots `(idx, stamp, speaker, text, pass2_settled, pass3_done, started_t, created_t)`."""
+        with self._records_lock:
+            return [
+                (
+                    idx,
+                    r.stamp,
+                    r.speaker,
+                    r.text,
+                    bool(r.polished or r.pass2_settled),
+                    bool(r.pass3_done),
+                    float(r.started_t),
+                    float(r.created_t),
+                )
+                for idx, r in enumerate(self._records)
+            ]
+
+    def mark_pass3_done(
+        self,
+        start_idx: int,
+        end_idx: int,
+        *,
+        expected_speaker: str | None = None,
+        expected_texts: tuple[str, ...] | list[str] | None = None,
+    ) -> int:
+        """Mark records in [start_idx..end_idx] as Pass 3 evaluated so they are never re-queued."""
+        marked = 0
+        with self._records_lock:
+            n = len(self._records)
+            if start_idx < 0 or end_idx < start_idx or end_idx >= n:
+                return 0
+            span_recs = self._records[start_idx : end_idx + 1]
+            if expected_speaker is not None and any(r.speaker != expected_speaker for r in span_recs):
+                return 0
+            if expected_texts is not None and (
+                len(expected_texts) != len(span_recs)
+                or any(r.text != exp for r, exp in zip(span_recs, expected_texts))
+            ):
+                return 0
+            for r in span_recs:
+                if not r.pass3_done:
+                    r.pass3_done = True
+                    marked += 1
+        return marked
+
+    def _group_overlap_info_locked(
+        self,
+        start_idx: int,
+        end_idx: int,
+        *,
+        group_map_out: dict[int, int] | None = None,
+    ) -> tuple[int, tuple[int, ...], int, int]:
+        """Return `(min_grouped_idx, affected_group_tails, min_rec_idx, max_rec_idx)` for [start_idx..end_idx]."""
+        n = len(self._records)
+        if n <= 0 or start_idx < 0 or end_idx < start_idx or end_idx >= n:
+            return -1, (), start_idx, end_idx
+
+        min_g_idx = -1
+        tails: list[int] = []
+        min_rec = start_idx
+        max_rec = end_idx
+
+        g_idx = 0
+        g_start = 0
+        g_last_idx = -1
+        g_speaker = ""
+        g_words = 0
+        g_last_t = 0.0
+        g_last_plain = ""
+        has_group = False
+
+        def _close(g_end: int) -> None:
+            nonlocal min_g_idx, min_rec, max_rec
+            if g_end >= start_idx and g_start <= end_idx:
+                if min_g_idx < 0:
+                    min_g_idx = g_idx
+                tails.append(g_end)
+                if g_start < min_rec:
+                    min_rec = g_start
+                if g_end > max_rec:
+                    max_rec = g_end
+                if group_map_out is not None:
+                    lo_k = max(g_start, start_idx)
+                    hi_k = min(g_end, end_idx)
+                    for k_idx in range(lo_k, hi_k + 1):
+                        group_map_out[k_idx] = g_idx
+
+        for idx, r in enumerate(self._records):
+            if self._is_empty_record(r):
+                continue
+            w_cnt = len(r.text.split())
+            can_merge = has_group and self._can_merge_into_group(
+                g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
+            )
+            if can_merge:
+                deduped = dedupe_boundary_overlap(
+                    g_last_plain,
+                    r.text,
+                    allow_single_word=True,
+                    allow_empty=True,
+                )
+                if deduped:
+                    g_words += len(deduped.split())
+                    g_last_plain = _tail_context_words(g_last_plain, deduped)
+                if r.created_t > 0.0:
+                    g_last_t = r.created_t
+                g_last_idx = idx
+            else:
+                if has_group:
+                    _close(g_last_idx)
+                    g_idx += 1
+                g_start = idx
+                g_last_idx = idx
+                g_speaker = r.speaker
+                g_words = w_cnt
+                g_last_t = r.created_t
+                g_last_plain = _tail_context_words("", r.text)
+                has_group = True
+        if has_group:
+            _close(g_last_idx)
+        return min_g_idx, tuple(tails), min_rec, max_rec
+
+    def ws_action_for_entry(self, entry_index: int, tail_size: int = 8) -> str:
+        """Return 'update' if entry_index maps within the trailing `tail_size` grouped rows, else 'remap'."""
+        with self._records_lock:
+            n = len(self._records)
+            if entry_index < 0 or entry_index >= n:
+                return "update"
+            total_grouped = len(self._get_grouped())
+            min_g_idx, _tails, _mn, _mx = self._group_overlap_info_locked(entry_index, entry_index)
+            if min_g_idx < 0:
+                return "remap"
+            return "update" if min_g_idx >= max(0, total_grouped - max(1, int(tail_size))) else "remap"
+
+    def apply_pass3_block(
+        self,
+        start_idx: int,
+        end_idx: int,
+        new_text: str,
+        cfg: OverlayConfig,
+        *,
+        expected_speaker: str | None = None,
+        expected_texts: tuple[str, ...] | list[str] | None = None,
+        mark_done_on_reject: bool = True,
+        clear_translations: bool = True,
+    ) -> Pass3ApplyResult:
+        """Atomically validate and apply a Pass 3C polished block across contiguous same-speaker records."""
+        schedule_disk = False
+        dual_lang = ""
+        with self._records_lock:
+            n = len(self._records)
+            if start_idx < 0 or end_idx < start_idx or end_idx >= n:
+                return Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason="out_of_range",
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                )
+            span_recs = self._records[start_idx : end_idx + 1]
+            block_speaker = span_recs[0].speaker
+            if any(r.speaker != block_speaker for r in span_recs):
+                return Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason="cross_speaker_boundary",
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                )
+            if expected_speaker is not None and block_speaker != expected_speaker:
+                return Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason="speaker_changed_concurrently",
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                )
+            if expected_texts is not None:
+                if len(expected_texts) != len(span_recs) or any(
+                    r.text != exp for r, exp in zip(span_recs, expected_texts)
+                ):
+                    return Pass3ApplyResult(
+                        applied=False,
+                        changed=False,
+                        rejected_reason="text_changed_concurrently",
+                        start_idx=start_idx,
+                        end_idx=end_idx,
+                    )
+
+            deduped_orig_slices: list[str] = []
+            running_tail = ""
+            for k, r in enumerate(span_recs):
+                if k == 0:
+                    piece = r.text.strip()
+                else:
+                    piece = dedupe_boundary_overlap(
+                        running_tail,
+                        r.text,
+                        allow_single_word=True,
+                        allow_empty=True,
+                    )
+                deduped_orig_slices.append(piece)
+                if piece:
+                    running_tail = _tail_context_words(running_tail, piece)
+            combined_orig = " ".join(p for p in deduped_orig_slices if p).strip()
+
+            rules = self._get_vocab(cfg)
+            min_ret = float(getattr(cfg, "pass3_min_token_retention", 0.78))
+            ok, reason, locked_cand, metrics = evaluate_pass3_diff_guard(
+                combined_orig,
+                new_text,
+                min_retention=min_ret,
+                rules=rules,
+                speaker=block_speaker,
+            )
+            metrics_tup = tuple(sorted(metrics.items()))
+            if not ok:
+                if mark_done_on_reject:
+                    for r in span_recs:
+                        r.pass3_done = True
+                return Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason=reason,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    metrics=metrics_tup,
+                )
+
+            cleaned = normalize_surface_text(
+                locked_cand.replace("\u2014", " - "),
+                smart_formatting=cfg.smart_formatting,
+            ).strip()
+            if not cleaned:
+                if mark_done_on_reject:
+                    for r in span_recs:
+                        r.pass3_done = True
+                return Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason="empty_after_normalize",
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    metrics=metrics_tup,
+                )
+
+            if cleaned == combined_orig:
+                for r in span_recs:
+                    r.pass3_done = True
+                return Pass3ApplyResult(
+                    applied=True,
+                    changed=False,
+                    rejected_reason="unchanged",
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    updated_text=combined_orig,
+                    metrics=metrics_tup,
+                )
+
+            prev_total_grouped = len(self._get_grouped())
+            pre_group_map: dict[int, int] = {}
+            pre_min_g, _pre_tails, pre_min_rec, pre_max_rec = self._group_overlap_info_locked(
+                start_idx, end_idx, group_map_out=pre_group_map
+            )
+            distributed = _distribute_polished_block(deduped_orig_slices, cleaned)
+            empty_indices: set[int] = set()
+            last_nonempty_idx = -1
+            folded_prefix_tr: dict[int, list[tuple[str, str]]] = {}
+            folded_suffix_tr: dict[int, list[tuple[str, str]]] = {}
+            for offset_k, (rec, seg_text) in enumerate(zip(span_recs, distributed)):
+                cur_idx = start_idx + offset_k
+                # Preserve rec.stamp and rec.speaker strictly (zero speaker-label changes)
+                rec.text = seg_text
+                rec.pass3_done = True
+                if clear_translations:
+                    rec.translation = ""
+                    rec.translation_lang = ""
+                    rec.group_translation = ""
+                    rec.group_translation_lang = ""
+                    rec.group_translation_start = -1
+                elif seg_text:
+                    last_nonempty_idx = cur_idx
+                else:
+                    empty_indices.add(cur_idx)
+                    # Fold preserved translations from an emptied segment onto a surviving
+                    # non-empty record in the same pre-edit group (or covered by its
+                    # group_translation_start) in strict chronological order, without ever
+                    # clobbering a fuller group_translation or leaking across unrelated groups.
+                    cur_gid = pre_group_map.get(cur_idx, -1)
+                    target_idx = -1
+                    same_group_target = False
+                    if last_nonempty_idx >= 0:
+                        if cur_gid >= 0 and pre_group_map.get(last_nonempty_idx, -2) == cur_gid:
+                            target_idx = last_nonempty_idx
+                            same_group_target = True
+                        elif (
+                            rec.group_translation
+                            and 0 <= rec.group_translation_start <= last_nonempty_idx
+                        ):
+                            target_idx = last_nonempty_idx
+                    if target_idx < 0:
+                        for nxt_off in range(offset_k + 1, len(span_recs)):
+                            if not distributed[nxt_off]:
+                                continue
+                            cand_idx = start_idx + nxt_off
+                            if cur_gid >= 0 and pre_group_map.get(cand_idx, -2) == cur_gid:
+                                target_idx = cand_idx
+                                same_group_target = True
+                                break
+                    if target_idx >= 0 and target_idx != cur_idx:
+                        target_rec = self._records[target_idx]
+                        if rec.group_translation:
+                            if target_idx < cur_idx:
+                                covers_target = (
+                                    (rec.group_translation_start < 0 and same_group_target)
+                                    or (0 <= rec.group_translation_start <= target_idx)
+                                )
+                                if covers_target and (
+                                    not target_rec.group_translation
+                                    or target_rec.group_translation_start < 0
+                                    or rec.group_translation_start <= target_rec.group_translation_start
+                                ):
+                                    target_rec.group_translation = rec.group_translation
+                                    target_rec.group_translation_lang = rec.group_translation_lang
+                                    target_rec.group_translation_start = rec.group_translation_start
+                            elif same_group_target and not target_rec.group_translation:
+                                if not target_rec.translation:
+                                    target_rec.group_translation = rec.group_translation
+                                    target_rec.group_translation_lang = rec.group_translation_lang
+                                    target_rec.group_translation_start = rec.group_translation_start
+                                else:
+                                    folded_prefix_tr.setdefault(target_idx, []).append(
+                                        (rec.group_translation, rec.group_translation_lang)
+                                    )
+                        if rec.translation and same_group_target:
+                            bucket = folded_suffix_tr if target_idx < cur_idx else folded_prefix_tr
+                            bucket.setdefault(target_idx, []).append(
+                                (rec.translation, rec.translation_lang)
+                            )
+                    rec.translation = ""
+                    rec.translation_lang = ""
+                    rec.group_translation = ""
+                    rec.group_translation_lang = ""
+                    rec.group_translation_start = -1
+
+            if not clear_translations and (folded_prefix_tr or folded_suffix_tr):
+                for tgt_idx in sorted(set(folded_prefix_tr) | set(folded_suffix_tr)):
+                    target_rec = self._records[tgt_idx]
+                    base_lang = target_rec.translation_lang
+                    ordered_pieces: list[str] = []
+
+                    def _append_tr_piece(txt_p: str, lang_p: str) -> None:
+                        nonlocal base_lang
+                        if not txt_p:
+                            return
+                        if base_lang and lang_p and lang_p != base_lang:
+                            return
+                        if not base_lang and lang_p:
+                            base_lang = lang_p
+                        if not any(txt_p in existing for existing in ordered_pieces):
+                            ordered_pieces.append(txt_p)
+
+                    for p_txt, p_lang in folded_prefix_tr.get(tgt_idx, ()):
+                        _append_tr_piece(p_txt, p_lang)
+                    _append_tr_piece(target_rec.translation, target_rec.translation_lang)
+                    for s_txt, s_lang in folded_suffix_tr.get(tgt_idx, ()):
+                        _append_tr_piece(s_txt, s_lang)
+                    if ordered_pieces:
+                        target_rec.translation = " ".join(ordered_pieces).strip()
+                        if base_lang and not target_rec.translation_lang:
+                            target_rec.translation_lang = base_lang
+
+            # Inspect post-edit group boundaries first so splits and merges are both captured
+            _post_g_raw, _post_tails_raw, post_min_rec, post_max_rec = self._group_overlap_info_locked(
+                start_idx, end_idx
+            )
+            union_min = max(0, min(start_idx, pre_min_rec, post_min_rec))
+            union_max = min(n - 1, max(end_idx, pre_max_rec, post_max_rec))
+
+            if clear_translations:
+                # Clear any stale group_translation across the entire union pre/post group span
+                # (handles both group splits where trailing sibling lost its group_start and merges
+                # where an adjacent sibling's partial group_translation would otherwise survive).
+                for idx_k in range(union_min, union_max + 1):
+                    rk = self._records[idx_k]
+                    if rk.group_translation:
+                        rk.group_translation = ""
+                        rk.group_translation_lang = ""
+                        rk.group_translation_start = -1
+            elif empty_indices:
+                # Keep preserved group_translation_start anchored to the first non-empty record
+                # when a leading segment in the edited span became empty.
+                for idx_k in range(union_min, union_max + 1):
+                    rk = self._records[idx_k]
+                    if rk.group_translation and rk.group_translation_start in empty_indices:
+                        for j_ne in range(rk.group_translation_start, idx_k + 1):
+                            if not self._is_empty_record(self._records[j_ne]):
+                                rk.group_translation_start = j_ne
+                                break
+
+            self._invalidate_grouped_from(union_min)
+            grouped_now = self._get_grouped()
+            total_grouped = len(grouped_now)
+            min_g_idx, post_tails, _final_min, _final_max = self._group_overlap_info_locked(
+                union_min, union_max
+            )
+            eff_min_g = (
+                min(pre_min_g, min_g_idx)
+                if (pre_min_g >= 0 and min_g_idx >= 0)
+                else max(pre_min_g, min_g_idx)
+            )
+            tail_start_now = max(0, total_grouped - 8)
+            tail_start_prev = max(0, prev_total_grouped - 8)
+            ws_action = (
+                "update"
+                if (eff_min_g >= 0 and eff_min_g >= tail_start_now and eff_min_g >= tail_start_prev)
+                else "remap"
+            )
+            if self._should_write_disk(cfg) and self.session_file is not None:
+                schedule_disk = True
+                dual_lang = self._resolve_dual_save_lang(cfg)
+            result = Pass3ApplyResult(
+                applied=True,
+                changed=True,
+                rejected_reason="",
+                start_idx=start_idx,
+                end_idx=end_idx,
+                min_grouped_idx=min_g_idx,
+                total_grouped=total_grouped,
+                ws_action=ws_action,
+                affected_group_tails=post_tails,
+                updated_text=cleaned,
+                metrics=metrics_tup,
+            )
+        if schedule_disk:
+            self._schedule_disk_rewrite(dual_lang)
+        return result
+
     def _find_group_span_locked(self, entry_index: int) -> tuple[int, int, str] | None:
         """Locate the grouped paragraph [g_start, g_end] containing entry_index and its deduped plain text."""
         n = len(self._records)
         if entry_index < 0 or entry_index >= n:
             return None
-        g_start = 0
+        g_start = -1
+        g_last_idx = -1
         g_speaker = ""
         g_plains: list[str] = []
         g_words = 0
         g_last_t = 0.0
         g_last_plain = ""
         for idx, r in enumerate(self._records):
+            if self._is_empty_record(r):
+                continue
             w_cnt = len(r.text.split())
             can_merge = (
-                idx > 0
+                g_start >= 0
                 and bool(g_plains)
                 and self._can_merge_into_group(
                     g_speaker, g_words, g_last_t, g_last_plain, r, w_cnt
@@ -2495,17 +3302,19 @@ class TranscriptLogger:
                     g_last_plain = _tail_context_words(g_last_plain, deduped)
                 if r.created_t > 0.0:
                     g_last_t = r.created_t
+                g_last_idx = idx
             else:
-                if idx > 0 and g_start <= entry_index < idx:
-                    return g_start, idx - 1, " ".join(g_plains).strip()
+                if g_start >= 0 and g_start <= entry_index <= g_last_idx:
+                    return g_start, g_last_idx, " ".join(g_plains).strip()
                 g_start = idx
+                g_last_idx = idx
                 g_speaker = r.speaker
                 g_plains = [r.text] if r.text else []
                 g_words = w_cnt
                 g_last_t = r.created_t
                 g_last_plain = _tail_context_words("", r.text)
-        if g_start <= entry_index < n:
-            return g_start, n - 1, " ".join(g_plains).strip()
+        if g_start >= 0 and g_start <= entry_index <= g_last_idx:
+            return g_start, g_last_idx, " ".join(g_plains).strip()
         return None
 
     def get_group_span_and_text(self, entry_index: int) -> tuple[int, int, str] | None:

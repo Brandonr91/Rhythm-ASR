@@ -127,6 +127,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     sp_merges = by_ev["speaker_merge"]
     ref_jobs = by_ev["refiner_job"]
     ref_errors = by_ev["refiner_error"]
+    pass3_jobs = by_ev["pass3_job"]
     resources = by_ev["resource_sample"]
     turn_bounds = by_ev["turn_boundary"]
     tr_traces = by_ev["translation_trace"]
@@ -224,6 +225,25 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             for pair in _extract_word_diffs(p1, p2):
                 word_diffs[pair] += 1
 
+    # Pass 3 context copy-editor (LLM)
+    p3_applied = sum(1 for p in pass3_jobs if str(p.get("status", "")) == "applied")
+    p3_unchanged = sum(1 for p in pass3_jobs if str(p.get("status", "")) == "unchanged")
+    p3_rejected = sum(1 for p in pass3_jobs if str(p.get("status", "")) == "rejected")
+    p3_errors = sum(1 for p in pass3_jobs if str(p.get("status", "")) == "error")
+    p3_changed = sum(1 for p in pass3_jobs if bool(p.get("changed")))
+    p3_infers = [v for p in pass3_jobs if (v := _safe_float(p.get("infer_ms"))) is not None and v >= 0.0]
+    p3_rets = [v for p in pass3_jobs if (v := _safe_float(p.get("token_retention"))) is not None]
+    p3_reject_reasons = Counter(
+        str(p.get("reason") or "unknown")
+        for p in pass3_jobs
+        if str(p.get("status", "")) == "rejected"
+    )
+    p3_ws_actions = Counter(
+        str(p.get("ws_action"))
+        for p in pass3_jobs
+        if p.get("ws_action")
+    )
+
     # Speaker ID decisions & cosine histogram
     sp_decisions = Counter(str(e.get("decision", "?")) for e in sp_evals)
     sp_sources = Counter(str(e.get("source", "?")) for e in sp_evals)
@@ -283,6 +303,21 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "infer_p95_ms": round(_pct(ref_infers, 0.95), 1),
             "avg_rtf": round(sum(ref_rtfs) / len(ref_rtfs), 4) if ref_rtfs else 0.0,
             "top_word_fixes": word_diffs.most_common(12),
+        },
+        "pass3": {
+            "total": len(pass3_jobs),
+            "applied": p3_applied,
+            "unchanged": p3_unchanged,
+            "rejected": p3_rejected,
+            "errors": p3_errors,
+            "changed_pct": round(100.0 * p3_changed / max(1, len(pass3_jobs) - p3_errors), 1)
+            if (len(pass3_jobs) - p3_errors) > 0
+            else 0.0,
+            "infer_p50_ms": round(_pct(p3_infers, 0.5), 1),
+            "infer_p95_ms": round(_pct(p3_infers, 0.95), 1),
+            "token_retention_p50": round(_pct(p3_rets, 0.5), 3),
+            "reject_reasons": dict(p3_reject_reasons),
+            "ws_actions": dict(p3_ws_actions),
         },
         "speaker": {
             "evals": len(sp_evals),
@@ -380,6 +415,20 @@ def format_scorecard(report: dict[str, Any]) -> str:
         lines.append("   Top Pass 1 -> Pass 2 corrections (custom_vocab candidates):")
         for (src, dst), cnt in r["top_word_fixes"][:8]:
             lines.append(f"     ({cnt}x) {src} => {dst}")
+
+    p3 = report.get("pass3") or {}
+    if p3.get("total"):
+        lines.append("\n2B. PASS 3 CONTEXT COPY-EDITOR (LLM)")
+        lines.append(
+            f"   Jobs: {p3['total']} total ({p3['applied']} applied, {p3['unchanged']} unchanged, "
+            f"{p3['rejected']} rejected, {p3['errors']} errors) | Changed: {p3['changed_pct']}%"
+        )
+        lines.append(
+            f"   Latency p50={p3['infer_p50_ms']} ms, p95={p3['infer_p95_ms']} ms | "
+            f"Retention p50={p3['token_retention_p50']} | WS actions={p3.get('ws_actions', {})}"
+        )
+        if p3.get("reject_reasons"):
+            lines.append(f"   Diff-guard rejections: {p3['reject_reasons']}")
 
     s = report["speaker"]
     lines.append("\n3. SPEAKER ID & DIARIZATION")

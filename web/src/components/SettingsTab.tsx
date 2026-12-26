@@ -761,10 +761,11 @@ export const SettingsTab = React.memo(function SettingsTab({
 
         <details className="adv-disclosure">
           <summary className="adv-disclosure-summary">
-            <span>Advanced Pass 2 safety guards</span>
+            <span>Advanced Pass 2 &amp; Pass 3 refiner</span>
             <span className="adv-disclosure-badge tabular">
-              {config.refiner_timeout_s.toFixed(1)}s timeout ·{" "}
-              {config.refiner_min_word_retention.toFixed(2)} retention
+              {config.refiner_timeout_s.toFixed(1)}s ·{" "}
+              {config.refiner_min_word_retention.toFixed(2)} ret · Pass 3{" "}
+              {config.pass3_refiner_enabled ? `${config.pass3_window_s ?? 45}s` : "OFF"}
             </span>
           </summary>
           <div className="adv-disclosure-body">
@@ -820,15 +821,104 @@ export const SettingsTab = React.memo(function SettingsTab({
               </div>
             </div>
 
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">3rd-pass context copy-editor (Pass 3C)</span>
+                <span className="setting-sub">
+                  Opt-in 5-min context LLM copy-editor backed by a bounded 5 x 60 s RAM audio ring
+                  (~9.2 MB RAM, 0 MB extra VRAM when LLM is warm)
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable 3rd-pass context copy-editor"
+                aria-checked={Boolean(config.pass3_refiner_enabled)}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({ pass3_refiner_enabled: !config.pass3_refiner_enabled })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-pass3-window">
+                  Pass 3 lookback window (30 to 60 s)
+                </label>
+                <span className="setting-sub">
+                  Contiguous settled same-speaker block span polished after 20 s settle delay
+                </span>
+              </div>
+              <div className="setting-ctrl" style={{ flexWrap: "wrap" }}>
+                <div className="segmented" role="group" aria-label="Pass 3 lookback window presets">
+                  {([30, 45, 60] as const).map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={!config.pass3_refiner_enabled}
+                      aria-pressed={(config.pass3_window_s ?? 45) === sec}
+                      onClick={() => onPatchConfig({ pass3_window_s: sec })}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+                <NumericConfigInput
+                  id="set-pass3-window"
+                  ariaLabel="Pass 3 lookback window seconds"
+                  value={config.pass3_window_s ?? 45}
+                  min={30}
+                  max={60}
+                  fallback={45}
+                  step={5}
+                  decimals={0}
+                  width={76}
+                  disabled={!config.pass3_refiner_enabled}
+                  onCommit={(n) => onPatchConfig({ pass3_window_s: n })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <label className="setting-label" htmlFor="set-pass3-retention">
+                  Pass 3 minimum token retention (0.60 to 0.95)
+                </label>
+                <span className="setting-sub">
+                  Fail-closed verbatim diff-guard floor rejecting summaries, omissions, or inventions
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <NumericConfigInput
+                  id="set-pass3-retention"
+                  ariaLabel="Pass 3 minimum token retention ratio"
+                  value={config.pass3_min_token_retention ?? 0.78}
+                  min={0.6}
+                  max={0.95}
+                  fallback={0.78}
+                  step={0.02}
+                  decimals={2}
+                  width={88}
+                  disabled={!config.pass3_refiner_enabled}
+                  onCommit={(n) => onPatchConfig({ pass3_min_token_retention: n })}
+                />
+              </div>
+            </div>
+
             <div className="adv-disclosure-footer">
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={!config.refiner_enabled}
+                disabled={!config.refiner_enabled && !config.pass3_refiner_enabled}
                 onClick={() =>
                   onPatchConfig({
                     refiner_timeout_s: 6.0,
                     refiner_min_word_retention: 0.4,
+                    pass3_window_s: 45,
+                    pass3_min_token_retention: 0.78,
                   })
                 }
               >

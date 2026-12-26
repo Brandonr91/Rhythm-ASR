@@ -8,6 +8,12 @@ import {
   splitTranscriptTranslation,
   TR_BADGE_RE,
 } from "../lib/quoteText";
+import {
+  buildScrollAnchor,
+  type PendingScrollAnchor,
+  resolveScrollAnchor,
+  type ScrollAnchor,
+} from "../lib/scrollAnchor";
 import type {
   SpeakerInfo,
   TranscriptDelta,
@@ -24,6 +30,7 @@ export interface VirtualLogViewCache {
   activeMatchPos: number;
   followBottom: boolean;
   scrollTop: number;
+  scrollAnchor?: ScrollAnchor | null;
   viewportWidth: number;
   rev: number;
   deltaSeq: number;
@@ -78,7 +85,7 @@ function fnv1a32(str: string): string {
 }
 
 function rowMeasureKey(item: TranscriptItem, kwSig: string, trModeSig: string): string {
-  return `${item.index}:${item.line.length}:${item.spans.length}:${kwSig}:${trModeSig}:${fnv1a32(item.line)}`;
+  return `${item.line.length}:${item.spans.length}:${kwSig}:${trModeSig}:${fnv1a32(item.line)}`;
 }
 
 function estimateRowHeight(lineLen: number, viewportWidth: number, fontSizePx = 14): number {
@@ -88,6 +95,30 @@ function estimateRowHeight(lineLen: number, viewportWidth: number, fontSizePx = 
   const charsPerLine = Math.max(12, Math.floor(usableW / charW));
   const wrappedLines = Math.max(1, Math.ceil(Math.max(1, lineLen) / charsPerLine));
   return wrappedLines * lineH + ROW_CHROME_PX;
+}
+
+function estimateItemHeight(
+  item: TranscriptItem,
+  viewportWidth: number,
+  fontSizePx: number,
+  activeTr: boolean,
+  targetLang: string,
+  translationView: TranslationView
+): number {
+  if (!activeTr) {
+    return estimateRowHeight(item.line.length, viewportWidth, fontSizePx);
+  }
+  const sp = splitTranscriptTranslation(item.line, targetLang);
+  if (translationView === "per_turn" && sp.hasTranslation) {
+    return (
+      estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx) +
+      estimateRowHeight(sp.translatedBody.length, viewportWidth, fontSizePx)
+    );
+  }
+  if (translationView === "translation_only") {
+    return estimateRowHeight(sp.translatedLine.length, viewportWidth, fontSizePx);
+  }
+  return estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx);
 }
 
 function findRowAtOffset(offsets: Float64Array, targetY: number, count: number): number {
@@ -420,17 +451,45 @@ export const VirtualLog = React.memo(function VirtualLog({
         initCache.items.length > 0
     )
   );
+  const initAnchor =
+    initCache &&
+    !initCache.followBottom &&
+    !query.trim() &&
+    !speakerFilter &&
+    initCache.scrollAnchor
+      ? initCache.scrollAnchor
+      : null;
   const pendingRestoreScrollRef = useRef<number | null>(
-    initCache && !initCache.followBottom ? initCache.scrollTop : null
+    initCache && !initCache.followBottom && !initAnchor ? initCache.scrollTop : null
   );
   const transcriptCountRef = useRef(transcriptCount);
   const activeMatchPosRef = useRef(initCache ? initCache.activeMatchPos : 0);
   const pendingScrollEntryRef = useRef<number | null>(null);
   const pendingAlignEntryRef = useRef<number | null>(null);
+  const pendingScrollAnchorRef = useRef<PendingScrollAnchor | null>(
+    (() => {
+      if (!initAnchor || !initCache || initCache.items.length === 0) return null;
+      const resolved = resolveScrollAnchor(initCache.items, initAnchor, targetLang);
+      if (resolved.rowPos < 0) return null;
+      return {
+        ...initAnchor,
+        intraOffset: resolved.exactRow ? initAnchor.intraOffset : 0,
+        targetRowPos: resolved.rowPos,
+        settlePasses: 5,
+        missAttempts: 0,
+      };
+    })()
+  );
+  const lastSavedAnchorRef = useRef<ScrollAnchor | null>(initAnchor);
   const lastAutoScrollKeyRef = useRef(initCache && query.trim() ? currentQueryKey : "");
   const followBottomRef = useRef(initCache ? initCache.followBottom : !query.trim());
   const queryRef = useRef(query);
+  const speakerFilterRef = useRef(speakerFilter);
+  const targetLangRef = useRef(targetLang);
+  const itemsRef = useRef<TranscriptItem[]>(items);
+  const offsetsRef = useRef<Float64Array>(new Float64Array(1));
   const suppressFollowCheckRef = useRef(false);
+  const programmaticScrollTopRef = useRef<number | null>(null);
   const suppressRafRef = useRef<number | null>(null);
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
   const lastMeasuredWidthRef = useRef(
@@ -442,9 +501,106 @@ export const VirtualLog = React.memo(function VirtualLog({
   activeMatchPosRef.current = activeMatchPos;
   followBottomRef.current = followBottom;
   queryRef.current = query;
+  speakerFilterRef.current = speakerFilter;
+  targetLangRef.current = targetLang;
+  itemsRef.current = items;
   transcriptCountRef.current = transcriptCount;
 
+  const applyProgrammaticScrollTop = useCallback((el: HTMLDivElement, nextTop: number): number => {
+    const safeTop = Math.max(0, nextTop);
+    suppressFollowCheckRef.current = true;
+    el.scrollTop = safeTop;
+    const appliedTop = el.scrollTop;
+    programmaticScrollTopRef.current = appliedTop;
+    setScrollTop(appliedTop);
+    if (suppressRafRef.current !== null) {
+      window.cancelAnimationFrame(suppressRafRef.current);
+    }
+    suppressRafRef.current = window.requestAnimationFrame(() => {
+      suppressRafRef.current = null;
+      suppressFollowCheckRef.current = false;
+      programmaticScrollTopRef.current = null;
+    });
+    return appliedTop;
+  }, []);
+
+  const captureVisibleScrollAnchor = useCallback((): ScrollAnchor | null => {
+    const vp = viewportRef.current;
+    const curItems = itemsRef.current;
+    if (
+      !vp ||
+      curItems.length === 0 ||
+      !hasLoadedInitialRef.current ||
+      !itemsAreContiguousRef.current ||
+      followBottomRef.current ||
+      queryRef.current.trim() ||
+      speakerFilterRef.current ||
+      pendingRestoreScrollRef.current !== null ||
+      pendingScrollEntryRef.current !== null ||
+      pendingAlignEntryRef.current !== null
+    ) {
+      return null;
+    }
+
+    let anchorPos = -1;
+    let intraOffset = 0;
+    const wrap = sliceWrapRef.current;
+    if (wrap && wrap.children.length > 0 && vp.clientHeight > 0) {
+      const vpRect = vp.getBoundingClientRect();
+      const vpTop = vpRect.top + vp.clientTop;
+      for (let i = 0; i < wrap.children.length; i += 1) {
+        const node = wrap.children[i] as HTMLElement;
+        const rect = node.getBoundingClientRect();
+        if (rect.height > 0 && rect.bottom > vpTop + 1) {
+          const pos = Number(node.dataset.rowPos);
+          if (!Number.isNaN(pos) && pos >= 0 && pos < curItems.length) {
+            anchorPos = pos;
+            intraOffset = vpTop - rect.top;
+            break;
+          }
+        }
+      }
+    }
+
+    if (anchorPos < 0) {
+      const curOffsets = offsetsRef.current;
+      const clampedTop = Math.max(0, vp.scrollTop);
+      anchorPos = findRowAtOffset(curOffsets, clampedTop, curItems.length);
+      const rowTop = anchorPos < curOffsets.length ? curOffsets[anchorPos] : 0;
+      intraOffset = Math.max(0, clampedTop - rowTop);
+    }
+
+    return buildScrollAnchor(curItems, anchorPos, intraOffset, targetLangRef.current);
+  }, []);
+
+  const armPendingScrollAnchor = useCallback(
+    (anchor: ScrollAnchor | null, nextItems: TranscriptItem[]) => {
+      if (!anchor || nextItems.length === 0) {
+        pendingScrollAnchorRef.current = null;
+        return;
+      }
+      const resolved = resolveScrollAnchor(nextItems, anchor, targetLangRef.current);
+      if (resolved.rowPos < 0) {
+        pendingScrollAnchorRef.current = null;
+        return;
+      }
+      pendingScrollAnchorRef.current = {
+        ...anchor,
+        intraOffset: resolved.exactRow ? anchor.intraOffset : 0,
+        targetRowPos: resolved.rowPos,
+        settlePasses: 5,
+        missAttempts: 0,
+      };
+    },
+    []
+  );
+
   useEffect(() => {
+    const savedAnchor =
+      followBottom || query.trim() || speakerFilter || items.length === 0
+        ? null
+        : (pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor() ?? lastSavedAnchorRef.current);
+    lastSavedAnchorRef.current = savedAnchor;
     viewCacheRef.current = {
       items,
       matchItems,
@@ -452,6 +608,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       activeMatchPos,
       followBottom,
       scrollTop,
+      scrollAnchor: savedAnchor,
       viewportWidth,
       rev: transcriptRev,
       deltaSeq: lastAppliedDeltaSeqRef.current,
@@ -459,31 +616,48 @@ export const VirtualLog = React.memo(function VirtualLog({
     };
   }, [
     activeMatchPos,
+    captureVisibleScrollAnchor,
     currentQueryKey,
     followBottom,
     items,
     matchItems,
+    query,
     scrollTop,
     sessionTotal,
+    speakerFilter,
     transcriptRev,
     viewCacheRef,
     viewportWidth,
   ]);
 
-  const scrollToBottomPinned = useCallback((el: HTMLDivElement) => {
-    pendingAlignEntryRef.current = null;
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    suppressFollowCheckRef.current = true;
-    el.scrollTop = maxScroll;
-    setScrollTop(maxScroll);
-    if (suppressRafRef.current !== null) {
-      window.cancelAnimationFrame(suppressRafRef.current);
-    }
-    suppressRafRef.current = window.requestAnimationFrame(() => {
-      suppressRafRef.current = null;
-      suppressFollowCheckRef.current = false;
-    });
-  }, []);
+  // Capture exact live DOM anchor right before unmount (useLayoutEffect cleanup runs before refs are cleared)
+  useLayoutEffect(() => {
+    return () => {
+      if (
+        viewCacheRef.current &&
+        !followBottomRef.current &&
+        !queryRef.current.trim() &&
+        !speakerFilterRef.current
+      ) {
+        const liveAnchor =
+          pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor() ?? lastSavedAnchorRef.current;
+        if (liveAnchor) {
+          viewCacheRef.current.scrollAnchor = liveAnchor;
+        }
+      }
+    };
+  }, [captureVisibleScrollAnchor, viewCacheRef]);
+
+  const scrollToBottomPinned = useCallback(
+    (el: HTMLDivElement) => {
+      pendingAlignEntryRef.current = null;
+      pendingScrollAnchorRef.current = null;
+      lastSavedAnchorRef.current = null;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      applyProgrammaticScrollTop(el, maxScroll);
+    },
+    [applyProgrammaticScrollTop]
+  );
 
   useEffect(() => {
     return () => {
@@ -500,6 +674,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         fetchAbortRef.current = null;
       }
       suppressFollowCheckRef.current = false;
+      programmaticScrollTopRef.current = null;
     };
   }, []);
 
@@ -590,6 +765,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         const qTrim = query.trim();
         const hasSearch = Boolean(qTrim);
         if (hasSearch || speakerFilter) {
+          pendingScrollAnchorRef.current = null;
           const res = await client.fetchTranscript({
             query: qTrim,
             speaker: speakerFilter,
@@ -677,6 +853,12 @@ export const VirtualLog = React.memo(function VirtualLog({
           const offset = Math.max(0, transcriptCountRef.current - 2000);
           const res = await client.fetchTranscript({ offset, limit: 2000, signal: sig });
           if (reqId !== fetchSeqRef.current) return;
+          if (res.items.length === 0) {
+            pendingScrollAnchorRef.current = null;
+          } else {
+            const anchor = pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor();
+            armPendingScrollAnchor(anchor, res.items);
+          }
           setSessionTotal(res.session_total);
           setItems(res.items);
           setMatchItems([]);
@@ -692,7 +874,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         }
       }
     },
-    [client, matchesOnly, query, speakerFilter]
+    [armPendingScrollAnchor, captureVisibleScrollAnchor, client, matchesOnly, query, speakerFilter]
   );
 
   useEffect(() => {
@@ -724,6 +906,7 @@ export const VirtualLog = React.memo(function VirtualLog({
         fetchAbortRef.current.abort();
         fetchAbortRef.current = null;
       }
+      pendingScrollAnchorRef.current = null;
       setSessionTotal(0);
       setItems([]);
       setMatchItems([]);
@@ -741,33 +924,42 @@ export const VirtualLog = React.memo(function VirtualLog({
       return;
     }
 
+    const prev = itemsRef.current;
+    const firstIdx = prev.length > 0 ? prev[0].index : 0;
+    const nextExpectedIdx = prev.length > 0 ? prev[prev.length - 1].index + 1 : 0;
+    const isContiguous =
+      prev.length === 0 || nextExpectedIdx - firstIdx === prev.length;
+    if (
+      !isContiguous ||
+      (prev.length === 0 && lastDelta.tailOffset !== 0) ||
+      (prev.length > 0 &&
+        (lastDelta.tailOffset < firstIdx || lastDelta.tailOffset > nextExpectedIdx))
+    ) {
+      setSessionTotal(lastDelta.count);
+      void fetchWindow();
+      return;
+    }
+
+    const keepCount = Math.max(0, lastDelta.tailOffset - firstIdx);
+    const nextRows: TranscriptItem[] = prev.slice(0, keepCount);
+    for (let i = 0; i < lastDelta.tailLines.length; i += 1) {
+      nextRows.push({
+        index: lastDelta.tailOffset + i,
+        line: lastDelta.tailLines[i],
+        spans: [],
+      });
+    }
+    const trimmedHead = nextRows.length > 2000 ? nextRows.length - 2000 : 0;
+    const finalRows = trimmedHead > 0 ? nextRows.slice(trimmedHead) : nextRows;
+
+    const anchor = pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor();
+    if (anchor !== null && (trimmedHead > 0 || lastDelta.tailOffset <= anchor.oldIndex)) {
+      armPendingScrollAnchor(anchor, finalRows);
+    }
+
     setSessionTotal(lastDelta.count);
-    setItems((prev) => {
-      const firstIdx = prev.length > 0 ? prev[0].index : 0;
-      const nextExpectedIdx = prev.length > 0 ? prev[prev.length - 1].index + 1 : 0;
-      const isContiguous =
-        prev.length === 0 || nextExpectedIdx - firstIdx === prev.length;
-      if (
-        !isContiguous ||
-        (prev.length === 0 && lastDelta.tailOffset !== 0) ||
-        (prev.length > 0 &&
-          (lastDelta.tailOffset < firstIdx || lastDelta.tailOffset > nextExpectedIdx))
-      ) {
-        void fetchWindow();
-        return prev;
-      }
-      const keepCount = Math.max(0, lastDelta.tailOffset - firstIdx);
-      const nextRows: TranscriptItem[] = prev.slice(0, keepCount);
-      for (let i = 0; i < lastDelta.tailLines.length; i += 1) {
-        nextRows.push({
-          index: lastDelta.tailOffset + i,
-          line: lastDelta.tailLines[i],
-          spans: [],
-        });
-      }
-      return nextRows.length > 2000 ? nextRows.slice(nextRows.length - 2000) : nextRows;
-    });
-  }, [fetchWindow, lastDelta, query, speakerFilter]);
+    setItems(finalRows);
+  }, [armPendingScrollAnchor, captureVisibleScrollAnchor, fetchWindow, lastDelta, query, speakerFilter]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -796,6 +988,7 @@ export const VirtualLog = React.memo(function VirtualLog({
   useEffect(() => {
     if (items.length === 0) {
       measuredHeightsRef.current.clear();
+      pendingScrollAnchorRef.current = null;
     }
   }, [items.length]);
 
@@ -807,21 +1000,14 @@ export const VirtualLog = React.memo(function VirtualLog({
     const activeTr = translateEnabled && !query.trim();
     for (let i = 0; i < n; i += 1) {
       const it = items[i];
-      let estH: number;
-      if (activeTr) {
-        const sp = splitTranscriptTranslation(it.line, targetLang);
-        if (translationView === "per_turn" && sp.hasTranslation) {
-          estH =
-            estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx) +
-            estimateRowHeight(sp.translatedBody.length, viewportWidth, fontSizePx);
-        } else if (translationView === "translation_only") {
-          estH = estimateRowHeight(sp.translatedLine.length, viewportWidth, fontSizePx);
-        } else {
-          estH = estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx);
-        }
-      } else {
-        estH = estimateRowHeight(it.line.length, viewportWidth, fontSizePx);
-      }
+      const estH = estimateItemHeight(
+        it,
+        viewportWidth,
+        fontSizePx,
+        activeTr,
+        targetLang,
+        translationView
+      );
       const h = cache.get(rowMeasureKey(it, kwSig, trModeSig)) ?? estH;
       arr[i + 1] = arr[i] + h;
     }
@@ -839,12 +1025,15 @@ export const VirtualLog = React.memo(function VirtualLog({
     viewportWidth,
   ]);
 
+  offsetsRef.current = offsets;
+
   const scrollToEntryIndex = useCallback(
     (entryIndex: number): boolean => {
       const rowPos = items.findIndex((it) => it.index === entryIndex);
       if (rowPos < 0 || !viewportRef.current) return false;
       const el = viewportRef.current;
       const targetTop = Math.max(0, offsets[rowPos] - Math.floor(el.clientHeight / 3));
+      pendingScrollAnchorRef.current = null;
       pendingAlignEntryRef.current = entryIndex;
       el.scrollTop = targetTop;
       setScrollTop(targetTop);
@@ -857,17 +1046,8 @@ export const VirtualLog = React.memo(function VirtualLog({
     if (pendingRestoreScrollRef.current !== null && viewportRef.current && items.length > 0) {
       const targetTop = pendingRestoreScrollRef.current;
       pendingRestoreScrollRef.current = null;
-      const el = viewportRef.current;
-      suppressFollowCheckRef.current = true;
-      el.scrollTop = targetTop;
-      setScrollTop(targetTop);
-      if (suppressRafRef.current !== null) {
-        window.cancelAnimationFrame(suppressRafRef.current);
-      }
-      suppressRafRef.current = window.requestAnimationFrame(() => {
-        suppressRafRef.current = null;
-        suppressFollowCheckRef.current = false;
-      });
+      pendingScrollAnchorRef.current = null;
+      applyProgrammaticScrollTop(viewportRef.current, targetTop);
       return;
     }
     if (pendingScrollEntryRef.current !== null) {
@@ -881,6 +1061,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       scrollToBottomPinned(viewportRef.current);
     }
   }, [
+    applyProgrammaticScrollTop,
     followBottom,
     items.length,
     query,
@@ -933,6 +1114,7 @@ export const VirtualLog = React.memo(function VirtualLog({
   const handleQueryChange = (nextVal: string) => {
     const hadQuery = Boolean(query.trim());
     const hasQuery = Boolean(nextVal.trim());
+    pendingScrollAnchorRef.current = null;
     if (!hadQuery && hasQuery) {
       preSearchFollowRef.current = followBottom;
       followBottomRef.current = false;
@@ -950,10 +1132,23 @@ export const VirtualLog = React.memo(function VirtualLog({
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     setScrollTop(el.scrollTop);
-    if (!suppressFollowCheckRef.current && !query.trim()) {
-      const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - DEFAULT_ROW_HEIGHT * 2;
-      followBottomRef.current = nearBottom;
-      setFollowBottom(nearBottom);
+    const isProgrammatic =
+      suppressFollowCheckRef.current &&
+      programmaticScrollTopRef.current !== null &&
+      Math.abs(el.scrollTop - programmaticScrollTopRef.current) <= 1.5;
+    if (!isProgrammatic) {
+      if (suppressRafRef.current !== null) {
+        window.cancelAnimationFrame(suppressRafRef.current);
+        suppressRafRef.current = null;
+      }
+      suppressFollowCheckRef.current = false;
+      programmaticScrollTopRef.current = null;
+      pendingScrollAnchorRef.current = null;
+      if (!query.trim()) {
+        const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - DEFAULT_ROW_HEIGHT * 2;
+        followBottomRef.current = nearBottom;
+        setFollowBottom(nearBottom);
+      }
     }
   };
 
@@ -1060,10 +1255,13 @@ export const VirtualLog = React.memo(function VirtualLog({
     const vp = viewportRef.current;
     if (!wrap || slice.length === 0) return;
     const cache = measuredHeightsRef.current;
+    const activeTr = translateEnabled && !query.trim();
     let changed = false;
     let deltaAbove = 0;
     const alignTarget = pendingAlignEntryRef.current;
+    const pendingAnchor = pendingScrollAnchorRef.current;
     let alignedNode: HTMLElement | null = null;
+    let anchorNode: HTMLElement | null = null;
 
     const children = wrap.children;
     for (let i = 0; i < children.length; i += 1) {
@@ -1072,6 +1270,9 @@ export const VirtualLog = React.memo(function VirtualLog({
       const rowIdx = Number(node.dataset.rowPos);
       if (alignTarget !== null && node.dataset.entryIndex === String(alignTarget)) {
         alignedNode = node;
+      }
+      if (pendingAnchor !== null && rowIdx === pendingAnchor.targetRowPos) {
+        anchorNode = node;
       }
       if (!key) continue;
       const h = node.getBoundingClientRect().height;
@@ -1082,7 +1283,14 @@ export const VirtualLog = React.memo(function VirtualLog({
           prev !== undefined
             ? prev
             : item
-              ? estimateRowHeight(item.line.length, viewportWidth, fontSizePx)
+              ? estimateItemHeight(
+                  item,
+                  viewportWidth,
+                  fontSizePx,
+                  activeTr,
+                  targetLang,
+                  translationView
+                )
               : h;
         if (prev === undefined || Math.abs(prev - h) > 0.5) {
           cache.set(key, h);
@@ -1108,14 +1316,66 @@ export const VirtualLog = React.memo(function VirtualLog({
       pendingAlignEntryRef.current = null;
     } else if (
       vp &&
+      pendingAnchor !== null &&
+      !followBottomRef.current &&
+      alignTarget === null &&
+      pendingRestoreScrollRef.current === null
+    ) {
+      if (pendingAnchor.targetRowPos < 0 || pendingAnchor.targetRowPos >= items.length) {
+        pendingScrollAnchorRef.current = null;
+      } else if (anchorNode) {
+        const vpRect = vp.getBoundingClientRect();
+        const vpTop = vpRect.top + vp.clientTop;
+        const nodeRect = anchorNode.getBoundingClientRect();
+        const effIntra = Math.max(
+          -vp.clientHeight,
+          Math.min(pendingAnchor.intraOffset, Math.max(0, nodeRect.height - 4))
+        );
+        const desiredTop = Math.max(
+          0,
+          vp.scrollTop + (nodeRect.top - vpTop) + effIntra
+        );
+        const prevScrollTop = vp.scrollTop;
+        let didScroll = false;
+        if (Math.abs(desiredTop - prevScrollTop) > 0.5) {
+          const appliedTop = applyProgrammaticScrollTop(vp, desiredTop);
+          didScroll = Math.abs(appliedTop - prevScrollTop) > 0.5;
+        }
+        if ((changed || didScroll) && pendingAnchor.settlePasses > 1) {
+          pendingAnchor.settlePasses -= 1;
+        } else {
+          pendingScrollAnchorRef.current = null;
+        }
+      } else if (pendingAnchor.missAttempts >= 4) {
+        pendingScrollAnchorRef.current = null;
+      } else {
+        pendingAnchor.missAttempts += 1;
+        const prevVpTop = vp.scrollTop;
+        const maxEstTop = Math.max(0, Math.max(totalHeight, vp.scrollHeight) - vp.clientHeight);
+        const estTop = Math.max(
+          0,
+          Math.min(
+            offsets[pendingAnchor.targetRowPos] + pendingAnchor.intraOffset,
+            maxEstTop
+          )
+        );
+        const appliedTop = applyProgrammaticScrollTop(vp, estTop);
+        if (
+          Math.abs(appliedTop - prevVpTop) < 0.5 &&
+          Math.abs(appliedTop - scrollTop) < 0.5 &&
+          !changed
+        ) {
+          pendingScrollAnchorRef.current = null;
+        }
+      }
+    } else if (
+      vp &&
       !followBottomRef.current &&
       alignTarget === null &&
       pendingRestoreScrollRef.current === null &&
       Math.abs(deltaAbove) > 0.5
     ) {
-      const nextTop = Math.max(0, vp.scrollTop + deltaAbove);
-      vp.scrollTop = nextTop;
-      setScrollTop(nextTop);
+      applyProgrammaticScrollTop(vp, Math.max(0, vp.scrollTop + deltaAbove));
     }
 
     if (changed) {
@@ -1127,7 +1387,21 @@ export const VirtualLog = React.memo(function VirtualLog({
       }
       setMeasureTick((t) => t + 1);
     }
-  }, [firstVis, fontSizePx, slice, viewportWidth]);
+  }, [
+    applyProgrammaticScrollTop,
+    firstVis,
+    fontSizePx,
+    items.length,
+    offsets,
+    query,
+    scrollTop,
+    slice,
+    targetLang,
+    totalHeight,
+    translateEnabled,
+    translationView,
+    viewportWidth,
+  ]);
 
   const historicalSpeakers = useMemo(() => {
     const activeNames = new Set<string>();

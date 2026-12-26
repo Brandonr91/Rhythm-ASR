@@ -91,6 +91,7 @@ class TranscriptRefiner:
         refine_timeout_s: float = 6.0,
         min_word_retention: float = 0.40,
         on_refined: Callable[[int, str], None] | None = None,
+        on_refine_done: Callable[[int, int], None] | None = None,
         on_translated: Callable[..., None] | None = None,
         on_llm_translate_ready: Callable[[int, str, int], None] | None = None,
         llm_translate_fn: Callable[..., str] | None = None,
@@ -111,6 +112,7 @@ class TranscriptRefiner:
         self.refine_timeout_s = max(1.0, min(20.0, float(refine_timeout_s)))
         self.min_word_retention = max(0.0, min(0.85, float(min_word_retention)))
         self.on_refined = on_refined
+        self.on_refine_done = on_refine_done
         self.on_translated = on_translated
         self.on_llm_translate_ready = on_llm_translate_ready
         self.llm_translate_fn = llm_translate_fn
@@ -1335,6 +1337,8 @@ class TranscriptRefiner:
         text: str,
         job_epoch: int,
         cancel_evt: threading.Event,
+        *,
+        force: bool = False,
     ) -> bool:
         clean = (text or "").strip()
         if not clean or self.llm_translate_fn is None or cancel_evt.is_set():
@@ -1354,6 +1358,8 @@ class TranscriptRefiner:
             # Never silently skip when src == tgt: use "auto" so any non-target spoken language
             # (e.g. Spanish/French/Hebrew while source_language defaults to "en") translates cleanly.
             eff_src = "auto" if src == tgt else src
+            if force:
+                self._translated_src_norm.pop(int(entry_index), None)
             if not self._mark_translated_source_locked(int(entry_index), clean):
                 return False
             tr_ce = self._tr_cancel_evt
@@ -1376,12 +1382,12 @@ class TranscriptRefiner:
             except queue.Full:
                 return False
 
-    def submit_text_translation(self, entry_index: int, text: str) -> bool:
+    def submit_text_translation(self, entry_index: int, text: str, *, force: bool = False) -> bool:
         """Queue an asynchronous text-only LLM subtitle translation without touching the ONNX queue."""
         with self._lock:
             ep = self._turn_epoch
             ce = self._tr_cancel_evt
-        return self._enqueue_llm_translation(int(entry_index), text, ep, ce)
+        return self._enqueue_llm_translation(int(entry_index), text, ep, ce, force=force)
 
     def submit_draft_translation(self, entry_index: int, pass1_text: str) -> bool:
         """Speculatively start LLM translation on Pass 1 text when translator queue is idle.
@@ -1628,6 +1634,11 @@ class TranscriptRefiner:
                         polished = ""
                 if polished and self.on_refined:
                     self._emit_refined(entry_idx, polished, job_epoch)
+                elif entry_idx >= 0 and self.on_refine_done is not None:
+                    try:
+                        self.on_refine_done(int(entry_idx), int(job_epoch))
+                    except Exception:
+                        pass
                 tr_source_text = polished or pass1_text
                 if tr_source_text and self.dual_subtitles_enabled and self.on_translated is not None:
                     mode = (self.dual_translator or "auto").strip().lower()
@@ -1744,6 +1755,17 @@ class TranscriptRefiner:
                         pass
             except Exception as exc:
                 logger.warning("2nd-pass refine failed for entry %d: %s", entry_idx, exc)
+                if (
+                    entry_idx >= 0
+                    and self.on_refine_done is not None
+                    and not self._stop_evt.is_set()
+                    and not cancel_evt.is_set()
+                    and job_epoch == self.current_epoch()
+                ):
+                    try:
+                        self.on_refine_done(int(entry_idx), int(job_epoch))
+                    except Exception:
+                        pass
                 if self.on_telemetry is not None:
                     try:
                         self.on_telemetry(

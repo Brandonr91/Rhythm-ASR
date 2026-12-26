@@ -11,10 +11,13 @@ Design contracts:
 from __future__ import annotations
 
 from array import array
+from collections import deque
 from datetime import datetime
+import math
 from pathlib import Path
 import re
 import threading
+import time
 import wave
 
 try:
@@ -26,6 +29,10 @@ REPLAY_SAMPLE_RATE = 16_000
 MIN_REPLAY_SECONDS = 15
 MAX_REPLAY_SECONDS = 120
 DEFAULT_REPLAY_SECONDS = 60
+
+PASS3_SLOT_COUNT = 5
+PASS3_SLOT_SECONDS = 60
+PASS3_MAX_GAP_S = 0.50
 
 _LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s*(?:([^:\n]{1,64}):\s*)?(.*)$")
 
@@ -224,6 +231,287 @@ class AudioRingBuffer:
                 max_n = int(round(req_s * self.sample_rate))
             pcm_bytes, count = self._snapshot_ordered_locked(max_samples=max_n)
             return pcm_bytes, count / float(self.sample_rate)
+
+
+class _AudioSlot:
+    """Single fixed-capacity 60 s int16 mono PCM slot with monotonic time bounds."""
+
+    __slots__ = ("pcm", "filled", "start_mono_t", "end_mono_t")
+
+    def __init__(self, pcm) -> None:
+        self.pcm = pcm
+        self.filled: int = 0
+        self.start_mono_t: float = 0.0
+        self.end_mono_t: float = 0.0
+
+
+class RollingAudioSlotRing:
+    """Bounded 5 x 60 s (300 s, ~9.16 MiB RAM, 0 MB VRAM) int16 rolling audio slot ring (#28).
+
+    Contracts:
+      - Opt-in (`enabled=False` allocates 0 bytes and push() is an O(1) no-op).
+      - Pre-allocates `max_slots` (default 5) x `slot_seconds` (default 60 s) int16 buffers when
+        enabled so steady-state push() and slot #6 rollover perform O(1) buffer reuse with zero
+        heap allocation jitter on the 10 ms capture loop.
+      - Exposes `extract_range(start_t, end_t)` returning float32 [-1.0, 1.0] (or int16) mono 16 kHz
+        audio seamlessly stitched across 60 s slot boundaries for Pass 3B and Pass 3A.
+    """
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        max_slots: int = PASS3_SLOT_COUNT,
+        slot_seconds: int = PASS3_SLOT_SECONDS,
+        sample_rate: int = REPLAY_SAMPLE_RATE,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.sample_rate = max(8000, int(sample_rate))
+        self._max_slots = max(1, int(max_slots))
+        self._slot_seconds = max(1, int(slot_seconds))
+        self._slot_samples = self._slot_seconds * self.sample_rate
+        self._slots: deque[_AudioSlot] = deque()
+        self._pool: list[_AudioSlot] = []
+        self._evicted_slots: int = 0
+        self._enabled: bool = False
+        self.configure(enabled=enabled)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def max_slots(self) -> int:
+        return self._max_slots
+
+    @property
+    def slot_seconds(self) -> int:
+        return self._slot_seconds
+
+    @property
+    def total_capacity_seconds(self) -> int:
+        return self._max_slots * self._slot_seconds
+
+    @property
+    def slot_count(self) -> int:
+        with self._lock:
+            return len(self._slots)
+
+    @property
+    def evicted_slots(self) -> int:
+        with self._lock:
+            return self._evicted_slots
+
+    @property
+    def buffered_samples(self) -> int:
+        with self._lock:
+            return sum(s.filled for s in self._slots)
+
+    @property
+    def buffered_seconds(self) -> float:
+        with self._lock:
+            return sum(s.filled for s in self._slots) / float(self.sample_rate)
+
+    @property
+    def allocated_bytes(self) -> int:
+        with self._lock:
+            total = 0
+            for slot in self._slots:
+                total += int(slot.pcm.nbytes) if (np is not None and isinstance(slot.pcm, np.ndarray)) else (len(slot.pcm) * 2)
+            for slot in self._pool:
+                total += int(slot.pcm.nbytes) if (np is not None and isinstance(slot.pcm, np.ndarray)) else (len(slot.pcm) * 2)
+            return total
+
+    def _alloc_slot_buf(self):
+        if np is not None:
+            return np.zeros(self._slot_samples, dtype=np.int16)
+        return array("h", [0]) * self._slot_samples
+
+    def configure(self, enabled: bool) -> None:
+        want = bool(enabled)
+        with self._lock:
+            if not want:
+                self._enabled = False
+                self._slots.clear()
+                self._pool.clear()
+                self._evicted_slots = 0
+                return
+            have = len(self._slots) + len(self._pool)
+            for _ in range(max(0, self._max_slots - have)):
+                self._pool.append(_AudioSlot(self._alloc_slot_buf()))
+            self._enabled = True
+
+    def clear(self) -> None:
+        with self._lock:
+            while self._slots:
+                slot = self._slots.popleft()
+                slot.filled = 0
+                slot.start_mono_t = 0.0
+                slot.end_mono_t = 0.0
+                self._pool.append(slot)
+            self._evicted_slots = 0
+
+    def time_bounds(self) -> tuple[float, float]:
+        """Return (earliest_mono_t, latest_mono_t) across buffered slots, or (0.0, 0.0) if empty."""
+        with self._lock:
+            if not self._slots:
+                return 0.0, 0.0
+            return float(self._slots[0].start_mono_t), float(self._slots[-1].end_mono_t)
+
+    def slot_summaries(self) -> list[tuple[float, float, int]]:
+        """Return [(start_mono_t, end_mono_t, filled_samples), ...] in chronological order."""
+        with self._lock:
+            return [(s.start_mono_t, s.end_mono_t, s.filled) for s in self._slots]
+
+    def _acquire_slot_locked(self, start_mono_t: float) -> _AudioSlot:
+        if self._pool:
+            slot = self._pool.pop()
+        else:
+            slot = self._slots.popleft()
+            self._evicted_slots += 1
+        slot.filled = 0
+        slot.start_mono_t = float(start_mono_t)
+        slot.end_mono_t = float(start_mono_t)
+        self._slots.append(slot)
+        return slot
+
+    def push(self, pcm_float32, mono_t: float | None = None) -> None:
+        """Append 16 kHz mono float32 [-1.0, 1.0] samples stamped by end monotonic time `mono_t`."""
+        if not self._enabled:
+            return
+        if np is not None and isinstance(pcm_float32, np.ndarray):
+            n_in = int(pcm_float32.size)
+            if n_in <= 0:
+                return
+            flat = pcm_float32.reshape(-1)
+            t_end = time.monotonic() if mono_t is None else float(mono_t)
+            if not math.isfinite(t_end):
+                t_end = time.monotonic()
+            max_loop = self._max_slots * self._slot_samples * 4
+            if n_in > max_loop:
+                flat = flat[-max_loop:]
+                n_in = max_loop
+            if not np.isfinite(flat).all():
+                flat = np.nan_to_num(flat, nan=0.0, posinf=1.0, neginf=-1.0)
+            pcm_i16 = np.rint(np.clip(flat, -1.0, 1.0) * 32767.0).astype(np.int16)
+        else:
+            vals = list(pcm_float32)
+            n_in = len(vals)
+            if n_in <= 0:
+                return
+            t_end = time.monotonic() if mono_t is None else float(mono_t)
+            if not math.isfinite(t_end):
+                t_end = time.monotonic()
+            max_loop = self._max_slots * self._slot_samples * 4
+            if n_in > max_loop:
+                vals = vals[-max_loop:]
+                n_in = max_loop
+            conv_vals: list[int] = []
+            for v in vals:
+                fv = float(v)
+                if math.isnan(fv):
+                    fv = 0.0
+                elif fv > 1.0:
+                    fv = 1.0
+                elif fv < -1.0:
+                    fv = -1.0
+                conv_vals.append(int(round(fv * 32767.0)))
+            pcm_i16 = array("h", conv_vals)
+
+        sr_f = float(self.sample_rate)
+        cur_start = t_end - (n_in / sr_f)
+        slot_cap = self._slot_samples
+        pos = 0
+        with self._lock:
+            if not self._enabled:
+                return
+            while pos < n_in:
+                active = self._slots[-1] if self._slots else None
+                if active is not None and active.filled > 0 and cur_start < (active.start_mono_t - 0.05):
+                    # Non-monotonic backwards clock reset: recycle out-of-order slots to preserve sorted time bounds
+                    while self._slots:
+                        old_s = self._slots.popleft()
+                        old_s.filled = 0
+                        old_s.start_mono_t = 0.0
+                        old_s.end_mono_t = 0.0
+                        self._pool.append(old_s)
+                    active = None
+                if active is None:
+                    active = self._acquire_slot_locked(cur_start)
+                else:
+                    gap = abs(cur_start - active.end_mono_t)
+                    if active.filled >= slot_cap:
+                        # Continuous 60 s slot rollover: anchor to exact previous end_mono_t so WASAPI jitter
+                        # never causes overlapping or gapped samples across slot seams.
+                        next_start = active.end_mono_t if gap <= PASS3_MAX_GAP_S else max(cur_start, active.end_mono_t)
+                        active = self._acquire_slot_locked(next_start)
+                    elif active.filled > 0 and gap > PASS3_MAX_GAP_S:
+                        next_start = max(cur_start, active.end_mono_t)
+                        active = self._acquire_slot_locked(next_start)
+                take = min(n_in - pos, slot_cap - active.filled)
+                active.pcm[active.filled : active.filled + take] = pcm_i16[pos : pos + take]
+                active.filled += take
+                active.end_mono_t = active.start_mono_t + (active.filled / sr_f)
+                pos += take
+                cur_start = active.end_mono_t
+
+    def extract_range(
+        self,
+        start_t: float,
+        end_t: float,
+        *,
+        as_float32: bool = True,
+    ):
+        """Extract contiguous 16 kHz mono audio over [start_t, end_t] across rolling 60 s slots."""
+        if np is not None:
+            empty = np.zeros(0, dtype=np.float32 if as_float32 else np.int16)
+        else:
+            empty = array("f" if as_float32 else "h")
+        if not self._enabled:
+            return empty
+        try:
+            t0 = float(start_t)
+            t1 = float(end_t)
+        except (TypeError, ValueError):
+            return empty
+        if not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
+            return empty
+
+        sr_f = float(self.sample_rate)
+        pieces = []
+        cursor_t = t0
+        with self._lock:
+            if not self._enabled or not self._slots:
+                return empty
+            for slot in self._slots:
+                if slot.filled <= 0 or slot.end_mono_t <= cursor_t or slot.start_mono_t >= t1:
+                    continue
+                ov0 = cursor_t if cursor_t > slot.start_mono_t else slot.start_mono_t
+                ov1 = t1 if t1 < slot.end_mono_t else slot.end_mono_t
+                if ov1 <= ov0:
+                    continue
+                i0 = max(0, min(slot.filled, int(round((ov0 - slot.start_mono_t) * sr_f))))
+                i1 = max(i0, min(slot.filled, int(round((ov1 - slot.start_mono_t) * sr_f))))
+                if i1 > i0:
+                    if np is not None and isinstance(slot.pcm, np.ndarray):
+                        pieces.append(slot.pcm[i0:i1].copy())
+                    else:
+                        pieces.append(slot.pcm[i0:i1])
+                    cursor_t = ov1
+
+        if not pieces:
+            return empty
+        if np is not None:
+            joined = pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+            if as_float32:
+                return joined.astype(np.float32) / 32767.0
+            return joined
+        joined_h = array("h")
+        for p in pieces:
+            joined_h.extend(p)
+        if as_float32:
+            return array("f", (v / 32767.0 for v in joined_h))
+        return joined_h
 
 
 def _pick_unique_clip_stem(clips_dir: Path, now_dt: datetime) -> str:
