@@ -475,7 +475,7 @@ def test_translate_stacked_layout_v2_3() -> None:
     app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
     vlog_src = (REPO_ROOT / "web" / "src" / "components" / "VirtualLog.tsx").read_text(encoding="utf-8")
     set_web_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
-    set_qt_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    set_qt_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
     assert "caption-stack-tr" in app_src and "data-collapsed=" in app_src and "text-size-stepper" in app_src
     assert "liveTrTailItems" in app_src and "splitTranscriptTranslation" in app_src
     assert 'id="caption-target-lang-2"' not in app_src and "translation_view" in app_src

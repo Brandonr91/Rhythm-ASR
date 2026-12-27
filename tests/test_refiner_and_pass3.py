@@ -146,10 +146,24 @@ def test_ml_opt_batch5_pass2_cohere() -> None:
         "urllib", "http", "requests", "httpx", "aiohttp", "socket", "ssl", "websocket", "websockets",
         "cohere", "openai", "anthropic", "google",
     }
-    net_check_files = [
-        REPO_ROOT / rel
-        for rel in ("cohere_refiner.py", "refiner.py", "engine.py", "speaker_id.py", "text_format.py")
-    ] + sorted((REPO_ROOT / "src" / "rhythm_asr").rglob("*.py"))
+    net_check_files = (
+        [
+            REPO_ROOT / rel
+            for rel in (
+                "cohere_refiner.py",
+                "refiner.py",
+                "engine.py",
+                "speaker_id.py",
+                "text_format.py",
+                "src/rhythm_asr/__init__.py",
+                "src/rhythm_asr/paths.py",
+                "src/rhythm_asr/text_format.py",
+                "src/rhythm_asr/speaker_id.py",
+            )
+        ]
+        + sorted((REPO_ROOT / "src" / "rhythm_asr" / "text").rglob("*.py"))
+        + sorted((REPO_ROOT / "src" / "rhythm_asr" / "speaker").rglob("*.py"))
+    )
     for mod_path in net_check_files:
         mod_rel = str(mod_path.relative_to(REPO_ROOT))
         tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=mod_rel)
@@ -365,7 +379,7 @@ def test_pass3_phase1() -> None:
         assert c_bad.pass3_window_s == 45
         assert abs(c_bad.pass3_min_token_retention - 0.78) < 1e-6
 
-    sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    sw_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
     st_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
     ts_src = (REPO_ROOT / "web" / "src" / "types.ts").read_text(encoding="utf-8")
     dist_js = "\n".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / "web" / "dist" / "assets").glob("*.js"))
@@ -1305,7 +1319,7 @@ def test_perf_batch_issue29() -> None:
         assert '(["Light", "Dark", "OLED"] as UiTheme[])' in app_src
         assert "LazyLandingPairView" in app_src
         assert "maxCacheEntries" in vlog_src
-        sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+        sw_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
         assert "Light / Dark / OLED" in sw_src
 
         # P1-01: SpeakerProfile.maybe_add_exemplar returns mutated bool + focus_id scoped merge

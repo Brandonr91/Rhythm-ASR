@@ -237,7 +237,7 @@ def test_core_regressions_and_overlay_guards() -> None:
     assert overlay_src.count("self.tray.showMessage(") == 1, "All OverlayApp tray notifications must go through _notify_tray()"
     assert "_PORTAUDIO_LOCK" in top_names, "overlay_app.py must serialize PortAudio init/open/close/terminate under _PORTAUDIO_LOCK"
     assert "with pyaudio.PyAudio(" not in overlay_src, "Bare 'with pyaudio.PyAudio()' runs terminate() outside _PORTAUDIO_LOCK"
-    settings_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    settings_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
     assert 'pk.title.replace("&", "&&")' in settings_src, "Vocab pack pill titles must escape '&' as '&&'"
 
 

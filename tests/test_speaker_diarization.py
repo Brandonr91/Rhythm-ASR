@@ -689,7 +689,7 @@ def test_speaker_confidence_automerge_v2() -> None:
         r_loop_en.unload()
 
     # Cross-surface UI parity guard: Native Qt, Web SettingsTab, SpeakersTab, and WebSetup expose redimnet2_plus
-    sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+    sw_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
     st_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
     spk_src = (REPO_ROOT / "web" / "src" / "components" / "SpeakersTab.tsx").read_text(encoding="utf-8")
     sm_src = (REPO_ROOT / "web" / "src" / "lib" / "speakerModels.ts").read_text(encoding="utf-8")

@@ -822,14 +822,14 @@ def test_web_bridge_v2_wave0() -> None:
                 for alias in node.names
             }
             assert "datetime" in ov_imports, "overlay_app.py missing `from datetime import datetime`"
-            sw_tree = _ast.parse((REPO_ROOT / "settings_window.py").read_text(encoding="utf-8"))
+            sw_tree = _ast.parse((REPO_ROOT / "src" / "rhythm_asr" / "ui" / "dialogs.py").read_text(encoding="utf-8"))
             sw_imports = {
                 alias.asname or alias.name
                 for node in _ast.walk(sw_tree)
                 if isinstance(node, _ast.ImportFrom) and node.module == "PySide6.QtWidgets"
                 for alias in node.names
             }
-            assert "QApplication" in sw_imports, "settings_window.py missing QApplication import"
+            assert "QApplication" in sw_imports, "rhythm_asr/ui/dialogs.py missing QApplication import"
 
             # PR-3 Pass 2 word-drop guard in TranscriptLogger
             tl_guard = _tf.TranscriptLogger(td_path)
