@@ -146,8 +146,13 @@ def test_ml_opt_batch5_pass2_cohere() -> None:
         "urllib", "http", "requests", "httpx", "aiohttp", "socket", "ssl", "websocket", "websockets",
         "cohere", "openai", "anthropic", "google",
     }
-    for mod_rel in ("cohere_refiner.py", "refiner.py", "engine.py", "speaker_id.py", "text_format.py"):
-        tree = ast.parse((REPO_ROOT / mod_rel).read_text(encoding="utf-8"), filename=mod_rel)
+    net_check_files = [
+        REPO_ROOT / rel
+        for rel in ("cohere_refiner.py", "refiner.py", "engine.py", "speaker_id.py", "text_format.py")
+    ] + sorted((REPO_ROOT / "src" / "rhythm_asr").rglob("*.py"))
+    for mod_path in net_check_files:
+        mod_rel = str(mod_path.relative_to(REPO_ROOT))
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=mod_rel)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:

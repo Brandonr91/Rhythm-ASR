@@ -25,6 +25,7 @@ def test_stage_1_spine_manifest() -> None:
 def test_stage_2_syntax_ps51_hygiene() -> None:
     py_files = sorted(
         list(REPO_ROOT.glob("*.py"))
+        + list((REPO_ROOT / "src").rglob("*.py"))
         + list((REPO_ROOT / "scripts").glob("*.py"))
         + list((REPO_ROOT / "tests").rglob("*.py"))
     )
@@ -41,7 +42,7 @@ def test_stage_2_syntax_ps51_hygiene() -> None:
     # Check Markdown, JSON, JSONL, YAML, PS1, BAT, TXT governance/config files
     extra_globs = [
         "AGENTS.md", "AGENT_INSTALL.md", "README.md", "OPTIMIZATION_LOG.md", "LICENSE",
-        ".gitignore", ".gitattributes", "config.example.json", "requirements.txt", "requirements-cpu.txt", "requirements-dev.txt",
+        ".gitignore", ".gitattributes", "config.example.json", "pyproject.toml", "requirements.txt", "requirements-cpu.txt", "requirements-dev.txt",
         "setup.ps1", "launch.bat",
         "docs/spine/*.md", "docs/spine/*.json", "docs/schemas/*.json",
         "docs/*.jsonl", ".github/*.md", ".github/ISSUE_TEMPLATE/*.yml", ".github/workflows/*.yml",
@@ -83,6 +84,9 @@ def test_stage_2_syntax_ps51_hygiene() -> None:
             "web/public/install.ps1",
         )
     ]
+    for src_py in sorted((REPO_ROOT / "src").rglob("*.py")):
+        if src_py.is_file():
+            scrub_paths.append(src_py)
     for web_glob in ("web/src/**/*.ts", "web/src/**/*.tsx", "web/src/**/*.css", "web/dist/**/*"):
         for wp in sorted(REPO_ROOT.glob(web_glob)):
             if wp.is_file():
