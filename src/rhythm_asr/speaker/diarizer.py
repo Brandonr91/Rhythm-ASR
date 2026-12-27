@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from cuda_env import configure_cuda_dlls, cuda_ort_providers, make_cuda_shrink_run_options
+from rhythm_asr.cuda_env import configure_cuda_dlls, cuda_ort_providers, make_cuda_shrink_run_options
 from rhythm_asr.speaker.audio_features import CAMPPLUS_MODEL, COHORTS_DIR, DEFAULT_SEG_MODEL, DEFAULT_VAD_MODEL, REDIMNET2_B6_MODEL, REDIMNET2_B6_WIN, REDIMNET2_PLUS_MODEL, RESNET293_MODEL, SAMPLE_RATE, VOICEPRINTS_FILE, canonical_speaker_model_version, kaldi_fbank_80, preprocess_speaker_waveform
 from rhythm_asr.speaker.segmenter import PyannoteSegmenter
 from rhythm_asr.speaker.vad import SileroStreamVad

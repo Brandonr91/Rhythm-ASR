@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from gui_config import OverlayConfig
+from rhythm_asr.gui_config import OverlayConfig
 from rhythm_asr.paths import VOCAB_PACKS_DIR
 from rhythm_asr.text.diff_guard import (
     _ALNUM_ONLY_RE,

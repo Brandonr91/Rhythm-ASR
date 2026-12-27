@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui_theme import build_stylesheet
+from rhythm_asr.ui_theme import build_stylesheet
 
 
 class SaveTranscriptDialog(QDialog):

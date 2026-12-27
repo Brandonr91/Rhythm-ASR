@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from gui_config import OverlayConfig
+from rhythm_asr.gui_config import OverlayConfig
 from rhythm_asr.text.diff_guard import (
     _SENTENCE_END,
     dedupe_boundary_overlap,

@@ -26,13 +26,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_config import save_config
-from ios_widgets import (
+from rhythm_asr.gui_config import save_config
+from rhythm_asr.ios_widgets import (
     IOSCard,
     IOSPillToggle,
     make_section_header,
 )
-from transcript_analyzer import (
+from rhythm_asr.transcript_analyzer import (
     ANALYSIS_MODULES,
     AnalysisOptions,
     TranscriptTurn,
@@ -49,10 +49,10 @@ from transcript_analyzer import (
     save_summary_markdown,
     validate_analysis_options,
 )
-from ui_theme import build_stylesheet
+from rhythm_asr.ui_theme import build_stylesheet
 
 if TYPE_CHECKING:
-    from overlay_app import OverlayApp
+    from rhythm_asr.overlay_app import OverlayApp
 
 
 class _AnalyzerSignals(QObject):

@@ -34,9 +34,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QWidget
 
-from gui_config import OverlayConfig
-from speaker_id import speaker_color
-from text_format import DisplayLine
+from rhythm_asr.gui_config import OverlayConfig
+from rhythm_asr.speaker_id import speaker_color
+from rhythm_asr.text_format import DisplayLine
 
 
 def _make_font(cfg: OverlayConfig, scale: float = 1.0) -> QFont:

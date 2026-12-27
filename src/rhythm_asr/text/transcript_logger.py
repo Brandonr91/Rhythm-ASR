@@ -10,7 +10,7 @@ import re
 import threading
 import time
 
-from gui_config import OverlayConfig
+from rhythm_asr.gui_config import OverlayConfig
 from rhythm_asr.text.diff_guard import (
     _CLAUSE_END,
     _SENTENCE_END,

@@ -13,11 +13,11 @@ import numpy as np
 import soxr
 from PySide6.QtCore import QObject, Signal
 
-from engine import SAMPLE_RATE, ParakeetUnifiedEngine
-from gui_config import OverlayConfig
-from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
-from replay_clip import AudioRingBuffer, RollingAudioSlotRing
-from speaker_id import SpeakerDiarizer
+from rhythm_asr.engine import SAMPLE_RATE, ParakeetUnifiedEngine
+from rhythm_asr.gui_config import OverlayConfig
+from rhythm_asr.idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
+from rhythm_asr.replay_clip import AudioRingBuffer, RollingAudioSlotRing
+from rhythm_asr.speaker_id import SpeakerDiarizer
 from rhythm_asr.app.constants import MODEL_DIR, logger
 
 
@@ -511,7 +511,7 @@ class CaptureWorker(QObject):
 
     def _run(self, session_gen: int = 0) -> None:
         import pyaudiowpatch as pyaudio
-        from cuda_env import configure_cuda_dlls
+        from rhythm_asr.cuda_env import configure_cuda_dlls
 
         try:
             configure_cuda_dlls()

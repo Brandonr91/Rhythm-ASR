@@ -46,27 +46,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import SAMPLE_RATE
-from gui_config import (
+from rhythm_asr.engine import SAMPLE_RATE
+from rhythm_asr.gui_config import (
     OverlayConfig,
     load_config,
     save_config,
 )
-from pass3_refiner import Pass3ApplyResult, Pass3JobResult, Pass3Refiner, copyedit_pass3_block_llm
-from pass3a_acoustic import Pass3AAcousticRedecoder, Pass3AJobResult, effective_pass3a_min_retention
-from pass3b_speaker import Pass3BSpeakerReclusterer, Pass3BSweepResult
-from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
-from replay_clip import save_replay_clip_files
-from settings_window import (
+from rhythm_asr.pass3_refiner import Pass3ApplyResult, Pass3JobResult, Pass3Refiner, copyedit_pass3_block_llm
+from rhythm_asr.pass3a_acoustic import Pass3AAcousticRedecoder, Pass3AJobResult, effective_pass3a_min_retention
+from rhythm_asr.pass3b_speaker import Pass3BSpeakerReclusterer, Pass3BSweepResult
+from rhythm_asr.refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
+from rhythm_asr.replay_clip import save_replay_clip_files
+from rhythm_asr.settings_window import (
     CatchMeUpDialog,
     PairApprovalDialog,
     SaveTranscriptDialog,
     SettingsWindow,
     TranscriptAnalyzerDialog,
 )
-from speaker_id import SpeakerDiarizer, speaker_color
-from telemetry import TelemetryLogger
-from text_format import (
+from rhythm_asr.speaker_id import SpeakerDiarizer, speaker_color
+from rhythm_asr.telemetry import TelemetryLogger
+from rhythm_asr.text_format import (
     CaptionBuffer,
     DisplayLine,
     KeywordAlertTracker,
@@ -77,7 +77,7 @@ from text_format import (
     extract_log_speaker,
     format_polished_words,
 )
-from transcript_analyzer import (
+from rhythm_asr.transcript_analyzer import (
     DEFAULT_OLLAMA_URL,
     AnalysisOptions,
     ensure_local_ollama_running,
@@ -85,8 +85,8 @@ from transcript_analyzer import (
     translate_utterance_llm,
     validate_catch_me_up_lines,
 )
-from ui_theme import UI_THEMES, build_stylesheet
-from web_bridge import DEFAULT_HOSTED_ORIGINS, LocalWebBridge
+from rhythm_asr.ui_theme import UI_THEMES, build_stylesheet
+from rhythm_asr.web_bridge import DEFAULT_HOSTED_ORIGINS, LocalWebBridge
 from rhythm_asr.app.bridge_adapter import QtBridgeAdapter, _qt_argb_to_css_hex
 from rhythm_asr.app.capture import (
     CaptureWorker,

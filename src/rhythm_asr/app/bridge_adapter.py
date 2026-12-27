@@ -16,7 +16,7 @@ from PySide6.QtCore import (
     Signal,
 )
 
-from gui_config import (
+from rhythm_asr.gui_config import (
     OverlayConfig,
     apply_look_preset,
     apply_model_preset,

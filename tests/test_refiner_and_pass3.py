@@ -157,6 +157,9 @@ def test_ml_opt_batch5_pass2_cohere() -> None:
                 "text_format.py",
                 "src/rhythm_asr/__init__.py",
                 "src/rhythm_asr/paths.py",
+                "src/rhythm_asr/cohere_refiner.py",
+                "src/rhythm_asr/refiner.py",
+                "src/rhythm_asr/engine.py",
                 "src/rhythm_asr/text_format.py",
                 "src/rhythm_asr/speaker_id.py",
             )
@@ -1664,7 +1667,7 @@ def test_perf_batch_issue29() -> None:
         ro_chk = _cuda_env_mod.make_cuda_shrink_run_options(fake_ort)
         assert ro_chk is not None and ro_chk.entries.get("memory.enable_memory_arena_shrinkage") == "gpu:0"
         assert _cuda_env_mod.make_cuda_shrink_run_options(object()) is None
-        eng_src = (REPO_ROOT / "engine.py").read_text(encoding="utf-8")
+        eng_src = (REPO_ROOT / "src" / "rhythm_asr" / "engine.py").read_text(encoding="utf-8")
         sp_src = (REPO_ROOT / "src" / "rhythm_asr" / "speaker" / "diarizer.py").read_text(encoding="utf-8")
         assert "make_cuda_shrink_run_options" in eng_src and "make_cuda_shrink_run_options" in sp_src
 

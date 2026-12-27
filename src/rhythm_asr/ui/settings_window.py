@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_config import (
+from rhythm_asr.gui_config import (
     LOOK_PRESETS,
     MODEL_PRESETS,
     SOURCE_LANGUAGES,
@@ -53,7 +53,7 @@ from gui_config import (
     apply_model_preset,
     save_config,
 )
-from ios_widgets import (
+from rhythm_asr.ios_widgets import (
     IOSCard,
     IOSColorChip,
     IOSDisclosureSection,
@@ -66,8 +66,8 @@ from ios_widgets import (
     make_section_header,
     make_vector_icon,
 )
-from speaker_id import SpeakerDiarizer, speaker_color
-from text_format import (
+from rhythm_asr.speaker_id import SpeakerDiarizer, speaker_color
+from rhythm_asr.text_format import (
     VOCAB_PACKS_DIR,
     VocabPackInfo,
     extract_log_speaker,
@@ -80,11 +80,11 @@ from text_format import (
     search_transcript_entries,
     validate_vocab_pack_text,
 )
-from ui_theme import UI_THEMES, get_palette
+from rhythm_asr.ui_theme import UI_THEMES, get_palette
 
 if TYPE_CHECKING:
-    from gui_config import OverlayConfig
-    from overlay_app import OverlayApp
+    from rhythm_asr.gui_config import OverlayConfig
+    from rhythm_asr.overlay_app import OverlayApp
 
 
 _DOT_COLORS = {
