@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-UI_THEMES = ("Dark", "OLED", "Light")
+UI_THEMES = ("Light", "Dark", "OLED")
 
 
 _PALETTES: dict[str, dict[str, str]] = {

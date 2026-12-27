@@ -1,4 +1,4 @@
-export type UiTheme = "Dark" | "OLED" | "Light";
+export type UiTheme = "Light" | "Dark" | "OLED";
 export type UiMode = "native_gui" | "local_web" | "hosted_pwa";
 export type TranslationView = "per_turn" | "translation_only" | "split_docs" | "original";
 export type EngineState = "live" | "loading" | "off" | "error";

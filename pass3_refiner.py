@@ -503,6 +503,7 @@ class Pass3Refiner:
         get_config: Callable[[], OverlayConfig],
         get_vocab_rules: Callable[[OverlayConfig], CustomVocabRules] | None = None,
         is_refiner_active: Callable[[], bool] | None = None,
+        is_live_llm_busy: Callable[[], bool] | None = None,
         llm_edit_fn: Callable[..., str] | None = None,
         on_block_ready: Callable[[Pass3JobResult], None] | None = None,
         on_telemetry: Callable[[str, dict[str, Any]], None] | None = None,
@@ -517,6 +518,7 @@ class Pass3Refiner:
         self._get_config = get_config
         self._get_vocab_rules = get_vocab_rules
         self._is_refiner_active = is_refiner_active
+        self._is_live_llm_busy = is_live_llm_busy
         self.llm_edit_fn = llm_edit_fn
         self.on_block_ready = on_block_ready
         self.on_telemetry = on_telemetry
@@ -537,6 +539,7 @@ class Pass3Refiner:
         self._dispatched_epoch: int = 0
         self._dispatched_indices: set[int] = set()
         self._error_backoff_until: float = 0.0
+        self._deferred_live_llm: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -730,6 +733,19 @@ class Pass3Refiner:
             vocab_terms = rules.extract_canonical_terms(search_corpus, max_terms=16)
 
         model_name = str(getattr(cfg, "summary_model", "qwen3.5:9b") or "qwen3.5:9b")
+        provider_name = str(getattr(cfg, "summary_provider", "ollama") or "ollama").strip().lower()
+        # Cooperatively yield local Ollama/LM Studio queue to latency-sensitive Live Translation
+        if (
+            self._is_live_llm_busy is not None
+            and provider_name in ("ollama", "lmstudio")
+        ):
+            try:
+                if bool(self._is_live_llm_busy()):
+                    self._deferred_live_llm = True
+                    return None
+            except Exception:
+                pass
+        self._deferred_live_llm = False
         edit_fn = self.llm_edit_fn
         t0 = time.perf_counter()
         try:
@@ -952,5 +968,7 @@ class Pass3Refiner:
                     continue
             except Exception as exc:
                 logger.warning("Pass 3C worker iteration failed: %s", exc)
-            wake_evt.wait(timeout=self._poll_interval_s)
+            wait_s = 0.5 if self._deferred_live_llm else self._poll_interval_s
+            self._deferred_live_llm = False
+            wake_evt.wait(timeout=wait_s)
             wake_evt.clear()

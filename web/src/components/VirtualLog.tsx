@@ -1657,6 +1657,20 @@ export const VirtualLog = React.memo(function VirtualLog({
       }
     }
 
+    // Prune dead keys only (never evict live rows) when edits/remaps orphan stale hashes
+    const maxCacheEntries = Math.max(4096, items.length * 2);
+    if (cache.size > maxCacheEntries) {
+      const liveKeys = new Set<string>();
+      for (let i = 0; i < items.length; i += 1) {
+        liveKeys.add(rowMeasureKey(items[i], kwSig, trModeSig));
+      }
+      for (const staleKey of cache.keys()) {
+        if (!liveKeys.has(staleKey)) {
+          cache.delete(staleKey);
+        }
+      }
+    }
+
     if (vp && alignedNode) {
       const vpRect = vp.getBoundingClientRect();
       const nodeRect = alignedNode.getBoundingClientRect();

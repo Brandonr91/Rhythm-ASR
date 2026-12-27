@@ -1498,7 +1498,7 @@ class SettingsWindow(QWidget):
         self.btn_theme = QPushButton("Dark")
         self.btn_theme.setObjectName("themePillBtn")
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_theme.setToolTip("Switch UI theme (Dark / OLED / Light)")
+        self.btn_theme.setToolTip("Switch UI theme (Light / Dark / OLED)")
         self.btn_theme.clicked.connect(self._open_theme_menu)
 
         self.btn_quit = QPushButton("Quit")

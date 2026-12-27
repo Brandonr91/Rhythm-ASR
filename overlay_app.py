@@ -545,8 +545,9 @@ class CaptureWorker(QObject):
         pcm_16k: np.ndarray,
         margin_s: float = 0.15,
         rms_thresh: float = 0.004,
+        expected_words: int = 0,
     ) -> np.ndarray:
-        """Trim excess leading/trailing dead air while preserving a safety margin around speech."""
+        """Trim excess leading/trailing dead air while preserving quiet speech and safety margins."""
         wav = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         frame = 320  # 20 ms at 16 kHz
         min_keep = SAMPLE_RATE  # match TranscriptRefiner.submit() >= 1.0 s floor
@@ -557,13 +558,19 @@ class CaptureWorker(QObject):
             return wav
         framed = wav[: n_frames * frame].reshape(n_frames, frame)
         rms = np.sqrt(np.mean(framed * framed, axis=1))
-        active = np.flatnonzero(rms >= rms_thresh)
+        # Adaptive floor protects quiet speakers (-43 to -60 dBFS) from over-trimming
+        # while staying identical to rms_thresh on normal/loud audio.
+        peak_rms = float(np.percentile(rms, 95))
+        eff_thresh = min(float(rms_thresh), max(0.0006, 0.18 * peak_rms))
+        active = np.flatnonzero(rms >= eff_thresh)
         if active.size == 0:
             return wav
         margin = int(round(margin_s * SAMPLE_RATE))
         start = max(0, int(active[0]) * frame - margin)
         end = min(wav.size, (int(active[-1]) + 1) * frame + margin)
         if (end - start) < min_keep:
+            return wav
+        if expected_words >= 6 and (end - start) < int(wav.size * 0.50):
             return wav
         return wav[start:end]
 
@@ -1797,7 +1804,12 @@ class QtBridgeAdapter(QObject):
         return self._call_on_qt(_do)
 
     def get_transcript_entries(self) -> list[str]:
-        return self._call_on_qt(lambda: self.ctrl.transcript.entries)
+        # TranscriptLogger.entries is protected by _records_lock; avoid blocking the Qt GUI thread.
+        return self.ctrl.transcript.entries
+
+    def get_transcript_entries_slice(self, offset: int, limit: int) -> tuple[list[str], int]:
+        # Lock-scoped pagination slice avoids full-list copies and Qt event-loop round-trips.
+        return self.ctrl.transcript.get_entries_slice(offset, limit)
 
     def get_recent_transcript_entries(self, seconds: float) -> list[str]:
         sec = max(1.0, float(seconds))
@@ -2135,6 +2147,7 @@ class OverlayApp(QObject):
             get_config=lambda: self.bridge_adapter.get_config(),
             get_vocab_rules=lambda cfg_snap: self.transcript._get_vocab(cfg_snap),
             is_refiner_active=lambda: bool(self.cfg.refiner_enabled and self.refiner.is_available()),
+            is_live_llm_busy=self.refiner.is_translation_inflight,
             llm_edit_fn=self._copyedit_pass3_via_llm,
             on_block_ready=lambda res: self.pass3_block_ready.emit(res),
             enabled=bool(self.cfg.pass3_refiner_enabled),
@@ -3716,7 +3729,10 @@ class OverlayApp(QObject):
             p1_t = self._get_turn_pass1_text(f_idx)
             if sub_audio.size >= SAMPLE_RATE:
                 if need_ref:
-                    ref_sub = CaptureWorker.trim_refiner_silence(sub_audio)
+                    ref_sub = CaptureWorker.trim_refiner_silence(
+                        sub_audio,
+                        expected_words=len(p1_t.split()),
+                    )
                     submitted = self.refiner.submit(
                         f_idx,
                         ref_sub,
@@ -3766,7 +3782,10 @@ class OverlayApp(QObject):
         audio = self.worker.take_utterance_audio(keep_tail_s=keep_tail_s, trim_tail_s=trim_s)
         if audio.size >= SAMPLE_RATE:
             if need_ref:
-                ref_audio = CaptureWorker.trim_refiner_silence(audio)
+                ref_audio = CaptureWorker.trim_refiner_silence(
+                    audio,
+                    expected_words=len(p1_text.split()),
+                )
                 submitted = self.refiner.submit(
                     entry_idx,
                     ref_audio,

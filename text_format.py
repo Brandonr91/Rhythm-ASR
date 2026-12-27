@@ -1877,6 +1877,8 @@ class TranscriptLogger:
         # O(1) incremental + 64-record block-checkpointed grouped-paragraph cache
         self._records_lock = threading.RLock()
         self._grouped_cache: list[str] | None = None
+        self._grouped_orig_cache: list[str] | None = None
+        self._grouped_tr_cache: list[str] | None = None
         self._grouped_cache_len: int = -1
         self._g_tail_state: tuple[
             int,
@@ -2165,15 +2167,48 @@ class TranscriptLogger:
         emit()
         return out
 
+    @classmethod
+    def _format_dual_doc_lines(
+        cls,
+        g_stamp: str,
+        g_speaker: str,
+        g_entries: list[tuple[str, str, str, str, str, int, int]],
+        g_start_idx: int,
+    ) -> tuple[str, str]:
+        orig_body = " ".join(ent[0] for ent in g_entries if ent[0])
+        spans = cls._collect_group_translations(g_entries, g_start_idx)
+        has_any_tr = any(tr for _p, tr, _lg in spans)
+        tr_parts: list[str] = []
+        for plain_span, tr, _lg in spans:
+            piece = (tr or "").strip() if has_any_tr else ((tr or "").strip() or plain_span)
+            if piece:
+                tr_parts.append(piece)
+        tr_body = " ".join(tr_parts).strip()
+        if not orig_body and not tr_body:
+            return "", ""
+        prefix = f"{g_speaker}: " if g_speaker else ""
+        return (
+            f"[{g_stamp}] {prefix}{orig_body}".rstrip(),
+            f"[{g_stamp}] {prefix}{tr_body}".rstrip(),
+        )
+
     def _invalidate_grouped_cache(self) -> None:
         self._grouped_cache = None
+        self._grouped_orig_cache = None
+        self._grouped_tr_cache = None
         self._grouped_cache_len = -1
         self._g_tail_state = None
         self._group_checkpoints.clear()
 
     def _invalidate_grouped_from(self, record_index: int = 0) -> None:
         """Rewind _grouped_cache only to the latest 64-record checkpoint <= record_index (O(1) multi-hour updates)."""
-        if record_index <= 0 or self._grouped_cache is None or not self._group_checkpoints:
+        if (
+            record_index <= 0
+            or self._grouped_cache is None
+            or self._grouped_orig_cache is None
+            or self._grouped_tr_cache is None
+            or not self._group_checkpoints
+        ):
             self._invalidate_grouped_cache()
             return
         cps = self._group_checkpoints
@@ -2193,6 +2228,8 @@ class TranscriptLogger:
         cp_rec_idx, cp_completed_len, cp_tail = chosen_cp
         del cps[keep_n:]
         del self._grouped_cache[cp_completed_len:]
+        del self._grouped_orig_cache[cp_completed_len:]
+        del self._grouped_tr_cache[cp_completed_len:]
         if cp_tail is not None:
             g_start_idx, g_stamp, g_speaker, g_entries_tup, g_words, g_last_t, g_last_plain = cp_tail
             g_entries = list(g_entries_tup)
@@ -2200,6 +2237,9 @@ class TranscriptLogger:
             self._grouped_cache.append(
                 f"[{g_stamp}] {prefix}{self._format_group_entries(g_entries, g_start_idx)}"
             )
+            orig_ln, tr_ln = self._format_dual_doc_lines(g_stamp, g_speaker, g_entries, g_start_idx)
+            self._grouped_orig_cache.append(orig_ln)
+            self._grouped_tr_cache.append(tr_ln)
             self._g_tail_state = (
                 g_start_idx,
                 g_stamp,
@@ -2294,6 +2334,8 @@ class TranscriptLogger:
 
     def _step_grouped_record(self, r: TranscriptEntry, rec_count_after: int) -> None:
         assert self._grouped_cache is not None
+        assert self._grouped_orig_cache is not None
+        assert self._grouped_tr_cache is not None
         if self._is_empty_record(r):
             self._grouped_cache_len = rec_count_after
             self._maybe_save_group_checkpoint(rec_count_after)
@@ -2314,6 +2356,9 @@ class TranscriptLogger:
                 self._grouped_cache[-1] = (
                     f"[{g_stamp}] {prefix}{self._format_group_entries(g_entries, g_start_idx)}"
                 )
+                orig_ln, tr_ln = self._format_dual_doc_lines(g_stamp, g_speaker, g_entries, g_start_idx)
+                self._grouped_orig_cache[-1] = orig_ln
+                self._grouped_tr_cache[-1] = tr_ln
                 self._g_tail_state = (
                     g_start_idx,
                     g_stamp,
@@ -2339,6 +2384,9 @@ class TranscriptLogger:
         self._grouped_cache.append(
             f"[{r.stamp}] {prefix}{self._format_group_entries([entry_tup], rec_idx)}"
         )
+        orig_ln, tr_ln = self._format_dual_doc_lines(r.stamp, r.speaker, [entry_tup], rec_idx)
+        self._grouped_orig_cache.append(orig_ln)
+        self._grouped_tr_cache.append(tr_ln)
         self._g_tail_state = (
             rec_idx,
             r.stamp,
@@ -2353,10 +2401,23 @@ class TranscriptLogger:
 
     def _get_grouped(self) -> list[str]:
         n = len(self._records)
-        if self._grouped_cache is not None and self._grouped_cache_len == n:
+        if (
+            self._grouped_cache is not None
+            and self._grouped_orig_cache is not None
+            and self._grouped_tr_cache is not None
+            and self._grouped_cache_len == n
+        ):
             return self._grouped_cache
-        if self._grouped_cache is None or self._grouped_cache_len < 0 or self._grouped_cache_len > n:
+        if (
+            self._grouped_cache is None
+            or self._grouped_orig_cache is None
+            or self._grouped_tr_cache is None
+            or self._grouped_cache_len < 0
+            or self._grouped_cache_len > n
+        ):
             self._grouped_cache = []
+            self._grouped_orig_cache = []
+            self._grouped_tr_cache = []
             self._grouped_cache_len = 0
             self._g_tail_state = None
             self._group_checkpoints.clear()
@@ -2365,14 +2426,27 @@ class TranscriptLogger:
             self._step_grouped_record(self._records[idx], idx + 1)
         return self._grouped_cache
 
+    def _get_grouped_dual_docs(self) -> tuple[list[str], list[str]]:
+        self._get_grouped()
+        assert self._grouped_orig_cache is not None
+        assert self._grouped_tr_cache is not None
+        return self._grouped_orig_cache, self._grouped_tr_cache
+
     def _append_grouped_cache(self, r: TranscriptEntry) -> None:
         """Maintain _grouped_cache in O(1) when a single record is appended via _flush_current."""
         if self._grouped_cache is None and len(self._records) == 1:
             self._grouped_cache = []
+            self._grouped_orig_cache = []
+            self._grouped_tr_cache = []
             self._grouped_cache_len = 0
             self._g_tail_state = None
             self._group_checkpoints.clear()
-        elif self._grouped_cache is None or self._grouped_cache_len != len(self._records) - 1:
+        elif (
+            self._grouped_cache is None
+            or self._grouped_orig_cache is None
+            or self._grouped_tr_cache is None
+            or self._grouped_cache_len != len(self._records) - 1
+        ):
             self._invalidate_grouped_cache()
             return
         self._step_grouped_record(r, len(self._records))
@@ -2404,6 +2478,17 @@ class TranscriptLogger:
     def entries(self) -> list[str]:
         with self._records_lock:
             return list(self._get_grouped())
+
+    def get_entries_slice(self, offset: int, limit: int) -> tuple[list[str], int]:
+        """Return (grouped[offset:offset+limit], total_grouped_count) under _records_lock without copying full session."""
+        off = max(0, int(offset))
+        lim = max(1, int(limit))
+        with self._records_lock:
+            grouped = self._get_grouped()
+            total = len(grouped)
+            if off >= total:
+                return [], total
+            return list(grouped[off : off + lim]), total
 
     def tail_entries(self, n: int) -> list[str]:
         k = max(0, int(n))
@@ -2767,8 +2852,11 @@ class TranscriptLogger:
         tr_payload: str | None = None
         if dual_lang:
             with self._records_lock:
-                snap = self._snapshot_records_for_grouping_locked()
-            orig_lines, tr_lines = self._group_records_dual_docs(snap)
+                orig_cached, tr_cached = self._get_grouped_dual_docs()
+                orig_copy = list(orig_cached)
+                tr_copy = list(tr_cached)
+            orig_lines = [ln for ln in orig_copy if ln]
+            tr_lines = [ln for ln in tr_copy if ln]
             if pending_line:
                 orig_lines.append(pending_line)
                 tr_lines.append(pending_line)
@@ -3660,8 +3748,11 @@ class TranscriptLogger:
         with self._records_lock:
             if not self._records:
                 return "", ""
-            snap = self._snapshot_records_for_grouping_locked()
-        orig_lines, tr_lines = self._group_records_dual_docs(snap)
+            orig_cached, tr_cached = self._get_grouped_dual_docs()
+            orig_copy = list(orig_cached)
+            tr_copy = list(tr_cached)
+        orig_lines = [ln for ln in orig_copy if ln]
+        tr_lines = [ln for ln in tr_copy if ln]
         return (
             ("\n".join(orig_lines) + "\n") if orig_lines else "",
             ("\n".join(tr_lines) + "\n") if tr_lines else "",

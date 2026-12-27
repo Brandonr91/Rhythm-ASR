@@ -1291,8 +1291,8 @@ class LocalWebBridge:
                 except ValueError:
                     await self._send_json(writer, 400, {"error": "invalid_pagination"}, origin=origin)
                     return
-                entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
                 if q_text.strip() or sp_filter.strip():
+                    entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
                     matches = await asyncio.to_thread(
                         search_transcript_entries,
                         entries,
@@ -1305,17 +1305,31 @@ class LocalWebBridge:
                         for m in page
                     ]
                     total = len(matches)
+                    session_total = len(entries)
+                elif hasattr(self.adapter, "get_transcript_entries_slice"):
+                    page_lines, total = await asyncio.to_thread(
+                        self.adapter.get_transcript_entries_slice,
+                        offset,
+                        limit,
+                    )
+                    items = [
+                        {"index": offset + i, "line": ln, "spans": []}
+                        for i, ln in enumerate(page_lines)
+                    ]
+                    session_total = total
                 else:
+                    entries = await asyncio.to_thread(self.adapter.get_transcript_entries)
                     page_lines = entries[offset : offset + limit]
                     items = [
                         {"index": offset + i, "line": ln, "spans": []}
                         for i, ln in enumerate(page_lines)
                     ]
                     total = len(entries)
+                    session_total = total
                 await self._send_json(
                     writer,
                     200,
-                    {"total": total, "session_total": len(entries), "offset": offset, "limit": limit, "items": items},
+                    {"total": total, "session_total": session_total, "offset": offset, "limit": limit, "items": items},
                     origin=origin,
                 )
                 return

@@ -4707,6 +4707,141 @@ def _test_perf_batch_issue29() -> None:
         assert "pendingLineStore" in app_src and "handleTranslationViewChange" in app_src and "handleWindowTailSync" in app_src
         assert "contain: layout style;" in css_src
 
+        # 8. Audit #2 performance fixes & cross-surface theme order parity (Light, Dark, OLED)
+        import threading
+        import numpy as np
+        import ui_theme as _ui_theme_mod
+        import speaker_id as _sp_mod
+        import overlay_app as _ov_mod
+        import refiner as _ref_mod2
+
+        assert _ui_theme_mod.UI_THEMES == ("Light", "Dark", "OLED"), f"Bad UI_THEMES order: {_ui_theme_mod.UI_THEMES}"
+        assert '(["Light", "Dark", "OLED"] as UiTheme[])' in app_src
+        assert "LazyLandingPairView" in app_src
+        assert "maxCacheEntries" in vlog_src
+        sw_src = (REPO_ROOT / "settings_window.py").read_text(encoding="utf-8")
+        assert "Light / Dark / OLED" in sw_src
+
+        # P1-01: SpeakerProfile.maybe_add_exemplar returns mutated bool + focus_id scoped merge
+        e_base = np.zeros(192, dtype=np.float32)
+        e_base[0] = 1.0
+        e_dup = np.zeros(192, dtype=np.float32)
+        e_dup[0] = 0.999
+        e_dup[1] = float(np.sqrt(1.0 - 0.999 * 0.999))
+        e_other = np.zeros(192, dtype=np.float32)
+        e_other[2] = 1.0
+        prof_a = _sp_mod.SpeakerProfile(speaker_id="Speaker 1")
+        assert prof_a.maybe_add_exemplar(e_base, max_exemplars=8, quality=0.85) is True
+        assert prof_a.maybe_add_exemplar(e_dup, max_exemplars=8, quality=0.70) is False, "Identical lower-quality repeat must not mutate"
+        assert prof_a.maybe_add_exemplar(e_other, max_exemplars=8, quality=0.85) is True
+
+        diar = _sp_mod.SpeakerDiarizer(threshold=0.49, max_speakers=10, asnorm_enabled=False)
+        p1 = _sp_mod.SpeakerProfile(speaker_id="Speaker 1", exemplars=[e_other.copy()], qualities=[0.85], centroid=e_other.copy(), centroid_weight=1.0, count=5, seen_in_session=True)
+        p2 = _sp_mod.SpeakerProfile(speaker_id="Speaker 2", exemplars=[e_base.copy()], qualities=[0.85], centroid=e_base.copy(), centroid_weight=1.0, count=5, seen_in_session=True)
+        p3 = _sp_mod.SpeakerProfile(speaker_id="Speaker 3", exemplars=[e_dup.copy()], qualities=[0.85], centroid=e_dup.copy(), centroid_weight=1.0, count=2, seen_in_session=True)
+        diar._profiles = [p1, p2, p3]
+        with diar._lock:
+            m_scoped = diar._maybe_merge_duplicates_locked(focus_id="Speaker 1")
+            assert m_scoped == [], f"Scoped merge for Speaker 1 must not touch unrelated pair: {m_scoped}"
+            m_full = diar._maybe_merge_duplicates_locked(focus_id=None)
+            assert m_full == [("Speaker 3", "Speaker 2")], f"Full merge must combine Speaker 3 -> Speaker 2: {m_full}"
+
+        # P1-02 & P1-03: get_entries_slice + parallel dual-doc cache exact parity with _group_records_dual_docs
+        tx_d = text_format.TranscriptLogger(td_path / "dual_parity")
+        for j in range(135):
+            tx_d._records.append(
+                text_format.TranscriptEntry(
+                    stamp=f"12:{(j // 60) % 60:02d}:{j % 60:02d}",
+                    speaker=f"Speaker {(j // 4) % 3 + 1}",
+                    text=f"Turn {j} validating cached dual docs and pagination slicing.",
+                    polished=True,
+                    started_t=100.0 + j * 3.0,
+                    created_t=101.0 + j * 3.0,
+                    translation=f"Tr {j}" if j % 2 == 0 else "",
+                    translation_lang="ES" if j % 2 == 0 else "",
+                )
+            )
+        tx_d._invalidate_grouped_cache()
+        tx_d.set_group_translation(130, "Traduccion grupal final", "ES", cfg)
+        tx_d.replace_entry_text(120, "Turn 120 refined with new punctuation!", cfg)
+        tx_d.remap_speaker("Speaker 3", "Speaker 1", cfg)
+        all_e = tx_d.entries
+        sl, tot = tx_d.get_entries_slice(10, 15)
+        assert tot == len(all_e) and sl == all_e[10:25]
+        assert tx_d.get_entries_slice(9999, 10) == ([], len(all_e))
+        p_orig, p_tr = tx_d._materialize_dual_doc_payloads()
+        ref_orig, ref_tr = text_format.TranscriptLogger._group_records_dual_docs(tx_d._records)
+        assert p_orig == ("\n".join(ref_orig) + "\n")
+        assert p_tr == ("\n".join(ref_tr) + "\n")
+        tx_d.close()
+
+        # P2-02: CaptureWorker.trim_refiner_silence preserves quiet speech & guards >=6w over-trim
+        sr = 16000
+        loud_wav = np.zeros(sr * 5, dtype=np.float32)
+        loud_wav[sr * 2 : sr * 3 + sr // 2] = 0.08
+        tr_loud = _ov_mod.CaptureWorker.trim_refiner_silence(loud_wav, expected_words=4)
+        assert tr_loud.size < loud_wav.size and tr_loud.size >= sr * 1.5
+        quiet_wav = np.zeros(sr * 5, dtype=np.float32)
+        quiet_wav[sr * 1 : sr * 4] = 0.0020  # -54 dBFS quiet speech below legacy 0.004 floor
+        tr_quiet = _ov_mod.CaptureWorker.trim_refiner_silence(quiet_wav, expected_words=8)
+        assert tr_quiet.size >= sr * 3, f"Quiet speech must not be chopped (got {tr_quiet.size})"
+        sparse_wav = np.zeros(sr * 5, dtype=np.float32)
+        sparse_wav[sr * 2 : sr * 3 + 3200] = 0.05  # 1.2s < 50% of 5.0s
+        tr_sparse = _ov_mod.CaptureWorker.trim_refiner_silence(sparse_wav, expected_words=12)
+        assert tr_sparse.size == sparse_wav.size, "Expected >=6w ratio guard to keep full raw audio"
+
+        # P2-03: Pass3Refiner cooperatively yields local Ollama when Live Translation is busy
+        tx_y = text_format.TranscriptLogger(td_path / "p3_yield")
+        cfg_y = gui_config.OverlayConfig(pass3_refiner_enabled=True, summary_provider="ollama")
+        tx_y._records.append(
+            text_format.TranscriptEntry("12:00:00", "Speaker 1", "This utterance is ready for Pass 3C copy editing.", polished=True, started_t=10.0, created_t=15.0)
+        )
+        tx_y._invalidate_grouped_cache()
+        busy_flag = [True]
+        called_llm = [0]
+        def _fake_edit(blk: str, **_kw) -> str:
+            called_llm[0] += 1
+            return blk
+        p3_y = pass3_refiner.Pass3Refiner(
+            transcript=tx_y,
+            get_config=lambda: cfg_y,
+            is_refiner_active=lambda: False,
+            is_live_llm_busy=lambda: busy_flag[0],
+            llm_edit_fn=_fake_edit,
+            enabled=True,
+        )
+        assert p3_y.process_once(now=90.0) is None and called_llm[0] == 0 and p3_y._deferred_live_llm is True
+        busy_flag[0] = False
+        r_y = p3_y.process_once(now=91.0)
+        assert r_y is not None and called_llm[0] == 1 and p3_y._deferred_live_llm is False
+        tx_y.close()
+        # Verify toggle-OFF during in-flight translation drains wake sentinel and never starves Pass 3C
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        def _blocking_tr(_txt: str, _src: str, _tgt: str, cancel_evt=None) -> str:
+            started_evt.set()
+            while not release_evt.is_set() and (cancel_evt is None or not cancel_evt.is_set()):
+                time.sleep(0.01)
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise InterruptedError("cancelled")
+            return "ok"
+        ref_chk = _ref_mod2.TranscriptRefiner(
+            dual_subtitles_enabled=True,
+            target_language="es",
+            dual_translator="local_llm",
+            llm_translate_fn=_blocking_tr,
+        )
+        try:
+            assert ref_chk.is_translation_inflight() is False
+            assert ref_chk.submit_text_translation(1, "hello world", force=True) is True
+            assert started_evt.wait(timeout=2.0), "In-flight translation did not start"
+            assert ref_chk.is_translation_inflight() is True
+            ref_chk.configure(dual_subtitles_enabled=False)
+            assert ref_chk.is_translation_inflight() is False, "Toggle OFF left stale sentinel starving Pass 3C"
+        finally:
+            release_evt.set()
+            ref_chk.unload()
+
 
 def stage_5_audit_stamps() -> None:
     subprocess.run(

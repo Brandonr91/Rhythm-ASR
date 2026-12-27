@@ -4,7 +4,9 @@ import { SUBTITLE_LANG_OPTIONS } from "./lib/languages";
 import { MarkdownView } from "./lib/markdown";
 import { parseTranscriptLine, splitTranscriptTranslation } from "./lib/quoteText";
 import { BrandMark, IconLock, IconPause, IconPlay } from "./components/Icons";
-import { LandingPairView } from "./components/LandingPairView";
+const LazyLandingPairView = React.lazy(() =>
+  import("./components/LandingPairView").then((m) => ({ default: m.LandingPairView }))
+);
 import { VirtualLog, type VirtualLogViewCache } from "./components/VirtualLog";
 
 const LazyAnalyzerTab = React.lazy(() =>
@@ -1462,7 +1464,7 @@ export function App(): React.ReactElement {
 
           <div className="topbar-controls">
             <div className="segmented" role="group" aria-label="Color theme">
-              {(["Dark", "OLED", "Light"] as UiTheme[]).map((th) => (
+              {(["Light", "Dark", "OLED"] as UiTheme[]).map((th) => (
                 <button
                   key={th}
                   type="button"
@@ -1631,15 +1633,17 @@ export function App(): React.ReactElement {
           </div>
         </main>
       ) : connMode !== "connected" || !snapshot ? (
-        <LandingPairView
-          mode={connMode === "connected" ? "probing" : connMode}
-          isHostedOrigin={isHostedOrigin}
-          bridgeUrl={bridgeUrl}
-          health={health}
-          errorMsg={connError}
-          onRetryProbe={handleRetryProbe}
-          onPairSubmit={handlePairSubmit}
-        />
+        <React.Suspense fallback={<div className="loading-card">Loading...</div>}>
+          <LazyLandingPairView
+            mode={connMode === "connected" ? "probing" : connMode}
+            isHostedOrigin={isHostedOrigin}
+            bridgeUrl={bridgeUrl}
+            health={health}
+            errorMsg={connError}
+            onRetryProbe={handleRetryProbe}
+            onPairSubmit={handlePairSubmit}
+          />
+        </React.Suspense>
       ) : (
         <main className={isTranscriptFit ? "workspace-main workspace-main-fit" : "workspace-main"}>
           {activeTab === "transcript" ? (

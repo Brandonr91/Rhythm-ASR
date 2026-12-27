@@ -125,6 +125,7 @@ class TranscriptRefiner:
         self._thread: threading.Thread | None = None
         self._tr_q: queue.Queue = queue.Queue(maxsize=8)
         self._tr_stop_evt = threading.Event()
+        self._tr_inflight_count: int = 0
         self._tr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
@@ -143,6 +144,11 @@ class TranscriptRefiner:
     def current_epoch(self) -> int:
         with self._lock:
             return self._turn_epoch
+
+    def is_translation_inflight(self) -> bool:
+        """Return True while a live LLM subtitle translation is queued or executing."""
+        with self._lock:
+            return bool(self._tr_inflight_count > 0 or (self.dual_subtitles_enabled and not self._tr_q.empty()))
 
     def current_tr_gen(self) -> int:
         with self._lock:
@@ -1224,6 +1230,14 @@ class TranscriptRefiner:
             except queue.Full:
                 pass
             old_th.join(timeout=1.5)
+        with self._lock:
+            drain_leftover = self._tr_thread is None
+        if drain_leftover:
+            while True:
+                try:
+                    self._tr_q.get_nowait()
+                except queue.Empty:
+                    break
 
     def stop(self) -> None:
         self.bump_epoch()
@@ -1442,6 +1456,8 @@ class TranscriptRefiner:
                     except Exception:
                         pass
                 continue
+            with self._lock:
+                self._tr_inflight_count += 1
             try:
                 t_tr0 = time.perf_counter()
                 translated = self._invoke_llm_translate(
@@ -1499,6 +1515,9 @@ class TranscriptRefiner:
                 pass
             except Exception as tr_exc:
                 logger.warning("LLM subtitle translation skipped for entry %d: %s", entry_idx, tr_exc)
+            finally:
+                with self._lock:
+                    self._tr_inflight_count = max(0, self._tr_inflight_count - 1)
 
     def _loop(self) -> None:
         while not self._stop_evt.is_set():

@@ -794,24 +794,23 @@ class SpeakerProfile:
         self._recompute_centroid()
         return True
 
-    def maybe_add_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.7) -> None:
+    def maybe_add_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.7) -> bool:
         self.count += 1
         if self.saved:
-            self.maybe_add_session_adapter(emb, quality=quality)
-            return
+            return bool(self.maybe_add_session_adapter(emb, quality=quality))
         q = float(max(0.2, min(1.0, quality)))
         if not self.exemplars:
             self.exemplars.append(emb.copy())
             self.qualities.append(q)
             self._recompute_centroid()
-            return
+            return True
 
         # Allow replacing a single low-quality cold-start anchor once cleaner speech arrives
         if len(self.exemplars) == 1 and self.qualities[0] < 0.75 and q >= self.qualities[0] + 0.12:
             self.exemplars[0] = emb.copy()
             self.qualities[0] = q
             self._recompute_centroid()
-            return
+            return True
 
         mat = self._get_ex_mat()
         dots = (mat @ emb) if mat is not None else np.array([float(np.dot(emb, ex)) for ex in self.exemplars], dtype=np.float32)
@@ -825,9 +824,12 @@ class SpeakerProfile:
             if len(self.exemplars) > max_exemplars:
                 self._prune_farthest_first(max_exemplars)
             self._recompute_centroid()
-        elif best_k < len(self.qualities) and q > self.qualities[best_k]:
+            return True
+        if best_k < len(self.qualities) and q > self.qualities[best_k]:
             self.qualities[best_k] = min(1.0, 0.5 * self.qualities[best_k] + 0.5 * q)
             self._recompute_centroid()
+            return True
+        return False
 
     def absorb_manual_exemplar(self, emb: np.ndarray, max_exemplars: int = 8, quality: float = 0.85) -> bool:
         """Explicit human-verified exemplar merge (enriches persisted exemplars cleanly)."""
@@ -2638,10 +2640,12 @@ class SpeakerDiarizer:
         for nk, st in updates:
             self._cooccur_veto[nk] = max(int(self._cooccur_veto.get(nk, 0)), int(st))
 
-    def _maybe_merge_duplicates_locked(self) -> list[tuple[str, str]]:
+    def _maybe_merge_duplicates_locked(self, *, focus_id: str | None = None) -> list[tuple[str, str]]:
         """Merge unsaved unnamed duplicate session speakers whose centroids & exemplars converged.
 
-        Caller MUST hold `self._lock`. Returns list of `(dropped_id, canonical_id)` pairs.
+        Caller MUST hold `self._lock`. When `focus_id` is given (live single-speaker updates),
+        scans only O(S) pairs involving `focus_id` instead of all O(S^2) pairs.
+        Returns list of `(dropped_id, canonical_id)` pairs.
         """
         merges: list[tuple[str, str]] = []
         if len(self._profiles) < 2:
@@ -2652,6 +2656,7 @@ class SpeakerDiarizer:
         audit_merge = bool(self.debug_attribution_trace and self.on_telemetry is not None)
         near_c_floor = max(0.50, c_thresh - 0.10)
         near_e_floor = max(0.54, e_thresh - 0.10)
+        active_focus = focus_id
 
         merged_any = True
         while merged_any and len(self._profiles) >= 2:
@@ -2660,6 +2665,8 @@ class SpeakerDiarizer:
                 for j in range(i + 1, len(self._profiles)):
                     pi = self._profiles[i]
                     pj = self._profiles[j]
+                    if active_focus is not None and pi.speaker_id != active_focus and pj.speaker_id != active_focus:
+                        continue
                     if pi.centroid is None or pj.centroid is None:
                         continue
                     # Never merge two saved/user-named speakers; prefer keeping saved/named/older
@@ -2820,6 +2827,8 @@ class SpeakerDiarizer:
                         self._active_id = keep_id
                     if self._pending_id == old_id:
                         self._pending_id = keep_id
+                    if active_focus == old_id:
+                        active_focus = keep_id
                     merges.append((old_id, keep_id))
                     if self.on_telemetry is not None:
                         self._pending_merge_telemetry.append({
@@ -2987,15 +2996,23 @@ class SpeakerDiarizer:
                     self._pending_hits = 0
                     if not is_ambiguous and best_sim >= self.threshold + 0.02 and quality >= min_q:
                         if not best_prof.saved:
-                            best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
-                            merges = self._maybe_merge_duplicates_locked()
-                            _record("same", "same_speaker", enrolled=True)
+                            mutated = best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                            merges = (
+                                self._maybe_merge_duplicates_locked(focus_id=best_prof.speaker_id)
+                                if (mutated or best_prof.count <= 2)
+                                else []
+                            )
+                            _record("same", "same_speaker", enrolled=bool(mutated))
                             return self._active_id, merges
                         adapted = (
                             best_sim >= self.threshold + 0.05
                             and best_prof.maybe_add_session_adapter(emb, quality=quality)
                         )
-                        merges = self._maybe_merge_duplicates_locked() if len(self._profiles) >= 2 else []
+                        merges = (
+                            self._maybe_merge_duplicates_locked(focus_id=best_prof.speaker_id)
+                            if (adapted and len(self._profiles) >= 2)
+                            else []
+                        )
                         _record("same", "same_speaker", enrolled=bool(adapted))
                         return self._active_id, merges
                     _record("same", "same_speaker", enrolled=False)
@@ -3027,15 +3044,23 @@ class SpeakerDiarizer:
                         self._record_cooccurrence_locked(prev_active_id, cand_id, with_overlap=cooccur_overlap)
                     if best_sim >= self.threshold + 0.04 and quality >= max(0.55, min_q):
                         if not best_prof.saved:
-                            best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
-                            merges = self._maybe_merge_duplicates_locked()
-                            _record("match", sw_reason, enrolled=True)
+                            mutated = best_prof.maybe_add_exemplar(emb, self.MAX_EXEMPLARS, quality=quality)
+                            merges = (
+                                self._maybe_merge_duplicates_locked(focus_id=best_prof.speaker_id)
+                                if (mutated or best_prof.count <= 2)
+                                else []
+                            )
+                            _record("match", sw_reason, enrolled=bool(mutated))
                             return self._active_id, merges
                         adapted = (
                             best_sim >= self.threshold + 0.06
                             and best_prof.maybe_add_session_adapter(emb, quality=quality)
                         )
-                        merges = self._maybe_merge_duplicates_locked() if len(self._profiles) >= 2 else []
+                        merges = (
+                            self._maybe_merge_duplicates_locked(focus_id=best_prof.speaker_id)
+                            if (adapted and len(self._profiles) >= 2)
+                            else []
+                        )
                         _record("match", sw_reason, enrolled=bool(adapted))
                         return self._active_id, merges
                     _record("match", sw_reason, enrolled=False)
@@ -3057,7 +3082,7 @@ class SpeakerDiarizer:
                     if in_window_switch and prev_active_id and prev_active_id != cand_id:
                         self._record_cooccurrence_locked(prev_active_id, cand_id, with_overlap=cooccur_overlap)
                     merges_2h = (
-                        self._maybe_merge_duplicates_locked()
+                        self._maybe_merge_duplicates_locked(focus_id=best_prof.speaker_id)
                         if (best_prof.saved and len(self._profiles) >= 2 and quality >= min_q)
                         else []
                     )
