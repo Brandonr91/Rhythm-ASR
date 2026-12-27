@@ -296,6 +296,7 @@ _INT_BOUNDS_CONFIG: dict[str, tuple[int, int]] = {
     "speaker_collar_ms": (0, 400),
     "dual_context_lines": (0, 4),
     "pass3_window_s": (30, 60),
+    "pass3_beam_size": (2, 4),
 }
 _INT_ENUM_CONFIG: dict[str, frozenset[int]] = {
     "step_chunks": frozenset({1, 2, 3}),

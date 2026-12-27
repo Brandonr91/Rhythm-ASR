@@ -126,6 +126,7 @@ class TranscriptRefiner:
         self._tr_q: queue.Queue = queue.Queue(maxsize=8)
         self._tr_stop_evt = threading.Event()
         self._tr_inflight_count: int = 0
+        self._pass2_infer_active: bool = False
         self._tr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
@@ -149,6 +150,110 @@ class TranscriptRefiner:
         """Return True while a live LLM subtitle translation is queued or executing."""
         with self._lock:
             return bool(self._tr_inflight_count > 0 or (self.dual_subtitles_enabled and not self._tr_q.empty()))
+
+    def is_pass2_busy(self) -> bool:
+        """Return True while a live Pass 2 utterance is queued or actively decoding."""
+        with self._lock:
+            busy_infer = self._pass2_infer_active
+        return bool(busy_infer or not self._q.empty())
+
+    def redecode_audio_for_pass3a(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        language: str | None = None,
+        beam_size: int = 3,
+        timeout_s: float = 8.0,
+        cancel_evt: threading.Event | None = None,
+    ) -> tuple[str | None, str]:
+        """Run a low-priority unbroken 25-35 s Pass 3A acoustic re-decode with cooperative Pass 2 preemption.
+
+        Returns `(text_or_none, status)` where `status` is one of:
+          `"ok"`, `"busy"`, `"unloaded"`, `"yielded"`, `"timeout"`, `"error"`.
+        """
+        if cancel_evt is not None and cancel_evt.is_set():
+            return None, "yielded"
+        if self.is_pass2_busy():
+            return None, "busy"
+        audio = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return "", "ok"
+        if not self._infer_lock.acquire(blocking=False):
+            return None, "busy"
+        try:
+            if self.is_pass2_busy():
+                return None, "busy"
+            model = self._model
+            active_m = self.active_model
+            if model is None:
+                return None, "unloaded"
+            src = (language if language is not None else (self.source_language or "en")).strip().lower()
+            deadline = time.perf_counter() + max(2.0, float(timeout_s))
+            b_sz = max(2, min(4, int(beam_size)))
+            yield_fn = lambda: bool(
+                self.is_pass2_busy()
+                or self._stop_evt.is_set()
+                or (cancel_evt is not None and cancel_evt.is_set())
+            )
+            try:
+                if active_m in ("cohere-2b", "cohere-nano") and isinstance(model, CohereTranscribeOnnx):
+                    txt = model.recognize(
+                        audio,
+                        sample_rate=16000,
+                        language=src,
+                        deadline=deadline,
+                        beam_size=b_sz,
+                        cancel_evt=cancel_evt,
+                        yield_check=yield_fn,
+                    )
+                elif active_m == "canary-1b":
+                    if self._has_native_canary_sessions():
+                        inner = getattr(model, "asr", model)
+                        feats, feat_lens = inner._preprocessor(
+                            audio[None, :],
+                            np.array([audio.size], dtype=np.int64),
+                        )
+                        enc_emb, enc_mask = inner._encode(feats, feat_lens)
+                        if yield_fn():
+                            raise InterruptedError("Canary Pass 3A yielded to Pass 2")
+                        eff_src = (
+                            self._detect_canary_langs_locked(enc_emb, enc_mask)[0]
+                            if src == "auto"
+                            else (src if src in CANARY_ASR_LANGS else "en")
+                        )
+                        max_toks = min(384, max(48, int((float(audio.size) / 16000.0) * 12) + 32))
+                        outs = self._decode_canary_encoded_locked(
+                            enc_emb,
+                            enc_mask,
+                            [(eff_src, eff_src)],
+                            max_toks,
+                            deadline=deadline,
+                        )
+                        txt = outs[0] if outs else ""
+                    else:
+                        c_src = "unklang" if src == "auto" else (src if src in CANARY_ASR_LANGS else "en")
+                        txt = str(
+                            model.recognize(  # type: ignore[union-attr]
+                                audio,
+                                sample_rate=16000,
+                                language=c_src,
+                                target_language=c_src,
+                            )
+                        )
+                elif active_m in ("cohere-2b", "cohere-nano"):
+                    txt = str(model.recognize(audio, sample_rate=16000, language=src))  # type: ignore[union-attr]
+                else:
+                    txt = str(model.recognize(audio, sample_rate=16000))  # type: ignore[union-attr]
+                return txt.strip(), "ok"
+            except InterruptedError:
+                return None, "yielded"
+            except TimeoutError:
+                return None, "timeout"
+            except Exception as exc:
+                logger.warning("Pass 3A acoustic re-decode failed (%s): %s", active_m, exc)
+                return None, "error"
+        finally:
+            self._infer_lock.release()
 
     def current_tr_gen(self) -> int:
         with self._lock:
@@ -1560,6 +1665,8 @@ class TranscriptRefiner:
                     and self.on_translated is not None
                     and self._can_try_canary_ast(pcm_16k, hint_text=pass1_text)
                 )
+                with self._lock:
+                    self._pass2_infer_active = True
                 try:
                     if want_joint_canary_ast:
                         polished, precomputed_ast, precomputed_tgt = self._refine_and_optional_canary_ast(
@@ -1593,6 +1700,9 @@ class TranscriptRefiner:
                             )
                         except Exception:
                             pass
+                finally:
+                    with self._lock:
+                        self._pass2_infer_active = False
                 infer_ms = (time.perf_counter() - t0) * 1000.0
                 if not timed_out and infer_ms > (self.refine_timeout_s * 1000.0):
                     timed_out = True

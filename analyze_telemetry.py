@@ -128,6 +128,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     ref_jobs = by_ev["refiner_job"]
     ref_errors = by_ev["refiner_error"]
     pass3_jobs = by_ev["pass3_job"]
+    pass3a_jobs = by_ev["pass3a_job"]
     pass3b_sweeps = by_ev["pass3b_sweep"]
     resources = by_ev["resource_sample"]
     turn_bounds = by_ev["turn_boundary"]
@@ -258,6 +259,33 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     p3b_infers = [v for s in pass3b_sweeps if (v := _safe_float(s.get("infer_ms"))) is not None and v >= 0.0]
     p3b_sweeps_ms = [v for s in pass3b_sweeps if (v := _safe_float(s.get("sweep_ms"))) is not None and v >= 0.0]
 
+    # Pass 3A unbroken 30 s acoustic beam re-decode
+    p3a_applied = sum(1 for p in pass3a_jobs if str(p.get("status", "")) == "applied")
+    p3a_unchanged = sum(1 for p in pass3a_jobs if str(p.get("status", "")) == "unchanged")
+    p3a_rejected = sum(1 for p in pass3a_jobs if str(p.get("status", "")) == "rejected")
+    p3a_yielded = sum(1 for p in pass3a_jobs if str(p.get("status", "")) in ("busy", "yielded"))
+    p3a_errors = sum(1 for p in pass3a_jobs if str(p.get("status", "")) == "error")
+    p3a_changed = sum(1 for p in pass3a_jobs if bool(p.get("changed")))
+    p3a_eval_denom = max(0, len(pass3a_jobs) - p3a_errors - p3a_yielded)
+    p3a_infers = [
+        v for p in pass3a_jobs
+        if str(p.get("status", "")) not in ("busy", "yielded")
+        and (v := _safe_float(p.get("infer_ms"))) is not None
+        and v >= 0.0
+    ]
+    p3a_durs = [v for p in pass3a_jobs if (v := _safe_float(p.get("audio_dur_s"))) is not None and v > 0.0]
+    p3a_rets = [v for p in pass3a_jobs if (v := _safe_float(p.get("token_retention"))) is not None and v > 0.0]
+    p3a_reject_reasons = Counter(
+        str(p.get("reason") or "unknown")
+        for p in pass3a_jobs
+        if str(p.get("status", "")) == "rejected"
+    )
+    p3a_ws_actions = Counter(
+        str(p.get("ws_action"))
+        for p in pass3a_jobs
+        if p.get("ws_action")
+    )
+
     # Speaker ID decisions & cosine histogram
     sp_decisions = Counter(str(e.get("decision", "?")) for e in sp_evals)
     sp_sources = Counter(str(e.get("source", "?")) for e in sp_evals)
@@ -346,6 +374,23 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "infer_p95_ms": round(_pct(p3b_infers, 0.95), 1),
             "sweep_p50_ms": round(_pct(p3b_sweeps_ms, 0.5), 1),
             "sweep_p95_ms": round(_pct(p3b_sweeps_ms, 0.95), 1),
+        },
+        "pass3a": {
+            "total": len(pass3a_jobs),
+            "applied": p3a_applied,
+            "unchanged": p3a_unchanged,
+            "rejected": p3a_rejected,
+            "yielded": p3a_yielded,
+            "errors": p3a_errors,
+            "changed_pct": round(100.0 * p3a_changed / max(1, p3a_eval_denom), 1)
+            if p3a_eval_denom > 0
+            else 0.0,
+            "infer_p50_ms": round(_pct(p3a_infers, 0.5), 1),
+            "infer_p95_ms": round(_pct(p3a_infers, 0.95), 1),
+            "audio_dur_p50_s": round(_pct(p3a_durs, 0.5), 2),
+            "token_retention_p50": round(_pct(p3a_rets, 0.5), 3),
+            "reject_reasons": dict(p3a_reject_reasons),
+            "ws_actions": dict(p3a_ws_actions),
         },
         "speaker": {
             "evals": len(sp_evals),
@@ -469,6 +514,20 @@ def format_scorecard(report: dict[str, Any]) -> str:
             f"   Infer p50={p3b['infer_p50_ms']} ms, p95={p3b['infer_p95_ms']} ms | "
             f"Sweep p50={p3b['sweep_p50_ms']} ms, p95={p3b['sweep_p95_ms']} ms"
         )
+
+    p3a = report.get("pass3a") or {}
+    if p3a.get("total"):
+        lines.append("\n2D. PASS 3A 30S ACOUSTIC BEAM RE-DECODE")
+        lines.append(
+            f"   Jobs: {p3a['total']} total ({p3a['applied']} applied, {p3a['unchanged']} unchanged, "
+            f"{p3a['rejected']} rejected, {p3a['yielded']} yielded, {p3a['errors']} errors) | Changed: {p3a['changed_pct']}%"
+        )
+        lines.append(
+            f"   Latency p50={p3a['infer_p50_ms']} ms, p95={p3a['infer_p95_ms']} ms | "
+            f"Span p50={p3a['audio_dur_p50_s']} s | Retention p50={p3a['token_retention_p50']}"
+        )
+        if p3a.get("reject_reasons"):
+            lines.append(f"   Diff-guard rejections: {p3a['reject_reasons']}")
 
     s = report["speaker"]
     lines.append("\n3. SPEAKER ID & DIARIZATION")

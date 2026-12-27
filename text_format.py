@@ -1801,6 +1801,7 @@ class TranscriptEntry:
     text: str
     polished: bool = False
     pass2_settled: bool = False
+    pass3a_done: bool = False
     pass3_done: bool = False
     created_t: float = 0.0
     started_t: float = 0.0
@@ -3024,6 +3025,71 @@ class TranscriptLogger:
                 for r in (recs[idx],)
             ]
 
+    def snapshot_pass3a_records(
+        self,
+        *,
+        min_created_t: float = 0.0,
+    ) -> list[tuple[int, str, str, str, bool, bool, bool, float, float]]:
+        """Return immutable 9-tuple snapshots for Pass 3A acoustic re-decode & Pass 3A->3C ordering."""
+        cutoff = float(min_created_t) if min_created_t else 0.0
+        with self._records_lock:
+            recs = self._records
+            n = len(recs)
+            if n == 0:
+                return []
+            if cutoff <= 0.0:
+                start_i = 0
+            else:
+                start_i = n
+                for idx in range(n - 1, -1, -1):
+                    ct = float(recs[idx].created_t)
+                    if ct > 0.0 and ct < cutoff:
+                        break
+                    start_i = idx
+            return [
+                (
+                    idx,
+                    r.stamp,
+                    r.speaker,
+                    r.text,
+                    bool(r.polished or r.pass2_settled),
+                    bool(r.pass3a_done),
+                    bool(r.pass3_done),
+                    float(r.started_t),
+                    float(r.created_t),
+                )
+                for idx in range(start_i, n)
+                for r in (recs[idx],)
+            ]
+
+    def mark_pass3a_done(
+        self,
+        start_idx: int,
+        end_idx: int,
+        *,
+        expected_speaker: str | None = None,
+        expected_texts: tuple[str, ...] | list[str] | None = None,
+    ) -> int:
+        """Mark records in [start_idx..end_idx] as Pass 3A evaluated (leaving pass3_done for Pass 3C)."""
+        marked = 0
+        with self._records_lock:
+            n = len(self._records)
+            if start_idx < 0 or end_idx < start_idx or end_idx >= n:
+                return 0
+            span_recs = self._records[start_idx : end_idx + 1]
+            if expected_speaker is not None and any(r.speaker != expected_speaker for r in span_recs):
+                return 0
+            if expected_texts is not None and (
+                len(expected_texts) != len(span_recs)
+                or any(r.text != exp for r, exp in zip(span_recs, expected_texts))
+            ):
+                return 0
+            for r in span_recs:
+                if not r.pass3a_done:
+                    r.pass3a_done = True
+                    marked += 1
+        return marked
+
     def mark_pass3_done(
         self,
         start_idx: int,
@@ -3164,8 +3230,11 @@ class TranscriptLogger:
         expected_texts: tuple[str, ...] | list[str] | None = None,
         mark_done_on_reject: bool = True,
         clear_translations: bool = True,
+        stage: str = "pass3c",
+        min_retention_override: float | None = None,
     ) -> Pass3ApplyResult:
-        """Atomically validate and apply a Pass 3C polished block across contiguous same-speaker records."""
+        """Atomically validate and apply a Pass 3A or Pass 3C block across contiguous same-speaker records."""
+        is_pass3a = (stage or "pass3c").strip().lower() == "pass3a"
         schedule_disk = False
         dual_lang = ""
         with self._records_lock:
@@ -3226,7 +3295,11 @@ class TranscriptLogger:
             combined_orig = " ".join(p for p in deduped_orig_slices if p).strip()
 
             rules = self._get_vocab(cfg)
-            min_ret = float(getattr(cfg, "pass3_min_token_retention", 0.78))
+            min_ret = (
+                float(min_retention_override)
+                if min_retention_override is not None
+                else float(getattr(cfg, "pass3_min_token_retention", 0.78))
+            )
             ok, reason, locked_cand, metrics = evaluate_pass3_diff_guard(
                 combined_orig,
                 new_text,
@@ -3238,7 +3311,10 @@ class TranscriptLogger:
             if not ok:
                 if mark_done_on_reject:
                     for r in span_recs:
-                        r.pass3_done = True
+                        if is_pass3a:
+                            r.pass3a_done = True
+                        else:
+                            r.pass3_done = True
                 return Pass3ApplyResult(
                     applied=False,
                     changed=False,
@@ -3255,7 +3331,10 @@ class TranscriptLogger:
             if not cleaned:
                 if mark_done_on_reject:
                     for r in span_recs:
-                        r.pass3_done = True
+                        if is_pass3a:
+                            r.pass3a_done = True
+                        else:
+                            r.pass3_done = True
                 return Pass3ApplyResult(
                     applied=False,
                     changed=False,
@@ -3267,7 +3346,10 @@ class TranscriptLogger:
 
             if cleaned == combined_orig:
                 for r in span_recs:
-                    r.pass3_done = True
+                    if is_pass3a:
+                        r.pass3a_done = True
+                    else:
+                        r.pass3_done = True
                 return Pass3ApplyResult(
                     applied=True,
                     changed=False,
@@ -3292,7 +3374,10 @@ class TranscriptLogger:
                 cur_idx = start_idx + offset_k
                 # Preserve rec.stamp and rec.speaker strictly (zero speaker-label changes)
                 rec.text = seg_text
-                rec.pass3_done = True
+                if is_pass3a:
+                    rec.pass3a_done = True
+                else:
+                    rec.pass3_done = True
                 if clear_translations:
                     rec.translation = ""
                     rec.translation_lang = ""

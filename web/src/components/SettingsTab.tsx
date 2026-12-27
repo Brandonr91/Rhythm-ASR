@@ -765,14 +765,19 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="adv-disclosure-badge tabular">
               {config.refiner_timeout_s.toFixed(1)}s ·{" "}
               {config.refiner_min_word_retention.toFixed(2)} ret ·{" "}
-              {config.pass3_refiner_enabled || config.pass3_speaker_recluster_enabled
+              {(config.pass3_acoustic_redecode_enabled && config.refiner_enabled) ||
+              (config.pass3_speaker_recluster_enabled && config.speaker_id_enabled) ||
+              config.pass3_refiner_enabled
                 ? `Pass ${[
-                    config.pass3_refiner_enabled ? `3C ${config.pass3_window_s ?? 45}s` : "",
-                    config.pass3_speaker_recluster_enabled
+                    config.pass3_acoustic_redecode_enabled && config.refiner_enabled
+                      ? `3A b${config.pass3_beam_size ?? 3}`
+                      : "",
+                    config.pass3_speaker_recluster_enabled && config.speaker_id_enabled
                       ? config.pass3_speaker_ensemble_enabled
                         ? "3B+B6"
                         : "3B"
                       : "",
+                    config.pass3_refiner_enabled ? `3C ${config.pass3_window_s ?? 45}s` : "",
                   ]
                     .filter(Boolean)
                     .join(" & ")}`
@@ -969,6 +974,56 @@ export const SettingsTab = React.memo(function SettingsTab({
               </button>
             </div>
 
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">30s acoustic beam re-decode (Pass 3A)</span>
+                <span className="setting-sub">
+                  Re-decodes unbroken 25-35 s same-speaker spans from the 5 x 60 s RAM ring with
+                  beam search and automatic Pass 2 preemption (~15-25 MB transient KV cache)
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable 30s acoustic beam re-decode"
+                aria-checked={Boolean(config.pass3_acoustic_redecode_enabled)}
+                disabled={!config.refiner_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    pass3_acoustic_redecode_enabled: !config.pass3_acoustic_redecode_enabled,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Pass 3A beam width (2 to 4)</span>
+                <span className="setting-sub">
+                  Cohere beam search width (single-encode shared KV; non-Cohere refiners run a clean
+                  unbroken single pass)
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <div className="segmented" role="group" aria-label="Pass 3A beam width">
+                  {([2, 3, 4] as const).map((bw) => (
+                    <button
+                      key={bw}
+                      type="button"
+                      disabled={!config.refiner_enabled || !config.pass3_acoustic_redecode_enabled}
+                      aria-pressed={(config.pass3_beam_size ?? 3) === bw}
+                      onClick={() => onPatchConfig({ pass3_beam_size: bw })}
+                    >
+                      Beam {bw}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div className="adv-disclosure-footer">
               <button
                 type="button"
@@ -977,7 +1032,8 @@ export const SettingsTab = React.memo(function SettingsTab({
                   !config.refiner_enabled &&
                   !config.pass3_refiner_enabled &&
                   !config.pass3_speaker_recluster_enabled &&
-                  !config.pass3_speaker_ensemble_enabled
+                  !config.pass3_speaker_ensemble_enabled &&
+                  !config.pass3_acoustic_redecode_enabled
                 }
                 onClick={() =>
                   onPatchConfig({
@@ -987,6 +1043,8 @@ export const SettingsTab = React.memo(function SettingsTab({
                     pass3_min_token_retention: 0.78,
                     pass3_speaker_recluster_enabled: false,
                     pass3_speaker_ensemble_enabled: false,
+                    pass3_acoustic_redecode_enabled: false,
+                    pass3_beam_size: 3,
                   })
                 }
               >

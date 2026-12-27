@@ -705,7 +705,46 @@ class Pass3Refiner:
             self._context_horizon_s
         ) + 20.0
         min_created_t = max(0.0, t_now - lookback_s) if t_now > lookback_s else 0.0
-        rows = self.transcript.snapshot_pass3_records(min_created_t=min_created_t)
+        eff_skip_set = skip_set
+        if bool(getattr(cfg, "pass3_acoustic_redecode_enabled", False)) and pass2_active and hasattr(
+            self.transcript, "snapshot_pass3a_records"
+        ):
+            # Give Pass 3A acoustic re-decode a bounded 45 s head start on each pending (<= 35 s)
+            # same-speaker run without ever deferring entries that already finished Pass 3A.
+            p3a_rows = self.transcript.snapshot_pass3a_records(min_created_t=min_created_t)
+            defer_idxs: set[int] = set()
+            n_p3a = len(p3a_rows)
+            run_i = 0
+            while run_i < n_p3a:
+                r_i = p3a_rows[run_i]
+                if r_i[5] or r_i[6]:
+                    run_i += 1
+                    continue
+                sp_run = r_i[2]
+                run_start_t = r_i[7] if r_i[7] > 0.0 else r_i[8]
+                run_end_t = r_i[8]
+                run_j = run_i + 1
+                while run_j < n_p3a:
+                    nxt_r = p3a_rows[run_j]
+                    if nxt_r[2] != sp_run or nxt_r[5] or nxt_r[6]:
+                        break
+                    nxt_st = nxt_r[7] if nxt_r[7] > 0.0 else nxt_r[8]
+                    if run_end_t > 0.0 and nxt_st > 0.0 and (nxt_st - run_end_t) > PASS3_BLOCK_GAP_S:
+                        break
+                    if run_start_t > 0.0 and nxt_r[8] > 0.0 and (nxt_r[8] - run_start_t) > 35.0:
+                        break
+                    run_end_t = nxt_r[8] if nxt_r[8] > 0.0 else run_end_t
+                    run_j += 1
+                run_slice = p3a_rows[run_i:run_j]
+                if any(r[8] > 0.0 and (t_now - r[8]) < 45.0 for r in run_slice):
+                    for r in run_slice:
+                        defer_idxs.add(r[0])
+                run_i = run_j
+            if defer_idxs:
+                eff_skip_set = skip_set | defer_idxs
+            rows = [(r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8]) for r in p3a_rows]
+        else:
+            rows = self.transcript.snapshot_pass3_records(min_created_t=min_created_t)
         cand_block, tiny_skips = select_pass3_candidate_block(
             rows,
             now=t_now,
@@ -714,7 +753,7 @@ class Pass3Refiner:
             refiner_enabled=pass2_active,
             context_horizon_s=self._context_horizon_s,
             epoch=epoch,
-            skip_indices=skip_set,
+            skip_indices=eff_skip_set,
         )
         for t_s, t_e in tiny_skips:
             self.transcript.mark_pass3_done(t_s, t_e)

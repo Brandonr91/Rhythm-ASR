@@ -173,6 +173,8 @@ class OverlayConfig:
     pass3_min_token_retention: float = 0.78  # 0.60..0.95 fail-closed Pass 3 content-token retention floor
     pass3_speaker_recluster_enabled: bool = False  # opt-in Pass 3B 5-min retroactive speaker re-clustering (#28 Phase 2)
     pass3_speaker_ensemble_enabled: bool = False   # opt-in Pass 3B dual-model ReDimNet2+ + ReDimNet2-B6 ensemble (+0.9 GiB)
+    pass3_acoustic_redecode_enabled: bool = False  # opt-in Pass 3A unbroken 25-35s acoustic beam re-decode (#28 Phase 3)
+    pass3_beam_size: int = 3          # 2..4 Cohere beam search width for Pass 3A acoustic re-decode
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
     source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
     dual_subtitles_enabled: bool = False  # opt-in Live Translation Subtitles (#9, #25)
@@ -522,6 +524,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("speaker_collar_ms", 0, 400, 120),
             ("dual_context_lines", 0, 4, 2),
             ("pass3_window_s", 30, 60, 45),
+            ("pass3_beam_size", 2, 4, 3),
         ):
             if key in filtered:
                 val = filtered[key]
@@ -564,6 +567,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("pass3_refiner_enabled", False),
             ("pass3_speaker_recluster_enabled", False),
             ("pass3_speaker_ensemble_enabled", False),
+            ("pass3_acoustic_redecode_enabled", False),
         ):
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef

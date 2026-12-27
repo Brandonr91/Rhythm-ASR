@@ -82,6 +82,7 @@ from gui_config import (
 )
 from idle_watchdog import SustainedAudioTracker, should_auto_stop_idle
 from pass3_refiner import Pass3ApplyResult, Pass3JobResult, Pass3Refiner, copyedit_pass3_block_llm
+from pass3a_acoustic import Pass3AAcousticRedecoder, Pass3AJobResult, effective_pass3a_min_retention
 from pass3b_speaker import Pass3BSpeakerReclusterer, Pass3BSweepResult
 from refiner import DEFAULT_REFINER_DIR, TranscriptRefiner
 from replay_clip import AudioRingBuffer, RollingAudioSlotRing, save_replay_clip_files
@@ -600,6 +601,7 @@ class CaptureWorker(QObject):
             enabled=bool(
                 cfg.pass3_refiner_enabled
                 or (cfg.pass3_speaker_recluster_enabled and cfg.speaker_id_enabled)
+                or (cfg.pass3_acoustic_redecode_enabled and cfg.refiner_enabled)
             ),
             sample_rate=SAMPLE_RATE,
         )
@@ -911,6 +913,7 @@ class CaptureWorker(QObject):
                                 if (
                                     self.cfg.pass3_refiner_enabled
                                     or (self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled)
+                                    or (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)
                                 ):
                                     self.pass3_audio_ring.push(pcm_16k)
 
@@ -2069,6 +2072,7 @@ class OverlayApp(QObject):
     transcript_translated = Signal(int, str, str, int)
     transcript_translate_ready = Signal(int, str, int)
     pass3_block_ready = Signal(object)
+    pass3a_job_ready = Signal(object)
     pass3b_sweep_ready = Signal(object)
     speaker_polished = Signal(int, str, int)
     speaker_merged = Signal(str, str)
@@ -2173,6 +2177,16 @@ class OverlayApp(QObject):
             enabled=bool(self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled),
             ensemble_enabled=bool(self.cfg.pass3_speaker_ensemble_enabled),
         )
+        self.pass3a_redecoder = Pass3AAcousticRedecoder(
+            transcript=self.transcript,
+            audio_ring=self.worker.pass3_audio_ring,
+            refiner=self.refiner,
+            get_config=lambda: self.bridge_adapter.get_config(),
+            get_vocab_rules=lambda cfg_snap: self.transcript._get_vocab(cfg_snap),
+            on_job_ready=lambda res: self.pass3a_job_ready.emit(res),
+            enabled=bool(self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled),
+            beam_size=int(self.cfg.pass3_beam_size),
+        )
         self._sync_telemetry_callbacks()
         self._reminder_pending: bool = False
         self._reminder_ts: float = 0.0
@@ -2207,6 +2221,7 @@ class OverlayApp(QObject):
         self.transcript_translated.connect(self._on_transcript_translated)
         self.transcript_translate_ready.connect(self._on_llm_translate_ready)
         self.pass3_block_ready.connect(self._on_pass3_block_ready)
+        self.pass3a_job_ready.connect(self._on_pass3a_job_ready)
         self.pass3b_sweep_ready.connect(self._on_pass3b_sweep_ready)
         self.speaker_polished.connect(self._on_speaker_polished)
         self.speaker_merged.connect(self._on_speaker_merged)
@@ -2513,6 +2528,8 @@ class OverlayApp(QObject):
             self.pass3_refiner.start()
         if self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled:
             self.pass3b_reclusterer.start()
+        if self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled:
+            self.pass3a_redecoder.start()
         needs_local_ollama = (
             self.cfg.summary_provider == "ollama"
             and (
@@ -2832,6 +2849,7 @@ class OverlayApp(QObject):
         return False
 
     def reset_speakers(self) -> None:
+        self.pass3a_redecoder.bump_epoch()
         self.pass3b_reclusterer.bump_epoch()
         self.diarizer.clear_pending_utterances()
         self.diarizer.reset(keep_saved=True)
@@ -3035,6 +3053,7 @@ class OverlayApp(QObject):
     def clear_transcript(self) -> None:
         self.refiner.bump_epoch()
         self.pass3_refiner.bump_epoch()
+        self.pass3a_redecoder.bump_epoch()
         self.pass3b_reclusterer.bump_epoch()
         self.diarizer.clear_pending_utterances()
         self.transcript.clear()
@@ -3093,6 +3112,7 @@ class OverlayApp(QObject):
     def unload_gpu_models(self) -> None:
         """Release all loaded ONNX models from GPU VRAM while paused."""
         self.pass3_refiner.stop()
+        self.pass3a_redecoder.stop()
         self.pass3b_reclusterer.stop()
         if self.worker.running:
             self._flush_trailing_before_stop()
@@ -3235,6 +3255,7 @@ class OverlayApp(QObject):
         if self.worker.running or (session_gen and session_gen != self.worker.session_gen):
             return
         self.pass3_refiner.stop()
+        self.pass3a_redecoder.stop()
         self.pass3b_reclusterer.stop()
         self._flush_trailing_before_stop()
         self.worker.stop(emit_state=False)
@@ -3288,6 +3309,7 @@ class OverlayApp(QObject):
     def toggle_live(self) -> None:
         if self.worker.running:
             self.pass3_refiner.stop()
+            self.pass3a_redecoder.stop()
             self.pass3b_reclusterer.stop()
             self._flush_trailing_before_stop()
             self.worker.stop()
@@ -3310,6 +3332,7 @@ class OverlayApp(QObject):
         was_running = self.worker.running
         logger.info("Switching models (%s): stopping active workers and releasing old sessions", reason)
         self.pass3_refiner.stop()
+        self.pass3a_redecoder.stop()
         self.pass3b_reclusterer.stop()
         self.worker.stop()
 
@@ -3363,14 +3386,19 @@ class OverlayApp(QObject):
         else:
             self.worker.apply_live_engine_params()
 
-        # Sync Pass 3 ring & Pass 3B state before resuming live capture
+        # Sync Pass 3 ring, Pass 3A, & Pass 3B state before resuming live capture
         p3b_active = bool(cfg.pass3_speaker_recluster_enabled and cfg.speaker_id_enabled)
+        p3a_active = bool(cfg.pass3_acoustic_redecode_enabled and cfg.refiner_enabled)
         self.worker.pass3_audio_ring.configure(
-            enabled=bool(cfg.pass3_refiner_enabled or p3b_active)
+            enabled=bool(cfg.pass3_refiner_enabled or p3b_active or p3a_active)
         )
         self.pass3b_reclusterer.configure(
             enabled=p3b_active,
             ensemble_enabled=bool(cfg.pass3_speaker_ensemble_enabled),
+        )
+        self.pass3a_redecoder.configure(
+            enabled=p3a_active,
+            beam_size=int(cfg.pass3_beam_size),
         )
 
         gc.collect()
@@ -3426,6 +3454,7 @@ class OverlayApp(QObject):
             "translator_queue_depth": int(self.refiner._tr_q.qsize()),
             "turn_spans": len(self._turn_spans),
             "pass3_running": bool(self.pass3_refiner.is_running),
+            "pass3a_running": bool(self.pass3a_redecoder.is_running),
             "pass3b_running": bool(self.pass3b_reclusterer.is_running),
             "pass3b_ensemble_loaded": bool(self.pass3b_reclusterer.ensemble_loaded),
             "pass3_ring_slots": int(self.worker.pass3_audio_ring.slot_count),
@@ -3443,6 +3472,7 @@ class OverlayApp(QObject):
         self.diarizer.on_telemetry = cb
         self.refiner.on_telemetry = cb
         self.pass3_refiner.on_telemetry = cb
+        self.pass3a_redecoder.on_telemetry = cb
         self.pass3b_reclusterer.on_telemetry = cb
         attr_on = bool(self.telemetry.enabled and self._effective_attribution_trace())
         self.diarizer.debug_attribution_trace = attr_on
@@ -3474,6 +3504,8 @@ class OverlayApp(QObject):
             pass3_min_token_retention=float(self.cfg.pass3_min_token_retention),
             pass3_speaker_recluster_enabled=bool(self.cfg.pass3_speaker_recluster_enabled),
             pass3_speaker_ensemble_enabled=bool(self.cfg.pass3_speaker_ensemble_enabled),
+            pass3_acoustic_redecode_enabled=bool(self.cfg.pass3_acoustic_redecode_enabled),
+            pass3_beam_size=int(self.cfg.pass3_beam_size),
             speaker_id_enabled=bool(self.cfg.speaker_id_enabled),
             speaker_model=self.cfg.speaker_model,
             speaker_threshold=float(self.cfg.speaker_threshold),
@@ -3496,8 +3528,9 @@ class OverlayApp(QObject):
             seconds=int(self.cfg.replay_buffer_seconds),
         )
         p3b_active = bool(self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled)
+        p3a_active = bool(self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)
         self.worker.pass3_audio_ring.configure(
-            enabled=bool(self.cfg.pass3_refiner_enabled or p3b_active)
+            enabled=bool(self.cfg.pass3_refiner_enabled or p3b_active or p3a_active)
         )
         self.pass3_refiner.configure(
             enabled=bool(self.cfg.pass3_refiner_enabled),
@@ -3512,6 +3545,12 @@ class OverlayApp(QObject):
         )
         if p3b_active and self.worker.running:
             self.pass3b_reclusterer.start()
+        self.pass3a_redecoder.configure(
+            enabled=p3a_active,
+            beam_size=int(self.cfg.pass3_beam_size),
+        )
+        if p3a_active and self.worker.running:
+            self.pass3a_redecoder.start()
         prev_dual = bool(self.refiner.dual_subtitles_enabled)
         prev_tgt = self.refiner.target_language
         prev_src = self.refiner.source_language
@@ -4049,6 +4088,8 @@ class OverlayApp(QObject):
                 self._render_buffer()
         if entry_idx >= 0:
             self.transcript.mark_pass2_settled(entry_idx)
+            if self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled:
+                self.pass3a_redecoder.notify()
             if self.cfg.pass3_refiner_enabled:
                 self.pass3_refiner.notify()
 
@@ -4056,8 +4097,104 @@ class OverlayApp(QObject):
         if job_epoch != self.refiner.current_epoch() or entry_idx < 0:
             return
         self.transcript.mark_pass2_settled(entry_idx)
+        if self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled:
+            self.pass3a_redecoder.notify()
         if self.cfg.pass3_refiner_enabled:
             self.pass3_refiner.notify()
+
+    def _on_pass3a_job_ready(self, job: object) -> None:
+        if not isinstance(job, Pass3AJobResult):
+            return
+        try:
+            if job.epoch != self.pass3a_redecoder.current_epoch():
+                return
+            if not (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled):
+                return
+            if job.status in ("busy", "yielded", "error", "stale"):
+                return
+            tr_mode = str(getattr(self.cfg, "dual_translator", "auto") or "auto").strip().lower()
+            ref_obj = getattr(self, "refiner", None)
+            has_llm_tr = (ref_obj is None) or (getattr(ref_obj, "llm_translate_fn", None) is not None)
+            can_retranslate = (
+                bool(self.cfg.dual_subtitles_enabled)
+                and tr_mode in ("auto", "local_llm")
+                and has_llm_tr
+            )
+            should_clear_tr = can_retranslate and bool(getattr(self.cfg, "dual_log_translations", True))
+            if job.status == "rejected":
+                marked = self.transcript.mark_pass3a_done(
+                    job.start_idx,
+                    job.end_idx,
+                    expected_speaker=job.speaker,
+                    expected_texts=job.orig_texts,
+                )
+                res = Pass3ApplyResult(
+                    applied=False,
+                    changed=False,
+                    rejected_reason=job.reason or ("concurrent_change" if marked == 0 else "rejected"),
+                    start_idx=job.start_idx,
+                    end_idx=job.end_idx,
+                )
+            else:
+                eff_min_ret = effective_pass3a_min_retention(self.cfg.pass3_min_token_retention)
+                res = self.transcript.apply_pass3_block(
+                    job.start_idx,
+                    job.end_idx,
+                    job.candidate_text,
+                    self.cfg,
+                    expected_speaker=job.speaker,
+                    expected_texts=job.orig_texts,
+                    clear_translations=should_clear_tr,
+                    stage="pass3a",
+                    min_retention_override=eff_min_ret,
+                )
+            if res.changed:
+                if self.settings_win and self.settings_win.isVisible():
+                    self.settings_win.schedule_transcript_sync()
+                self._publish_transcript_event(res.ws_action or "remap")
+                if can_retranslate:
+                    for tail_idx in res.affected_group_tails:
+                        self._submit_grouped_or_entry_translation(
+                            tail_idx,
+                            force_tail=True,
+                            force_retranslate=True,
+                        )
+                if self.cfg.keyword_watch_enabled and res.updated_text:
+                    self._check_keyword_watch_turn(
+                        res.start_idx,
+                        res.updated_text,
+                        fallback_speaker=job.speaker,
+                        body_only=False,
+                    )
+            if self.cfg.pass3_refiner_enabled:
+                self.pass3_refiner.notify()
+            if self.telemetry.enabled:
+                final_status = (
+                    "applied"
+                    if res.changed
+                    else ("unchanged" if res.applied else "rejected")
+                )
+                metrics_map = dict(res.metrics) if res.metrics else (job.metrics or {})
+                self.telemetry.emit_pass3a_job(
+                    start_idx=int(job.start_idx),
+                    end_idx=int(job.end_idx),
+                    entry_count=int(job.end_idx - job.start_idx + 1),
+                    epoch=int(job.epoch),
+                    status=final_status,
+                    reason=str(res.rejected_reason or job.reason),
+                    changed=bool(res.changed),
+                    infer_ms=float(job.infer_ms),
+                    audio_dur_s=float(job.audio_dur_s),
+                    beam_size=int(job.beam_size),
+                    orig_words=len(job.combined_orig.split()),
+                    cand_words=len(job.candidate_text.split()),
+                    token_retention=float(metrics_map.get("token_retention", 0.0)),
+                    word_delta_pct=float(metrics_map.get("word_delta_pct", 0.0)),
+                    ws_action=str(res.ws_action),
+                    model=str(job.model),
+                )
+        finally:
+            self.pass3a_redecoder.release_dispatched(job.start_idx, job.end_idx, job.epoch)
 
     def _on_pass3_block_ready(self, job: object) -> None:
         if not isinstance(job, Pass3JobResult):
@@ -4596,6 +4733,7 @@ class OverlayApp(QObject):
         self.web_bridge.stop()
         self.standby_watchdog.stop()
         self.pass3_refiner.stop()
+        self.pass3a_redecoder.stop()
         self.pass3b_reclusterer.stop()
         self.worker.stop()
         self.worker.replay_buf.clear()

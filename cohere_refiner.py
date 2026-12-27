@@ -305,6 +305,33 @@ class _CohereTokenizer:
         return text.strip()
 
 
+def _log_softmax_1d(logits_1d: np.ndarray) -> np.ndarray:
+    """Numerically stable float32 log-softmax over a 1D vocabulary logit vector."""
+    x = np.asarray(logits_1d, dtype=np.float32).reshape(-1)
+    m = float(np.max(x))
+    shifted = x - m
+    lse = float(np.log(np.sum(np.exp(shifted), dtype=np.float64)))
+    return (shifted - lse).astype(np.float32, copy=False)
+
+
+def _beam_length_norm(log_prob: float, length: int, alpha: float = 0.6) -> float:
+    """Wu et al. (GNMT) length-normalized beam score."""
+    denom = ((5.0 + float(max(1, int(length)))) / 6.0) ** float(alpha)
+    return float(log_prob) / denom
+
+
+def _select_top_k_indices(arr_1d: np.ndarray, k: int) -> np.ndarray:
+    """Return indices of top-k largest entries in descending order in O(V) time."""
+    n = int(arr_1d.size)
+    if n == 0 or k <= 0:
+        return np.empty((0,), dtype=np.int64)
+    kk = min(n, int(k))
+    if kk >= n:
+        return np.argsort(-arr_1d)
+    part = np.argpartition(-arr_1d, kk - 1)[:kk]
+    return part[np.argsort(-arr_1d[part])]
+
+
 def _ort_type_to_numpy(ort_type: str) -> Any:
     return np.float16 if "float16" in ort_type else np.float32
 
@@ -785,12 +812,374 @@ class CohereTranscribeOnnx:
 
         return self._tok.decode(generated)
 
+    def _recognize_chunk_cpu_beam(
+        self,
+        feats: np.ndarray,
+        max_new_tokens: int,
+        beam_size: int = 3,
+        prompt_ids: list[int] | None = None,
+        deadline: float | None = None,
+        cancel_evt: threading.Event | None = None,
+        yield_check: Any = None,
+    ) -> str:
+        """Single-encode, sequential B=1 KV-cached beam search on CPU (for fixed-batch Cohere ONNX)."""
+        assert self._enc is not None and self._dec is not None and self._tok is not None
+        k_beams = max(2, min(4, int(beam_size)))
+        if cancel_evt is not None and cancel_evt.is_set():
+            raise InterruptedError("Cohere CPU beam decode cancelled")
+        if yield_check is not None and yield_check():
+            raise InterruptedError("Cohere CPU beam decode yielded to Pass 2")
+
+        enc_hidden = self._enc.run([self._enc_out_name], {"input_features": feats})[0]
+        if deadline is not None and time.perf_counter() > deadline:
+            raise TimeoutError("Cohere CPU beam encode exceeded timeout")
+        if enc_hidden.dtype != self._dec_enc_dtype:
+            enc_hidden = enc_hidden.astype(self._dec_enc_dtype, copy=False)
+
+        dec_out_names = ["logits", *[spec[1] for spec in self._kv_specs]]
+        if self._empty_kv_cpu and len(self._empty_kv_cpu) == len(self._kv_specs):
+            kv_init: dict[str, np.ndarray] = dict(self._empty_kv_cpu)
+        else:
+            kv_init = {
+                in_name: np.zeros((1, heads, 0, hdim), dtype=dt)
+                for in_name, _out_name, heads, hdim, dt in self._kv_specs
+            }
+
+        pids = prompt_ids if prompt_ids is not None else self._prompt_ids
+        eos_id = self._tok.eos_id
+        nospeech_id = self._tok.nospeech_id
+        feeds0: dict[str, Any] = {
+            "input_ids": np.array([pids], dtype=np.int64),
+            "encoder_hidden_states": enc_hidden,
+        }
+        feeds0.update(kv_init)
+        outs0 = self._dec.run(dec_out_names, feeds0)
+        lp0 = _log_softmax_1d(outs0[0][0, -1])
+        top0 = _select_top_k_indices(lp0, k_beams + 2)
+        if top0.size == 0 or int(top0[0]) in (eos_id, nospeech_id):
+            return ""
+        base_kv = {
+            in_name: outs0[idx]
+            for idx, (in_name, _out_name, _h, _d, _dt) in enumerate(self._kv_specs, start=1)
+        }
+        enc_kv_const = {in_name: base_kv[in_name] for in_name, *_ in self._enc_kv_specs}
+        dec_kv_0 = {in_name: base_kv[in_name] for in_name, *_ in self._dec_kv_specs}
+        dec_only_out_names = ["logits", *[spec[1] for spec in self._dec_kv_specs]]
+
+        active: list[tuple[float, list[int], dict[str, np.ndarray]]] = []
+        finished: list[tuple[float, list[int]]] = []
+        salvaged: list[tuple[float, list[int]]] = []
+        for tid_np in top0:
+            tid = int(tid_np)
+            if tid == nospeech_id:
+                continue
+            sc = float(lp0[tid])
+            if tid == eos_id:
+                continue
+            active.append((sc, [tid], dec_kv_0))
+            if len(active) >= k_beams:
+                break
+        if not active:
+            return ""
+
+        step_buf = np.empty((1, 1), dtype=np.int64)
+        for step in range(max_new_tokens - 1):
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise InterruptedError("Cohere CPU beam decode cancelled")
+            if yield_check is not None and yield_check():
+                raise InterruptedError("Cohere CPU beam decode yielded to Pass 2")
+            if deadline is not None and time.perf_counter() > deadline:
+                raise TimeoutError("Cohere CPU beam decode exceeded timeout")
+
+            step_cands: list[tuple[float, bool, list[int], dict[str, np.ndarray] | None]] = []
+            for b_score, b_toks, b_dec_kv in active:
+                step_buf[0, 0] = b_toks[-1]
+                feeds: dict[str, Any] = {
+                    "input_ids": step_buf,
+                    "encoder_hidden_states": enc_hidden,
+                }
+                feeds.update(enc_kv_const)
+                feeds.update(b_dec_kv)
+                outs = self._dec.run(dec_only_out_names, feeds)
+                lp = _log_softmax_1d(outs[0][0, -1])
+                new_dec_kv = {
+                    in_name: outs[idx]
+                    for idx, (in_name, _out_name, _h, _d, _dt) in enumerate(self._dec_kv_specs, start=1)
+                }
+                for tid_np in _select_top_k_indices(lp, k_beams + 2):
+                    tid = int(tid_np)
+                    new_sc = b_score + float(lp[tid])
+                    if tid == eos_id or tid == nospeech_id:
+                        step_cands.append((new_sc, True, b_toks, None))
+                        continue
+                    nxt_toks = b_toks + [tid]
+                    trim = self._repetition_loop_trim_len(nxt_toks)
+                    if trim > 0:
+                        keep_n = len(nxt_toks) - trim
+                        if keep_n >= 4:
+                            salvaged.append((new_sc, nxt_toks[:keep_n]))
+                        continue
+                    step_cands.append((new_sc, False, nxt_toks, new_dec_kv))
+            if not step_cands:
+                active = []
+                break
+            step_cands.sort(key=lambda item: _beam_length_norm(item[0], len(item[2])), reverse=True)
+            next_active: list[tuple[float, list[int], dict[str, np.ndarray]]] = []
+            for rank_i, (cand_sc, is_eos, cand_toks, cand_kv) in enumerate(step_cands):
+                if is_eos:
+                    if rank_i < k_beams:
+                        finished.append((cand_sc, cand_toks))
+                else:
+                    if len(next_active) < k_beams and cand_kv is not None:
+                        next_active.append((cand_sc, cand_toks, cand_kv))
+                if len(next_active) >= k_beams and rank_i >= k_beams - 1:
+                    break
+            active = next_active
+            if not active:
+                break
+            if len(finished) >= k_beams:
+                finished.sort(key=lambda item: _beam_length_norm(item[0], len(item[1])), reverse=True)
+                worst_fin = _beam_length_norm(finished[k_beams - 1][0], len(finished[k_beams - 1][1]))
+                best_act_ub = _beam_length_norm(active[0][0], max_new_tokens)
+                if worst_fin >= best_act_ub:
+                    break
+
+        pool = list(finished) + [(s, t) for s, t, _ in active]
+        if not pool:
+            pool = salvaged
+        if not pool:
+            return ""
+        best_toks = max(pool, key=lambda item: _beam_length_norm(item[0], len(item[1])))[1]
+        return self._tok.decode(best_toks)
+
+    def _recognize_chunk_cuda_beam(
+        self,
+        feats: np.ndarray,
+        max_new_tokens: int,
+        beam_size: int = 3,
+        prompt_ids: list[int] | None = None,
+        prompt_arr: np.ndarray | None = None,
+        deadline: float | None = None,
+        cancel_evt: threading.Event | None = None,
+        yield_check: Any = None,
+    ) -> str:
+        """Single-encode, GPU-resident sequential B=1 KV-cached beam search on CUDA."""
+        assert self._enc is not None and self._dec is not None and self._tok is not None and self._ort is not None
+        ort = self._ort
+        k_beams = max(2, min(4, int(beam_size)))
+        dec_specs = self._dec_kv_specs
+        enc_specs = self._enc_kv_specs
+        n_dec = len(dec_specs)
+        eos_id = self._tok.eos_id
+        nospeech_id = self._tok.nospeech_id
+        dec_in_names = tuple(spec[0] for spec in dec_specs)
+        dec_out_names = self._dec_out_names or tuple(spec[1] for spec in dec_specs)
+        logits_ov = self._logits_cpu_ov
+        logits_buf = self._logits_cpu_buf
+
+        if cancel_evt is not None and cancel_evt.is_set():
+            raise InterruptedError("Cohere CUDA beam decode cancelled")
+        if yield_check is not None and yield_check():
+            raise InterruptedError("Cohere CUDA beam decode yielded to Pass 2")
+
+        self._call_count += 1
+        do_shrink = (
+            self._shrink_run_opts is not None
+            and (self._shrink_next or (self._call_count % 8) == 0)
+        )
+        self._shrink_next = False
+        enc_run_opts = self._shrink_run_opts if do_shrink else None
+        enc_io = None
+        io_prefill = None
+        live_step_ios: set[Any] = set()
+        try:
+            feats_c = np.ascontiguousarray(feats)
+            if self._enc_out_dtype == self._dec_enc_dtype:
+                enc_io = self._enc.io_binding()
+                enc_io.bind_cpu_input("input_features", feats_c)
+                enc_io.bind_output(self._enc_out_name, "cuda", 0)
+                if enc_run_opts is not None:
+                    self._enc.run_with_iobinding(enc_io, run_options=enc_run_opts)
+                else:
+                    self._enc.run_with_iobinding(enc_io)
+                enc_hidden_ov = enc_io.get_outputs()[0]
+            else:
+                enc_hidden = self._enc.run(
+                    [self._enc_out_name], {"input_features": feats_c}, run_options=enc_run_opts
+                )[0]
+                enc_hidden = np.ascontiguousarray(enc_hidden.astype(self._dec_enc_dtype, copy=False))
+                enc_hidden_ov = ort.OrtValue.ortvalue_from_numpy(enc_hidden, "cuda", 0)
+
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise InterruptedError("Cohere CUDA beam decode cancelled")
+            if yield_check is not None and yield_check():
+                raise InterruptedError("Cohere CUDA beam decode yielded to Pass 2")
+            if deadline is not None and time.perf_counter() > deadline:
+                raise TimeoutError("Cohere CUDA beam encode exceeded timeout")
+
+            # Step 0 prefill once (shared encoder KV + initial prompt decoder KV)
+            io_prefill = self._dec.io_binding()
+            if prompt_arr is None:
+                pids = prompt_ids if prompt_ids is not None else self._prompt_ids
+                prompt_arr = np.ascontiguousarray(np.array([pids], dtype=np.int64))
+            io_prefill.bind_cpu_input("input_ids", prompt_arr)
+            io_prefill.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
+            expected_kv_len = n_dec + len(enc_specs)
+            if len(self._empty_kv_ovs) == expected_kv_len:
+                for in_name, ov_z in self._empty_kv_ovs:
+                    io_prefill.bind_ortvalue_input(in_name, ov_z)
+            else:
+                for in_name, _out_name, heads, hdim, dt in (*dec_specs, *enc_specs):
+                    ov_z = ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, 0, hdim), dtype=dt), "cuda", 0)
+                    io_prefill.bind_ortvalue_input(in_name, ov_z)
+            io_prefill.bind_output("logits", "cpu")
+            for _in_name, out_name, _h, _d, _dt in (*dec_specs, *enc_specs):
+                io_prefill.bind_output(out_name, "cuda", 0)
+            if enc_run_opts is not None:
+                self._dec.run_with_iobinding(io_prefill, run_options=enc_run_opts)
+            else:
+                self._dec.run_with_iobinding(io_prefill)
+            prefill_outs = io_prefill.get_outputs()
+            lp0 = _log_softmax_1d(prefill_outs[0].numpy()[0, -1])
+            top0 = _select_top_k_indices(lp0, k_beams + 2)
+            if top0.size == 0 or int(top0[0]) in (eos_id, nospeech_id):
+                return ""
+
+            dec_kv_0 = list(prefill_outs[1 : 1 + n_dec])
+            enc_kv_ovs = list(prefill_outs[1 + n_dec :])
+
+            # Active beam tuple: (cum_log_prob, token_ids, dec_kv_ovs, owner_io_or_none)
+            active: list[tuple[float, list[int], list[Any], Any]] = []
+            finished: list[tuple[float, list[int]]] = []
+            salvaged: list[tuple[float, list[int]]] = []
+            for tid_np in top0:
+                tid = int(tid_np)
+                if tid in (eos_id, nospeech_id):
+                    continue
+                active.append((float(lp0[tid]), [tid], dec_kv_0, None))
+                if len(active) >= k_beams:
+                    break
+            if not active:
+                return ""
+
+            for step in range(max_new_tokens - 1):
+                if cancel_evt is not None and cancel_evt.is_set():
+                    raise InterruptedError("Cohere CUDA beam decode cancelled")
+                if yield_check is not None and yield_check():
+                    raise InterruptedError("Cohere CUDA beam decode yielded to Pass 2")
+                if deadline is not None and time.perf_counter() > deadline:
+                    raise TimeoutError("Cohere CUDA beam decode exceeded timeout")
+
+                step_cands: list[tuple[float, bool, list[int], list[Any] | None, Any]] = []
+                step_created_ios: list[Any] = []
+                for b_score, b_toks, b_dec_kv, _b_owner in active:
+                    io_step = self._dec.io_binding()
+                    live_step_ios.add(io_step)
+                    step_created_ios.append(io_step)
+                    tok_arr = np.array([[b_toks[-1]]], dtype=np.int64)
+                    io_step.bind_cpu_input("input_ids", tok_arr)
+                    io_step.bind_ortvalue_input("encoder_hidden_states", enc_hidden_ov)
+                    for k_enc, (in_name, *_rest) in enumerate(enc_specs):
+                        io_step.bind_ortvalue_input(in_name, enc_kv_ovs[k_enc])
+                    for k_dec, in_name in enumerate(dec_in_names):
+                        io_step.bind_ortvalue_input(in_name, b_dec_kv[k_dec])
+                    if logits_ov is not None and logits_buf is not None:
+                        io_step.bind_ortvalue_output("logits", logits_ov)
+                    else:
+                        io_step.bind_output("logits", "cpu")
+                    for out_name in dec_out_names:
+                        io_step.bind_output(out_name, "cuda", 0)
+
+                    self._dec.run_with_iobinding(io_step)
+                    step_outs = io_step.get_outputs()
+                    io_step.clear_binding_inputs()
+                    if logits_ov is not None and logits_buf is not None:
+                        lp = _log_softmax_1d(logits_buf[0, 0])
+                    else:
+                        lp = _log_softmax_1d(step_outs[0].numpy()[0, -1])
+                    step_kv = list(step_outs[1:])
+
+                    for tid_np in _select_top_k_indices(lp, k_beams + 2):
+                        tid = int(tid_np)
+                        new_sc = b_score + float(lp[tid])
+                        if tid == eos_id or tid == nospeech_id:
+                            step_cands.append((new_sc, True, b_toks, None, None))
+                            continue
+                        nxt_toks = b_toks + [tid]
+                        trim = self._repetition_loop_trim_len(nxt_toks)
+                        if trim > 0:
+                            keep_n = len(nxt_toks) - trim
+                            if keep_n >= 4:
+                                salvaged.append((new_sc, nxt_toks[:keep_n]))
+                            continue
+                        step_cands.append((new_sc, False, nxt_toks, step_kv, io_step))
+
+                prev_owners = {b[3] for b in active if b[3] is not None}
+                next_active: list[tuple[float, list[int], list[Any], Any]] = []
+                if step_cands:
+                    step_cands.sort(key=lambda item: _beam_length_norm(item[0], len(item[2])), reverse=True)
+                    for rank_i, (cand_sc, is_eos, cand_toks, cand_kv, cand_io) in enumerate(step_cands):
+                        if is_eos:
+                            if rank_i < k_beams:
+                                finished.append((cand_sc, cand_toks))
+                        else:
+                            if len(next_active) < k_beams and cand_kv is not None:
+                                next_active.append((cand_sc, cand_toks, cand_kv, cand_io))
+                        if len(next_active) >= k_beams and rank_i >= k_beams - 1:
+                            break
+                kept_owners = {b[3] for b in next_active if b[3] is not None}
+                for dead_io in (prev_owners | set(step_created_ios)) - kept_owners:
+                    try:
+                        dead_io.clear_binding_inputs()
+                        dead_io.clear_binding_outputs()
+                    except Exception:
+                        pass
+                    live_step_ios.discard(dead_io)
+                active = next_active
+                if not active:
+                    break
+                if len(finished) >= k_beams:
+                    finished.sort(key=lambda item: _beam_length_norm(item[0], len(item[1])), reverse=True)
+                    worst_fin = _beam_length_norm(finished[k_beams - 1][0], len(finished[k_beams - 1][1]))
+                    best_act_ub = _beam_length_norm(active[0][0], max_new_tokens)
+                    if worst_fin >= best_act_ub:
+                        break
+
+            pool = list(finished) + [(s, t) for s, t, _, _ in active]
+            if not pool:
+                pool = salvaged
+            if not pool:
+                return ""
+            best_toks = max(pool, key=lambda item: _beam_length_norm(item[0], len(item[1])))[1]
+            return self._tok.decode(best_toks)
+        finally:
+            for io_b in list(live_step_ios):
+                try:
+                    io_b.clear_binding_inputs()
+                    io_b.clear_binding_outputs()
+                except Exception:
+                    pass
+            live_step_ios.clear()
+            for io_b in (io_prefill, enc_io):
+                if io_b is not None:
+                    try:
+                        io_b.clear_binding_inputs()
+                        io_b.clear_binding_outputs()
+                    except Exception:
+                        pass
+            # Always schedule CUDA BFC arena shrinkage after multi-beam decode (even on early yield)
+            if self._shrink_run_opts is not None:
+                self._shrink_next = True
+
     def _recognize_chunk(
         self,
         pcm_16k: np.ndarray,
         prompt_ids: list[int] | None = None,
         prompt_arr: np.ndarray | None = None,
         deadline: float | None = None,
+        beam_size: int = 1,
+        cancel_evt: threading.Event | None = None,
+        yield_check: Any = None,
     ) -> str:
         assert self._enc is not None and self._dec is not None and self._tok is not None
         feats = extract_cohere_features(pcm_16k)
@@ -799,6 +1188,29 @@ class CohereTranscribeOnnx:
 
         dur_s = pcm_16k.size / float(SAMPLE_RATE)
         max_new_tokens = min(384, max(28, int(dur_s * 9.5) + 20))
+        b_sz = max(1, min(4, int(beam_size)))
+
+        if b_sz >= 2:
+            if self.active_provider == "CUDAExecutionProvider" and self._ort is not None:
+                return self._recognize_chunk_cuda_beam(
+                    feats,
+                    max_new_tokens,
+                    beam_size=b_sz,
+                    prompt_ids=prompt_ids,
+                    prompt_arr=prompt_arr,
+                    deadline=deadline,
+                    cancel_evt=cancel_evt,
+                    yield_check=yield_check,
+                )
+            return self._recognize_chunk_cpu_beam(
+                feats,
+                max_new_tokens,
+                beam_size=b_sz,
+                prompt_ids=prompt_ids,
+                deadline=deadline,
+                cancel_evt=cancel_evt,
+                yield_check=yield_check,
+            )
 
         if self.active_provider == "CUDAExecutionProvider" and self._ort is not None:
             return self._recognize_chunk_cuda_iobinding(
@@ -817,6 +1229,9 @@ class CohereTranscribeOnnx:
         *,
         language: str | None = None,
         deadline: float | None = None,
+        beam_size: int = 1,
+        cancel_evt: threading.Event | None = None,
+        yield_check: Any = None,
     ) -> str:
         audio = pcm_16k.astype(np.float32, copy=False).reshape(-1)
         if audio.size == 0:
@@ -831,9 +1246,21 @@ class CohereTranscribeOnnx:
             parr = self._resolve_prompt_array(language)
             parts: list[str] = []
             for ch in chunks:
+                if cancel_evt is not None and cancel_evt.is_set():
+                    raise InterruptedError("Cohere decode cancelled")
+                if yield_check is not None and yield_check():
+                    raise InterruptedError("Cohere decode yielded to Pass 2")
                 if deadline is not None and time.perf_counter() > deadline:
                     raise TimeoutError("Cohere chunk loop exceeded refine_timeout_s")
-                txt = self._recognize_chunk(ch, prompt_ids=pids, prompt_arr=parr, deadline=deadline).strip()
+                txt = self._recognize_chunk(
+                    ch,
+                    prompt_ids=pids,
+                    prompt_arr=parr,
+                    deadline=deadline,
+                    beam_size=beam_size,
+                    cancel_evt=cancel_evt,
+                    yield_check=yield_check,
+                ).strip()
                 if txt:
                     parts.append(txt)
             return _join_chunk_transcripts(parts)

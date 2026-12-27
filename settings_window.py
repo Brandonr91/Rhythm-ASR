@@ -1997,6 +1997,27 @@ class SettingsWindow(QWidget):
             self.pass3b_ensemble_switch,
             subtitle="Opt-in ReDimNet2+ & ReDimNet2-B6 consensus (+0.9 GB VRAM when ReDimNet2B6.onnx is installed)",
         )
+        self.pass3a_redecode_switch = self._new_switch(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "30s Acoustic Beam Re-Decode (Pass 3A)",
+            self.pass3a_redecode_switch,
+            subtitle="Re-decodes unbroken 25-35s spans from 5x60s RAM ring with beam search & Pass 2 preemption",
+        )
+        pass3a_beam_row = QWidget()
+        pass3a_beam_lay = QHBoxLayout(pass3a_beam_row)
+        pass3a_beam_lay.setContentsMargins(0, 0, 0, 0)
+        pass3a_beam_lay.setSpacing(6)
+        self.pass3a_beam_btns: list[tuple[int, IOSPillToggle]] = []
+        for b_val in (2, 3, 4):
+            bbtn = IOSPillToggle(f"Beam {b_val}", tint=True)
+            bbtn.clicked.connect(lambda _checked=False, b=b_val: self._set_pass3_beam_size(b))
+            pass3a_beam_lay.addWidget(bbtn)
+            self.pass3a_beam_btns.append((b_val, bbtn))
+        adv_ref_card.add_row(
+            "Pass 3A Beam Width",
+            pass3a_beam_row,
+            subtitle="Cohere beam search width (2 to 4; ~15-25 MB transient KV cache, yields to Pass 2)",
+        )
         self.btn_reset_ref_adv = QPushButton("Reset to Calibrated Defaults")
         self.btn_reset_ref_adv.setObjectName("compactPillBtn")
         self.btn_reset_ref_adv.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3537,8 +3558,11 @@ class SettingsWindow(QWidget):
         self.pass3_retention_spin.setValue(float(cfg.pass3_min_token_retention))
         p3b_on = bool(getattr(cfg, "pass3_speaker_recluster_enabled", False))
         p3b_ens = bool(getattr(cfg, "pass3_speaker_ensemble_enabled", False))
+        p3a_on = bool(getattr(cfg, "pass3_acoustic_redecode_enabled", False))
+        p3a_beam = max(2, min(4, int(getattr(cfg, "pass3_beam_size", 3) or 3)))
         self.pass3b_recluster_switch.set_checked_instant(p3b_on)
         self.pass3b_ensemble_switch.set_checked_instant(p3b_ens)
+        self.pass3a_redecode_switch.set_checked_instant(p3a_on)
         ref_on = bool(cfg.refiner_enabled)
         p3_on = bool(cfg.pass3_refiner_enabled)
         self.overlay_polish_switch.setEnabled(ref_on)
@@ -3548,15 +3572,21 @@ class SettingsWindow(QWidget):
         self.pass3_retention_spin.setEnabled(p3_on)
         self.pass3b_recluster_switch.setEnabled(bool(cfg.speaker_id_enabled))
         self.pass3b_ensemble_switch.setEnabled(bool(cfg.speaker_id_enabled) and p3b_on)
+        self.pass3a_redecode_switch.setEnabled(ref_on)
+        for b_val, bbtn in self.pass3a_beam_btns:
+            bbtn.setEnabled(ref_on and p3a_on)
+            bbtn.setChecked(p3a_beam == b_val)
         for preset_s, pbtn in self.pass3_preset_btns:
             pbtn.setEnabled(p3_on)
             pbtn.setChecked(p3_win == preset_s)
-        self.btn_reset_ref_adv.setEnabled(ref_on or p3_on or p3b_on or p3b_ens)
+        self.btn_reset_ref_adv.setEnabled(ref_on or p3_on or p3b_on or p3b_ens or p3a_on)
         p3_parts = []
+        if p3a_on and ref_on:
+            p3_parts.append(f"3A b{p3a_beam}")
+        if p3b_on and bool(cfg.speaker_id_enabled):
+            p3_parts.append("3B+B6" if p3b_ens else "3B")
         if p3_on:
             p3_parts.append(f"3C {p3_win}s")
-        if p3b_on:
-            p3_parts.append("3B+B6" if p3b_ens else "3B")
         p3_tag = ("Pass " + " & ".join(p3_parts)) if p3_parts else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
             f"{float(cfg.refiner_timeout_s):.1f}s timeout · {float(cfg.refiner_min_word_retention):.2f} retention · {p3_tag}"
@@ -3766,6 +3796,7 @@ class SettingsWindow(QWidget):
         cfg.refiner_model = str(self.refiner_model_combo.currentData() or "tdt-v3")
         cfg.refiner_precision = str(self.refiner_prec_combo.currentData() or "fp32")
         save_config(cfg)
+        self.ctrl.pass3a_redecoder.bump_epoch()
         self.ctrl.refiner.configure(
             provider=cfg.provider,
             model_kind=cfg.refiner_model,
@@ -3801,6 +3832,9 @@ class SettingsWindow(QWidget):
         cfg.pass3_min_token_retention = round(float(self.pass3_retention_spin.value()), 2)
         cfg.pass3_speaker_recluster_enabled = self.pass3b_recluster_switch.isChecked()
         cfg.pass3_speaker_ensemble_enabled = self.pass3b_ensemble_switch.isChecked()
+        cfg.pass3_acoustic_redecode_enabled = self.pass3a_redecode_switch.isChecked()
+        p3a_beam = max(2, min(4, int(getattr(cfg, "pass3_beam_size", 3) or 3)))
+        cfg.pass3_beam_size = p3a_beam
         self.overlay_polish_switch.setEnabled(cfg.refiner_enabled)
         self.refiner_timeout_spin.setEnabled(cfg.refiner_enabled)
         self.refiner_retention_spin.setEnabled(cfg.refiner_enabled)
@@ -3808,6 +3842,10 @@ class SettingsWindow(QWidget):
         self.pass3_retention_spin.setEnabled(cfg.pass3_refiner_enabled)
         self.pass3b_recluster_switch.setEnabled(bool(cfg.speaker_id_enabled))
         self.pass3b_ensemble_switch.setEnabled(bool(cfg.speaker_id_enabled) and cfg.pass3_speaker_recluster_enabled)
+        self.pass3a_redecode_switch.setEnabled(cfg.refiner_enabled)
+        for b_val, bbtn in self.pass3a_beam_btns:
+            bbtn.setEnabled(cfg.refiner_enabled and cfg.pass3_acoustic_redecode_enabled)
+            bbtn.setChecked(p3a_beam == b_val)
         for preset_s, pbtn in self.pass3_preset_btns:
             pbtn.setEnabled(cfg.pass3_refiner_enabled)
             pbtn.setChecked(cfg.pass3_window_s == preset_s)
@@ -3816,12 +3854,15 @@ class SettingsWindow(QWidget):
             or cfg.pass3_refiner_enabled
             or cfg.pass3_speaker_recluster_enabled
             or cfg.pass3_speaker_ensemble_enabled
+            or cfg.pass3_acoustic_redecode_enabled
         )
         p3_parts = []
+        if cfg.pass3_acoustic_redecode_enabled and cfg.refiner_enabled:
+            p3_parts.append(f"3A b{p3a_beam}")
+        if cfg.pass3_speaker_recluster_enabled and bool(cfg.speaker_id_enabled):
+            p3_parts.append("3B+B6" if cfg.pass3_speaker_ensemble_enabled else "3B")
         if cfg.pass3_refiner_enabled:
             p3_parts.append(f"3C {cfg.pass3_window_s}s")
-        if cfg.pass3_speaker_recluster_enabled:
-            p3_parts.append("3B+B6" if cfg.pass3_speaker_ensemble_enabled else "3B")
         p3_tag = ("Pass " + " & ".join(p3_parts)) if p3_parts else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
             f"{cfg.refiner_timeout_s:.1f}s timeout · {cfg.refiner_min_word_retention:.2f} retention · {p3_tag}"
@@ -3849,6 +3890,7 @@ class SettingsWindow(QWidget):
         )
         self._sync_dual_trans_subtitle(cfg)
         if not cfg.refiner_enabled:
+            self.ctrl.pass3a_redecoder.stop()
             self.ctrl.refiner.unload()
             gc.collect()
         cfg.flow_mode = str(self.flow_combo.currentData() or "rollup")
@@ -4125,6 +4167,15 @@ class SettingsWindow(QWidget):
             for preset_s, pbtn in self.pass3_preset_btns:
                 pbtn.setChecked(preset_s == target)
 
+    def _set_pass3_beam_size(self, beam_size: int) -> None:
+        if self._syncing:
+            return
+        target = max(2, min(4, int(beam_size)))
+        self.ctrl.cfg.pass3_beam_size = target
+        for b_val, bbtn in self.pass3a_beam_btns:
+            bbtn.setChecked(b_val == target)
+        self._on_captions_changed()
+
     def _reset_advanced_refiner_defaults(self) -> None:
         cfg = self.ctrl.cfg
         cfg.refiner_timeout_s = 6.0
@@ -4133,6 +4184,8 @@ class SettingsWindow(QWidget):
         cfg.pass3_min_token_retention = 0.78
         cfg.pass3_speaker_recluster_enabled = False
         cfg.pass3_speaker_ensemble_enabled = False
+        cfg.pass3_acoustic_redecode_enabled = False
+        cfg.pass3_beam_size = 3
         self.ctrl.apply_overlay_settings()
         self.refresh()
 

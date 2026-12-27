@@ -3740,9 +3740,9 @@ def _test_pass3_phase1() -> None:
     ring.configure(enabled=False)
     assert ring.allocated_bytes == 0 and ring.slot_count == 0
 
-    # 2. Config clamping & 113/113 cross-surface parity
+    # 2. Config clamping & 115/115 cross-surface parity
     all_cfg_keys = {f.name for f in fields(gui_config.OverlayConfig)}
-    assert len(all_cfg_keys) == 113, f"Expected 113 config keys for CONTRACTS@v1.18, got {len(all_cfg_keys)}"
+    assert len(all_cfg_keys) == 115, f"Expected 115 config keys for CONTRACTS@v1.19, got {len(all_cfg_keys)}"
     with tempfile.TemporaryDirectory() as td_cfg:
         p_def = Path(td_cfg) / "p3_def.json"
         p_def.write_text(json.dumps({}), encoding="utf-8")
@@ -3750,6 +3750,8 @@ def _test_pass3_phase1() -> None:
         assert c_def.pass3_refiner_enabled is False
         assert c_def.pass3_speaker_recluster_enabled is False
         assert c_def.pass3_speaker_ensemble_enabled is False
+        assert c_def.pass3_acoustic_redecode_enabled is False
+        assert c_def.pass3_beam_size == 3
         assert c_def.pass3_window_s == 45
         assert abs(c_def.pass3_min_token_retention - 0.78) < 1e-6
 
@@ -3757,12 +3759,16 @@ def _test_pass3_phase1() -> None:
         p_clamp.write_text(
             json.dumps({
                 "pass3_refiner_enabled": "yes",
+                "pass3_acoustic_redecode_enabled": "yes",
+                "pass3_beam_size": 9,
                 "pass3_window_s": 120,
                 "pass3_min_token_retention": 0.25,
             }),
             encoding="utf-8",
         )
         c_clamp = gui_config.load_config(p_clamp)
+        assert c_clamp.pass3_acoustic_redecode_enabled is False
+        assert c_clamp.pass3_beam_size == 4
         assert c_clamp.pass3_refiner_enabled is False
         assert c_clamp.pass3_window_s == 60
         assert abs(c_clamp.pass3_min_token_retention - 0.60) < 1e-6
@@ -5277,6 +5283,234 @@ def _test_perf_batch_issue29() -> None:
                 transcript_analyzer._HTTP_OPENER,
             ) = orig_ta_state
             transcript_analyzer._OLLAMA_BOOT_EVT.set()
+
+        # 12. Issue #28 Phase 3: Pass 3A 30s Acoustic Beam Re-Decode, Preemption & Pass 3A -> 3C Handoff
+        import cohere_refiner as _coh_mod
+        import pass3a_acoustic as _p3a_mod
+        import pass3_refiner as _p3c_mod
+        import refiner as _ref_mod
+
+        # 12a. Beam math helpers: log-softmax normalization, GNMT length norm, O(V) top-k
+        lp_test = _coh_mod._log_softmax_1d(np.array([1.0, 2.0, 3.0], dtype=np.float16))
+        assert abs(float(np.sum(np.exp(lp_test))) - 1.0) < 1e-4 and int(np.argmax(lp_test)) == 2
+        assert _coh_mod._beam_length_norm(-10.0, 10) > _coh_mod._beam_length_norm(-10.0, 2)
+        top2 = _coh_mod._select_top_k_indices(np.array([0.1, 5.0, 2.0, 9.0, 3.0], dtype=np.float32), 2)
+        assert list(top2) == [3, 1]
+
+        # 12b. Synthetic CPU beam search outperforms greedy on delayed higher-scoring path & honors yield_check
+        class _FakeTok:
+            eos_id = 0
+            nospeech_id = 1
+            def decode(self, ids: list[int]) -> str:
+                m = {2: "the", 3: "fleet", 4: "ing", 5: "flee", 6: "bad"}
+                return " ".join(m.get(i, str(i)) for i in ids)
+
+        class _FakeEnc:
+            def run(self, out_names, feeds):
+                return [np.zeros((1, 4, 8), dtype=np.float32)]
+
+        class _FakeDec:
+            def __init__(self) -> None:
+                self.step_calls = 0
+            def run(self, out_names, feeds):
+                self.step_calls += 1
+                ids = feeds["input_ids"]
+                logits = np.full((1, ids.shape[1], 8), -20.0, dtype=np.float32)
+                if ids.shape[1] > 1:
+                    # Prefill: token 5 ("flee") slightly beats token 3 ("fleet") initially
+                    logits[0, -1, 5] = 0.0
+                    logits[0, -1, 3] = -0.2
+                else:
+                    last_tok = int(ids[0, 0])
+                    if last_tok == 5:
+                        # Greedy path collapses into low-prob token 6
+                        logits[0, -1, 6] = -3.0
+                        logits[0, -1, 0] = -4.0
+                    elif last_tok == 3:
+                        # Beam #2 path recovers strongly on token 4 ("ing") -> EOS
+                        logits[0, -1, 4] = 0.0
+                        logits[0, -1, 0] = -5.0
+                    elif last_tok in (4, 6):
+                        logits[0, -1, 0] = 0.0
+                kv_outs = [np.zeros((1, 1, 1, 4), dtype=np.float32) for _ in out_names[1:]]
+                return [logits, *kv_outs]
+
+        fake_coh = _coh_mod.CohereTranscribeOnnx(td_path / "fake_coh", provider="cpu")
+        fake_coh._enc = _FakeEnc()
+        fake_coh._dec = _FakeDec()
+        fake_coh._tok = _FakeTok()
+        fake_coh._prompt_ids = [2, 2]
+        fake_coh._dec_enc_dtype = np.float32
+        fake_coh._kv_specs = [
+            ("past_key_values.0.decoder.key", "present.0.decoder.key", 1, 4, np.float32),
+            ("past_key_values.0.encoder.key", "present.0.encoder.key", 1, 4, np.float32),
+        ]
+        fake_coh._dec_kv_specs = [fake_coh._kv_specs[0]]
+        fake_coh._enc_kv_specs = [fake_coh._kv_specs[1]]
+        fake_coh.active_provider = "CPUExecutionProvider"
+        feats_dummy = np.zeros((1, 16, 128), dtype=np.float32)
+        greedy_txt = fake_coh._recognize_chunk_cpu(feats_dummy, 6, prompt_ids=[2, 2])
+        beam_txt = fake_coh._recognize_chunk_cpu_beam(feats_dummy, 6, beam_size=3, prompt_ids=[2, 2])
+        assert greedy_txt == "flee bad", f"Unexpected greedy result: {greedy_txt!r}"
+        assert beam_txt == "fleet ing", f"Expected beam search to choose higher-scoring path, got {beam_txt!r}"
+
+        yielded_ok = False
+        try:
+            fake_coh._recognize_chunk_cpu_beam(feats_dummy, 6, beam_size=3, prompt_ids=[2, 2], yield_check=lambda: True)
+        except InterruptedError:
+            yielded_ok = True
+        assert yielded_ok, "Beam search must yield immediately when yield_check returns True"
+
+        # 12b2. Beam early-stopping must NOT truncate longer higher-normalized active hypothesis when low-rank EOS occurs
+        class _LongActiveDec:
+            def run(self, out_names, feeds):
+                ids = feeds["input_ids"]
+                logits = np.full((1, ids.shape[1], 8), -20.0, dtype=np.float32)
+                if ids.shape[1] > 1:
+                    logits[0, -1, 2] = 0.0
+                    logits[0, -1, 3] = -0.4
+                else:
+                    last_tok = int(ids[0, 0])
+                    chain = {2: 4, 4: 5, 5: 6, 6: 2}
+                    if last_tok in chain:
+                        logits[0, -1, chain[last_tok]] = -0.05  # stays strong & grows to max_new_tokens
+                        logits[0, -1, 0] = -4.0                 # low-prob premature EOS must NOT beat active path
+                    else:
+                        logits[0, -1, 0] = -0.1
+                kv_outs = [np.zeros((1, 1, 1, 4), dtype=np.float32) for _ in out_names[1:]]
+                return [logits, *kv_outs]
+
+        fake_coh_long = _coh_mod.CohereTranscribeOnnx(td_path / "fake_coh_long", provider="cpu")
+        fake_coh_long._enc = _FakeEnc()
+        fake_coh_long._dec = _LongActiveDec()
+        fake_coh_long._tok = _FakeTok()
+        fake_coh_long._prompt_ids = [2, 2]
+        fake_coh_long._dec_enc_dtype = np.float32
+        fake_coh_long._kv_specs = fake_coh._kv_specs
+        fake_coh_long._dec_kv_specs = fake_coh._dec_kv_specs
+        fake_coh_long._enc_kv_specs = fake_coh._enc_kv_specs
+        fake_coh_long.active_provider = "CPUExecutionProvider"
+        long_beam_txt = fake_coh_long._recognize_chunk_cpu_beam(feats_dummy, 5, beam_size=2, prompt_ids=[2, 2])
+        assert long_beam_txt == "the ing flee bad the", f"Longer active beam was truncated: {long_beam_txt!r}"
+
+        # 12c. TranscriptRefiner.redecode_audio_for_pass3a yields both on _q non-empty AND _pass2_infer_active=True
+        ref_p3a = _ref_mod.TranscriptRefiner(td_path / "none", provider="cpu")
+        ref_p3a._model = fake_coh
+        ref_p3a.active_model = "cohere-2b"
+        ref_p3a._q.put_nowait((-1, None, 0.0, "", 0, threading.Event(), None))
+        assert ref_p3a.is_pass2_busy() is True
+        txt_busy, st_busy = ref_p3a.redecode_audio_for_pass3a(np.zeros(16000, dtype=np.float32), beam_size=3)
+        assert txt_busy is None and st_busy == "busy"
+        ref_p3a._q.get_nowait()
+
+        # Simulate Pass 2 popping _q and setting _pass2_infer_active=True mid-beam decode -> must yield immediately
+        class _MidYieldCoh(_coh_mod.CohereTranscribeOnnx):
+            def recognize(self, pcm_16k, sample_rate=16000, *, language=None, deadline=None, beam_size=1, cancel_evt=None, yield_check=None):
+                with ref_p3a._lock:
+                    ref_p3a._pass2_infer_active = True
+                assert yield_check is not None and yield_check() is True, "yield_check must detect _pass2_infer_active=True even when _q is empty"
+                raise InterruptedError("yielded")
+        ref_p3a._model = _MidYieldCoh(td_path / "my", provider="cpu")
+        txt_y, st_y = ref_p3a.redecode_audio_for_pass3a(np.zeros(16000, dtype=np.float32), beam_size=3)
+        with ref_p3a._lock:
+            ref_p3a._pass2_infer_active = False
+        assert txt_y is None and st_y == "yielded"
+        ref_p3a._model = fake_coh
+
+        # 12d. select_pass3a_candidate_span + Pass3AAcousticRedecoder (em-dash sanitize) + contiguous Pass 3A -> 3C deferral
+        tx_p3a = text_format.TranscriptLogger(td_path / "p3a_tx")
+        cfg_p3a = gui_config.OverlayConfig(
+            refiner_enabled=True,
+            pass3_acoustic_redecode_enabled=True,
+            pass3_refiner_enabled=True,
+            pass3_beam_size=3,
+        )
+        tx_p3a._records.extend([
+            text_format.TranscriptEntry("12:00:01", "Speaker 1", "This is an unbroken acoustic sentence that gets", polished=True, started_t=10.0, created_t=16.0),
+            text_format.TranscriptEntry("12:00:07", "Speaker 1", "clipped right across the chunk boundary here.", polished=True, started_t=16.5, created_t=30.0),
+            text_format.TranscriptEntry("12:00:14", "Speaker 2", "Short reply ok.", polished=True, started_t=31.0, created_t=33.0),
+        ])
+        tx_p3a._invalidate_grouped_cache()
+
+        ring_p3a = replay_clip.RollingAudioSlotRing(enabled=True, sample_rate=16000)
+        for sec_k in range(10, 34):
+            ring_p3a.push(np.full(16000, 0.05, dtype=np.float32), mono_t=float(sec_k + 1))
+
+        # At t=65.0: entry 0 is 49s old (>45s) while entry 1 in the SAME speaker run is 35s old (<45s)
+        # Pass 3C must defer the ENTIRE Speaker 1 run so it does not split the monologue before Pass 3A runs
+        p3c_worker = _p3c_mod.Pass3Refiner(
+            transcript=tx_p3a,
+            get_config=lambda: cfg_p3a,
+            is_refiner_active=lambda: True,
+            llm_edit_fn=lambda txt, **kw: txt,
+            enabled=True,
+        )
+        assert p3c_worker.process_once(now=65.0) is None, "Pass 3C must defer entire contiguous same-speaker run while Pass 3A is pending"
+
+        # Pass 3A processes Speaker 1 unbroken span (including em-dash sanitization), marks pass3a_done=True while leaving pass3_done=False
+        p3a_applied_jobs: list[_p3a_mod.Pass3AJobResult] = []
+        p3a_worker = _p3a_mod.Pass3AAcousticRedecoder(
+            transcript=tx_p3a,
+            audio_ring=ring_p3a,
+            refiner=ref_p3a,
+            get_config=lambda: cfg_p3a,
+            redecode_fn=lambda pcm, **kw: ("This is an unbroken acoustic sentence\u2014that gets cleanly joined across the chunk boundary here.", "ok"),
+            on_job_ready=lambda r: p3a_applied_jobs.append(r),
+            enabled=True,
+            beam_size=3,
+        )
+        assert p3a_worker.is_running is False
+        job_p3a = p3a_worker.process_once(now=65.0)
+        assert job_p3a is not None and job_p3a.status == "ready" and len(p3a_applied_jobs) == 1
+        assert "\u2014" not in job_p3a.candidate_text
+        app_p3a = tx_p3a.apply_pass3_block(
+            job_p3a.start_idx,
+            job_p3a.end_idx,
+            job_p3a.candidate_text,
+            cfg_p3a,
+            expected_speaker=job_p3a.speaker,
+            expected_texts=job_p3a.orig_texts,
+            stage="pass3a",
+            min_retention_override=_p3a_mod.effective_pass3a_min_retention(cfg_p3a.pass3_min_token_retention),
+        )
+        assert app_p3a.applied and app_p3a.changed
+        assert tx_p3a._records[0].pass3a_done is True and tx_p3a._records[1].pass3a_done is True
+        assert tx_p3a._records[0].pass3_done is False and tx_p3a._records[1].pass3_done is False
+
+        # Append a newer same-speaker entry (within 15s, pass3a_done=False, age=36s < 45s at t=76.0)
+        # to verify Pass 3C still processes completed Pass 3A entries 0..1 without monologue starvation
+        tx_p3a._records.insert(
+            2,
+            text_format.TranscriptEntry("12:00:32", "Speaker 1", "Continuing the same lecture without pausing.", polished=True, started_t=31.0, created_t=40.0),
+        )
+        tx_p3a._invalidate_grouped_cache()
+
+        # At t=76.0: entry 0..1 waited >= win_s + settle_s (66s >= 65s) while entry 2 is still < 45s old (36s)
+        p3c_job_after = p3c_worker.process_once(now=76.0)
+        assert p3c_job_after is not None and p3c_job_after.start_idx == 0 and p3c_job_after.end_idx == 1
+        assert "cleanly joined" in p3c_job_after.combined_orig
+        tx_p3a.close()
+        ring_p3a.configure(enabled=False)
+        assert ring_p3a.allocated_bytes == 0
+
+        # 12e. CaptureWorker live push guard includes standalone Pass 3A, telemetry scorecard & cross-surface UI parity
+        oa_p3a_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+        assert "or (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)" in oa_p3a_src
+        telem_p3a_path = td_path / "p3a_telem.jsonl"
+        telem_p3a_path.write_text(
+            json.dumps({"ts": "2026-12-26T12:00:30", "t_s": 30.0, "ev": "pass3a_job", "status": "applied", "changed": True, "infer_ms": 420.0, "audio_dur_s": 24.5, "beam_size": 3, "token_retention": 0.91, "ws_action": "remap"})
+            + "\n"
+            + json.dumps({"ts": "2026-12-26T12:00:45", "t_s": 45.0, "ev": "pass3a_job", "status": "yielded", "changed": False, "infer_ms": 14.0, "audio_dur_s": 22.0, "beam_size": 3})
+            + "\n",
+            encoding="utf-8",
+        )
+        rep_p3a = analyze_telemetry.analyze_jsonl(telem_p3a_path)
+        assert rep_p3a["pass3a"]["total"] == 2 and rep_p3a["pass3a"]["applied"] == 1 and rep_p3a["pass3a"]["yielded"] == 1
+        sc_p3a = analyze_telemetry.format_scorecard(rep_p3a)
+        assert "2D. PASS 3A 30S ACOUSTIC BEAM RE-DECODE" in sc_p3a
+        stab_p3a = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+        assert "pass3_acoustic_redecode_enabled" in stab_p3a and "pass3_beam_size" in stab_p3a
+        assert "pass3a_redecode_switch" in sw_src and "pass3a_beam_btns" in sw_src
 
 
 def stage_5_audit_stamps() -> None:
