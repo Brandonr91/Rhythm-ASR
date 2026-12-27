@@ -2,15 +2,15 @@
   "schemaVersion": 1,
   "authority": "git-main-canonical",
   "generatedBy": "scripts/sync_spine_manifest.py",
-  "generatedAt": "2026-12-27T02:31:26Z",
+  "generatedAt": "2026-12-27T02:47:14Z",
   "documents": [
     {
       "doc_id": "LEDGER",
       "path": "docs/spine/LEDGER.md",
-      "version": "v1.33",
+      "version": "v1.34",
       "updated": "2026-12-26",
-      "sha256": "ac20c029d088f5a9f9a729f913f365777fec523ac658bd3b808bb90460edc5c0",
-      "lineCount": 90,
+      "sha256": "62ff1d0d117536f89224e3222dec781a2ccc5b283e94548aae6e0ea4eedc16ef",
+      "lineCount": 91,
       "hasCanonicalStamp": true,
       "emDashCount": 0
     },
