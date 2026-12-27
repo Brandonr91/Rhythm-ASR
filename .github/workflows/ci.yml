@@ -27,11 +27,15 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install lightweight CI test dependency (huggingface-hub)
+      - name: Install lightweight CI test dependencies (huggingface-hub + pytest)
         shell: bash
-        run: python -m pip install --upgrade pip huggingface-hub
+        run: python -m pip install --upgrade pip huggingface-hub -r requirements-dev.txt
 
-      - name: Run fail-closed verification gates (Stages 1 to 6)
+      - name: Run modular pytest verification suites
+        shell: bash
+        run: python -m pytest -v
+
+      - name: Verify backward-compatible scripts/verify_release.py orchestrator
         shell: bash
         run: python scripts/verify_release.py
 
