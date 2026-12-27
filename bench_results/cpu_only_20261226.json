@@ -1,0 +1,70 @@
+{
+  "date": "2026-12-26",
+  "timestamp": "2026-12-26T22:00:53",
+  "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "logical_cpus": 32,
+  "python": "3.13.17",
+  "onnxruntime": "1.23.2",
+  "clip_name": "models/parakeet-unified-en-0.6b-streaming-240ms/test_wavs/0.wav",
+  "clip_duration_s": 7.43,
+  "pass1_cpu": [
+    {
+      "preset_label": "CPU step=240ms + lookahead=160ms (block=25ms)",
+      "provider": "CPUExecutionProvider",
+      "step_chunks": 3,
+      "right_frames": 16,
+      "budget_ms": 240.0,
+      "load_s": 4.006,
+      "audio_s": 7.43,
+      "trials": 1,
+      "steps_measured": 30,
+      "step_p50_ms": 347.72,
+      "step_p95_ms": 368.12,
+      "step_max_ms": 370.65,
+      "overruns": 30,
+      "rtf_median": 1.4531,
+      "rtfx_median": 0.69,
+      "rss_mb": 2587.9,
+      "transcript_preview": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait"
+    },
+    {
+      "preset_label": "CPU step=160ms + lookahead=160ms (block=25ms)",
+      "provider": "CPUExecutionProvider",
+      "step_chunks": 2,
+      "right_frames": 16,
+      "budget_ms": 160.0,
+      "load_s": 2.711,
+      "audio_s": 7.43,
+      "trials": 1,
+      "steps_measured": 45,
+      "step_p50_ms": 351.74,
+      "step_p95_ms": 367.11,
+      "step_max_ms": 370.6,
+      "overruns": 45,
+      "rtf_median": 2.1728,
+      "rtfx_median": 0.46,
+      "rss_mb": 2588.1,
+      "transcript_preview": "Well, I don't wish to see it anymore, observed Phoebe, turning away her eyes. It is certainly very like the old portrait"
+    }
+  ],
+  "campplus_cpu": {
+    "status": "OK",
+    "model": "wespeaker_en_voxceleb_CAM++_LM.onnx",
+    "provider": "CPUExecutionProvider",
+    "load_s": 0.304,
+    "cpu_2p5s_p50_ms": 12.23,
+    "cpu_2p5s_p95_ms": 17.15,
+    "cpu_5p0s_p50_ms": 17.9,
+    "cpu_5p0s_p95_ms": 19.52,
+    "rss_mb": 137.9
+  },
+  "silero_vad_cpu": {
+    "status": "OK",
+    "model": "silero_vad.onnx",
+    "provider": "CPUExecutionProvider",
+    "load_s": 0.013,
+    "frames": 232,
+    "frame_p50_ms": 0.05,
+    "frame_p95_ms": 0.09
+  }
+}

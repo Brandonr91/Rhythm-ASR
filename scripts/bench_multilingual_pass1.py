@@ -46,7 +46,9 @@ from engine import SAMPLE_RATE, ParakeetUnifiedEngine
 STEP_P95_GATE_MS = 40.0
 EN_WER_DELTA_GATE_PP = 0.20
 DEFAULT_CACHE_ROOT = Path(
-    os.environ.get("PARAKEET_BENCH_CACHE", r"D:\dev-cache\parakeet-asr-bench")
+    os.environ.get("RHYTHM_BENCH_CACHE")
+    or os.environ.get("PARAKEET_BENCH_CACHE")
+    or str(Path.home() / ".cache" / "rhythm-asr-bench")
 )
 
 

@@ -34,3 +34,48 @@ jobs:
       - name: Run fail-closed verification gates (Stages 1 to 6)
         shell: bash
         run: python scripts/verify_release.py
+
+  web:
+    name: Web PWA Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Enforce static bundle budget (<= 500 KB)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          dist = pathlib.Path("dist")
+          if not dist.is_dir():
+              print("[FAIL] web/dist directory missing after build", file=sys.stderr)
+              sys.exit(1)
+          total = sum(p.stat().st_size for p in dist.rglob("*") if p.is_file())
+          print(f"[ok] web/dist raw bundle size: {total / 1024:.2f} KiB (cap: 500.00 KiB)")
+          if total <= 0:
+              print("[FAIL] web/dist is empty after build", file=sys.stderr)
+              sys.exit(1)
+          if total > 500 * 1024:
+              print(f"[FAIL] web/dist exceeds 500 KiB cap ({total} bytes)", file=sys.stderr)
+              sys.exit(1)
+          PY

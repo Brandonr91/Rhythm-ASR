@@ -10,11 +10,11 @@ Built for **live system audio** (X Spaces, Zoom/Teams/Discord calls, YouTube, po
 
 | Hardware Tier | Recommended Presets | Speaker ID | Local LLM Analyzer |
 |---|---|---|---|
-| **12 to 24+ GB NVIDIA RTX** *(3060 12GB, 4070+, 4080, 4090, 5070, 5080, 5090)* | `Best · Cohere 2B (Multi)` or `Fast · Cohere Nano (Multi)` | `ReDimNet2-B6` (GPU) | Full local Ollama (`qwen3.5:9b`) alongside or with `Unload ASR GPU` |
-| **8 GB NVIDIA RTX** *(3060 Ti, 3070, 4060 / Ti, RTX gaming laptops)* | `Fast · Cohere Nano (Multi)`, `Verbatim · TDT v3`, `Balanced · TDT v3 INT8`, or `Instant · Live Only` | `ReDimNet2-B6` (GPU) or `CAM++` (CPU) | Local Ollama / LM Studio with `Unload ASR GPU` enabled |
-| **4 to 6 GB GPU or CPU-Only Windows Laptop** *(no NVIDIA GPU required)* | `Eco · Low VRAM (EN)` or `Engine Provider: CPU` | `CAM++` (CPU, 0 VRAM) | `$0` deterministic `Speaker Talk Stats` or external OpenAI-compat endpoint |
+| **12 to 24+ GB NVIDIA RTX** *(3060 12GB, 4070+, 4080, 4090, 5070, 5080, 5090)* | `Best · Cohere 2B (Multi)` or `Fast · Cohere Nano (Multi)` | `ReDimNet2+` (GPU, default) + optional `ReDimNet2-B6` Pass 3B ensemble | Full local Ollama (`qwen3.5:9b`) alongside or with `Unload ASR GPU` |
+| **8 GB NVIDIA RTX** *(3060 Ti, 3070, 4060 / Ti, RTX gaming laptops)* | `Fast · Cohere Nano (Multi)`, `Verbatim · TDT v3`, `Balanced · TDT v3 INT8`, or `Instant · Live Only` | `ReDimNet2+` (GPU) or `CAM++` (CPU) | Local Ollama / LM Studio with `Unload ASR GPU` enabled |
+| **4 to 6 GB GPU or CPU-Only Windows PC** *(best-effort CPU fallback)* | `Eco · Low VRAM (EN)` or `Engine Provider: CPU` | `CAM++` (CPU, 0 VRAM) | `$0` deterministic `Speaker Talk Stats` or external OpenAI-compat endpoint |
 
-> **Platform Scope:** Windows 10/11 (uses native WASAPI loopback capture via `PyAudioWPatch` and Win32 click-through/global hotkeys). GPU acceleration targets NVIDIA CUDA 12 GPUs; non-NVIDIA systems run in CPU mode.
+> **Platform Scope:** Windows 10/11 (uses native WASAPI loopback capture via `PyAudioWPatch` and Win32 click-through/global hotkeys). Real-time live captioning targets NVIDIA CUDA 12 GPUs; CPU-only mode runs `Parakeet Unified 0.6B FP32` strictly on `CPUExecutionProvider` (`0 MiB` VRAM) as a best-effort fallback (see measured CPU RTF below).
 
 ---
 
@@ -24,7 +24,7 @@ Built for **live system audio** (X Spaces, Zoom/Teams/Discord calls, YouTube, po
 flowchart LR
     A["Windows WASAPI Loopback\n(5 / 10 / 25 ms, Auto-Reconnect)"] --> B["soxr 16 kHz Resampler\n+ IdleSilenceGate"]
     B --> C["Pass 1 Streaming ASR\nParakeet Unified (CUDA / CPU)"]
-    B --> D["Background Speaker ID\nSilero VAD + Pyannote Seg + ReDimNet2-B6"]
+    B --> D["Background Speaker ID\nSilero VAD + Pyannote Seg + ReDimNet2+"]
     C --> E["CaptionBuffer & TranscriptLogger\n(Smart Format, Custom Vocab, Dedupe)"]
     D --> E
     E --> F["DPI-Aware Click-Through Overlay\n+ 3-Tab iOS Settings UI"]
@@ -42,17 +42,17 @@ flowchart LR
 
 ### 1. Pass 1: Ultra-Low-Latency Streaming ASR (`engine.py`, `overlay_app.py`)
 * **Streaming Engine:** NVIDIA `parakeet-unified-en-0.6b-streaming-240ms` on CUDA with selectable GPU step latency (`80 / 160 / 240 ms`), model lookahead (`80 / 160 ms`), native WASAPI loopback capture (`5 / 10 / 25 ms` via `PyAudioWPatch` + `soxr`), and smooth RMS Audio Auto-Gain (AGC) for quiet X Spaces or YouTube feeds.
-* **Fast Startup (~2.6 s to Live Captions):** Dynamically sized dummy warmup inside `ParakeetUnifiedEngine.load()` pre-warms the full STFT -> encoder -> decoder -> joiner path across all step/lookahead presets, while `ReDimNet2-B6` and Pass 2 pre-warm asynchronously in the background.
+* **Fast Startup (~2.6 s to Live Captions):** Dynamically sized dummy warmup inside `ParakeetUnifiedEngine.load()` pre-warms the full STFT -> encoder -> decoder -> joiner path across all step/lookahead presets, while `ReDimNet2+` and Pass 2 pre-warm asynchronously in the background.
 * **Idle & Display-Sleep Resilience:** `IdleSilenceGate` eliminates idle GPU burn during silence, and `CaptureWorker` automatically recovers from monitor-sleep / HDMI-DP WASAPI endpoint disconnects (re-enumerating and falling back cleanly every 2 s without crashing).
 
 ### 2. Pass 2: Asynchronous GPU Refiner & Retroactive Polish (`cohere_refiner.py`, `refiner.py`, `text_format.py`)
-* **Custom Pure-ONNX Cohere Transcribe 2 Runner (`cohere_refiner.py`):** Zero-PyTorch runner for **Cohere Transcribe 2 (2B Q4F16, `4.97%` EN WER)** and **Cohere Transcribe 2 Nano (450M FP32, `5.77%` EN WER)** featuring an exact Slaney 128-mel log filterbank frontend, pure-Python BPE tokenizer with `<|clean|>` filler removal, and GPU-resident ping-pong CUDA `IOBinding`.
+* **Custom Pure-ONNX Cohere Transcribe 2 Runner (`cohere_refiner.py`):** Zero-PyTorch runner for **Cohere Transcribe 2 (2B Q4F16; upstream model-card `4.97%` EN WER)** and **Cohere Transcribe 2 Nano (450M FP32; upstream model-card `5.77%` EN WER)** featuring an exact Slaney 128-mel log filterbank frontend, pure-Python BPE tokenizer with `<|clean|>` filler removal, and GPU-resident ping-pong CUDA `IOBinding`.
 * **Multi-Model Refiner Support (`refiner.py`):** Also supports **Parakeet TDT 0.6B v3** (`FP32` / `INT8`), **Parakeet TDT 0.6B v2** (`EN`), and **NVIDIA Canary-1B-v2** (`FP32`).
 * **Background Pre-Warm & Long-Run Memory Hygiene:** Automatically pre-warms the active refiner on a worker thread when captions go live (generation-guarded against mid-load unload races). Disables static ORT `enable_mem_pattern` and `enable_cpu_mem_arena` for dynamic shapes and shrinks CUDA `"gpu:0"` arenas every 8 utterances and immediately after long utterances (`>= 6 s` or `>= 36` tokens).
 * **Clean Utterance Boundaries:** Split-boundary mid-stream slicing (`0.22 s` incoming pre-roll with `0.14 s` outgoing tail holdback while preserving a `>= 1.0 s` floor), leading/trailing silence trimming, cross-speaker `k >= 2` boundary overlap deduplication, and 2-to-3 word phrase-stutter collapse.
 
 ### 3. Multi-Stage Local Speaker Diarization & Voiceprints (`speaker_id.py`, `audit_voiceprints.py`)
-* **Default GPU Speaker Model:** **ReDimNet2-B6** (`192-D`, fixed `6.0 s` waveform input on CUDA at `~18.5 to 21 ms` flat with zero cuDNN shape-eviction stalls), plus selectable **WeSpeaker ResNet293-LM** (`256-D`, CUDA) and **CAM++** (CPU, 0 VRAM).
+* **Default GPU Speaker Model:** **ReDimNet2+** (`192-D` LMFT, fixed `6.0 s` waveform input on CUDA at `~20.2 to 22.0 ms` flat with `578 MiB` VRAM delta and `0.53%` X Spaces Cross-Ch EER with AS-Norm), plus selectable **ReDimNet2-B6** (`192-D`, CUDA; also available as the optional Pass 3B dual-model ensemble embedder), **WeSpeaker ResNet293-LM** (`256-D`, CUDA), and **CAM++** (CPU, 0 VRAM).
 * **Overlap-Aware Turn Slicing:** Streaming **Silero VAD v5** (CPU) and **pyannote-segmentation-3.0** (`5.7 MB` CPU ONNX, 0 VRAM) with `p >= 0.70` confidence-gated single-speaker extraction and overlap masking (`> 25%` simultaneous crosstalk skipped).
 * **Anti-Fragmentation & Multi-Hour Scaling:**
   * Supports up to **50 concurrent session speakers** with a **16-color OLED-safe palette**, quality-weighted multi-exemplar memory (`MAX_EXEMPLARS=8` with farthest-first diversity pruning), and Pass 2 full-utterance speaker verification.
@@ -64,7 +64,7 @@ flowchart LR
 * **4-Screen iOS Redesign (`Dark` / `OLED` / `Light` Themes):**
   * **Look Tab:** Visual presets, typography, outline/shadow disclosure card, background pill/block opacity, caption flow, and overlay sizing.
   * **Captions & Audio Tab:** 7 `Role · Model (Lang)` presets, latency/lookahead/WASAPI tuning, AGC, Pass 2 refiner & precision selector, text formatting toggles, live `custom_vocab` (`heard => Replacement`) editor, and collapsible **Audio Device & Startup** card (device, CUDA/CPU provider, auto-start, opt-in diagnostic telemetry).
-  * **Transcript Tab:** Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), `Analyze...`, speaker rename/merge/voiceprint controls, collapsible **Speaker Detection** card (`ReDimNet2-B6` / Match threshold / Max Speakers `2..50`), and a debounced non-destructive **Live Log** search & speaker filter bar.
+  * **Transcript Tab:** Independent `Start / Stop Logging`, non-blocking `Save As...` (`Save & Follow`), `Analyze...`, speaker rename/merge/voiceprint controls, collapsible **Speaker Detection** card (`ReDimNet2+` / Match threshold / Max Speakers `2..50`), and a debounced non-destructive **Live Log** search & speaker filter bar.
   * **Transcript Analyzer Dialog:** Non-blocking end-of-recording intelligence panel (detailed below).
 
 ### 5. Web / PWA Companion & OBS Studio Transparent Browser Source (`/obs`) (`web_bridge.py`, `web/`)
@@ -95,17 +95,17 @@ flowchart LR
 
 ## Model Presets (`Role · Model (Lang)`)
 
-All GPU presets pair live streaming Pass 1 with **ReDimNet2-B6** GPU Speaker ID (`Eco · Low VRAM (EN)` uses `CAM++` on CPU):
+All GPU presets pair live streaming Pass 1 with **ReDimNet2+** GPU Speaker ID (`Eco · Low VRAM (EN)` uses `CAM++` on CPU; `ReDimNet2-B6` remains selectable and powers the opt-in Pass 3B speaker ensemble):
 
 | Preset | Pass 1 Live | Speaker Model | 2nd-Pass Refiner | Notes |
 |---|---|---|---|---|
-| **`Best · Cohere 2B (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere 2B · Q4F16` | Default. `4.97%` EN WER, Clean Mode, `~319 ms` on 7.4 s |
-| **`Fast · Cohere Nano (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Cohere Nano · FP32` | `5.77%` EN WER, Clean Mode, `~136 to 155 ms` p50 |
-| **`Verbatim · TDT v3 FP32 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · FP32` | Fastest verbatim refiner (`~43 ms`) |
-| **`Balanced · TDT v3 INT8 (Multi)`** | `160 ms + 160 ms`, `25 ms` blk | `ReDimNet2-B6` (GPU) | `TDT v3 · INT8` | Lower GPU load, compact refiner |
-| **`Alt · Canary 1B v2 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2-B6` (GPU) | `Canary 1B v2 · FP32` | NVIDIA Canary-1B-v2 alternative |
-| **`Instant · Live Only (EN)`** | `80 ms + 80 ms`, `5 ms` blk | `ReDimNet2-B6` (GPU) | `OFF` | Zero refiner latency; Pass 2 speaker ID stays active |
-| **`Eco · Low VRAM (EN)`** | `240 ms + 160 ms`, `25 ms` blk | `CAM++` (CPU) | `OFF` | Lowest VRAM footprint |
+| **`Best · Cohere 2B (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2+` (GPU) | `Cohere 2B · Q4F16` | Default. Upstream card `4.97%` EN WER, Clean Mode, `~319 to 392 ms` on 7.4 s |
+| **`Fast · Cohere Nano (Multi)`** | `80 ms + 80 ms`, `10 ms` blk | `ReDimNet2+` (GPU) | `Cohere Nano · FP32` | Upstream card `5.77%` EN WER, Clean Mode, `~136 to 155 ms` p50 |
+| **`Verbatim · TDT v3 FP32 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2+` (GPU) | `TDT v3 · FP32` | Fastest verbatim refiner (`~43 ms`) |
+| **`Balanced · TDT v3 INT8 (Multi)`** | `160 ms + 160 ms`, `25 ms` blk | `ReDimNet2+` (GPU) | `TDT v3 · INT8` | Lower GPU load, compact refiner |
+| **`Alt · Canary 1B v2 (Multi)`** | `80 ms + 160 ms`, `10 ms` blk | `ReDimNet2+` (GPU) | `Canary 1B v2 · FP32` | NVIDIA Canary-1B-v2 alternative |
+| **`Instant · Live Only (EN)`** | `80 ms + 80 ms`, `5 ms` blk | `ReDimNet2+` (GPU) | `OFF` | Zero refiner latency; Pass 2 speaker ID stays active |
+| **`Eco · Low VRAM (EN)`** | `240 ms + 160 ms`, `25 ms` blk | `CAM++` (CPU) | `OFF` | Lowest VRAM footprint / CPU-only fallback |
 
 > **Why `Cohere 2B` uses `Q4F16` instead of `FP32`:** `Cohere 2B FP32` is `8.63 GB` of raw weights alone (`~17 to 19 GB` total VRAM with Pass 1 + Speaker ID + desktop apps, exceeding 16 GB VRAM). `Q4F16` is `1.61 GB` on disk (`~5.9 GiB` VRAM delta), `2 to 3x` faster on Tensor Cores, and within `~0.05 to 0.15%` WER of `FP32`.
 
@@ -126,18 +126,33 @@ Full telemetry history across commits is logged in [OPTIMIZATION_LOG.md](OPTIMIZ
 | **GPU Thermals & Utilization** | **`34.5 C` median** (`37.0 C` max), **`17.7%` avg GPU util**, VRAM `9,155 -> 9,374 MB` |
 
 ### 2nd-Pass Cohere CUDA `IOBinding` Latency (Bit-Exact Parity)
+Reproducible post-IOBinding JSON/MD artifact: [bench_results/xspaces_ab_20261225.md](bench_results/xspaces_ab_20261225.md) and [bench_results/xspaces_ab_20261225.json](bench_results/xspaces_ab_20261225.json) (`cohere-2b/q4f16`, `32` preallocated empty KV tensors, `0.wav` `7.43 s`: `392.0 ms` p50 / `0.0527` RTF under shared GPU; `540.1 ms` p50 and `1.85%` WER vs. `39.49%` Pass 1 on `mixed_mic_boom_5m`). Earlier isolated-GPU host-bounce vs. `IOBinding` comparison:
+
 | Model | 7.4 s Clip (`0.wav`) | 20.0 s Clip (`youtube_capture.wav`) | Speedup vs. Host-Bounce |
 |---|---:|---:|---:|
 | `Cohere-Nano (FP32)` | `154.8 ms` | `277.0 ms` | `1.30x to 1.58x` |
-| `Cohere-2B (Q4F16)` | `319.2 ms` | `603.5 ms` | `1.66x to 1.90x` |
+| `Cohere-2B (Q4F16)` | `319.2 ms` *(isolated)* / `392.0 ms` *(artifact)* | `603.5 ms` | `1.66x to 1.90x` |
 
-### Speaker ID Accuracy ([bench_results/speaker_ab_20261223_000742.md](bench_results/speaker_ab_20261223_000742.md))
+### Speaker ID Accuracy ([bench_results/speaker_ab_20261225_011459.md](bench_results/speaker_ab_20261225_011459.md))
 Evaluated zero-leakage on 73 unseen LibriSpeech `test-clean` + `test-other` speakers across studio, noisy, simulated X Spaces (bandpass + room echo + 80 Hz boom + compression), and short `1.5 s` turn conditions:
 
-| Model (Raw Cosine) | Clean EER | Noisy EER | X Spaces Cross-Ch EER | X Spaces Same-Ch EER | Short 1.5s EER | CUDA 2.5s / 5.0s | Peak VRAM Delta |
+| Model | Clean EER | Noisy EER | X Spaces Cross-Ch EER | X Spaces Same-Ch EER | Short 1.5s EER | CUDA 2.5s / 5.0s | Peak VRAM Delta |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `ResNet293-LM` (256-D) | `1.49%` | `1.08%` | `1.99%` | `2.43%` | `2.15%` | `13.1 / 17.1 ms` | `667 MiB` |
-| **`ReDimNet2-B6` (192-D)** | **`0.03%`** | **`0.00%`** | **`0.55%`** | **`1.03%`** | **`0.82%`** | **`18.8 / 18.5 ms`** | `1,070 MiB` |
+| `ResNet293-LM` (256-D, Raw) | `1.49%` | `1.08%` | `1.99%` | `2.43%` | `2.15%` | `14.5 / 17.9 ms` | `584 MiB` |
+| **`ReDimNet2+` + AS-Norm** *(default)* | **`0.51%`** | **`0.00%`** | **`0.53%`** | `1.90%` | `1.06%` | **`20.2 / 22.0 ms`** | **`578 MiB`** |
+| `ReDimNet2-B6` (192-D, Raw) | `0.06%` | `0.00%` | `0.55%` | `0.82%` | `0.82%` | `20.7 / 20.7 ms` | `1,207 MiB` |
+
+### CPU-Only Fallback Benchmark ([bench_results/cpu_only_20261226.md](bench_results/cpu_only_20261226.md))
+Measured strictly on `CPUExecutionProvider` (`0 MiB` GPU VRAM, `onnxruntime==1.23.2`, `AMD Ryzen 9 9950X3D`, `0.wav` `7.43 s`; reproducible via `python scripts/bench_cpu_only.py`):
+
+| Component / Config | Step Budget | Latency p50 / p95 | Median RTF (Speed) | RSS |
+|---|---:|---:|---:|---:|
+| Pass 1 `Eco` (`240 ms` step + `160 ms` lookahead, CPU) | `240 ms` | `347.7 / 368.1 ms` | `1.453` (`0.69x`) | `2,588 MiB` |
+| Pass 1 `160 ms` step + `160 ms` lookahead (CPU) | `160 ms` | `351.7 / 367.1 ms` | `2.173` (`0.46x`) | `2,588 MiB` |
+| Speaker ID `CAM++` (`2.5 s` / `5.0 s` turn, CPU) | n/a | `12.2 / 17.9 ms` p50 | n/a | `0 MiB` VRAM |
+| Streaming VAD `Silero v5` (`32 ms` frame, CPU) | `32 ms` | `0.05 / 0.09 ms` | n/a | `0 MiB` VRAM |
+
+> **CPU-Only Takeaway:** `CAM++` and `Silero VAD v5` are fast on CPU, while the `0.6B FP32` streaming Pass 1 encoder is compute-bound on CPU (`< 1.0x` real-time on continuous speech even on a 16-core desktop CPU, with higher lag on laptops). An NVIDIA CUDA GPU (`>= 4 GB` VRAM) is recommended for continuous live captioning.
 
 ---
 
@@ -228,7 +243,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
   .\.venv\Scripts\python.exe audit_voiceprints.py --prune-outliers --compact --apply
   ```
 * **End-to-End Config Sweep ([bench_config.py](bench_config.py)):** Benchmarks ASR latency, real-time factor, VRAM delta, and transcript cleanliness across model presets.
-* **Speaker Accuracy Benchmark ([bench_speaker_accuracy.py](bench_speaker_accuracy.py)):** Reproduces the 6-config `ResNet293-LM` / `ReDimNet2+` / `ReDimNet2-B6` + `AS-Norm` evaluation using cached OpenSLR LibriSpeech splits under `D:\dev-cache\parakeet-asr-bench\`.
+* **Speaker Accuracy Benchmark ([bench_speaker_accuracy.py](bench_speaker_accuracy.py)):** Reproduces the 6-config `ResNet293-LM` / `ReDimNet2+` / `ReDimNet2-B6` + `AS-Norm` evaluation using cached OpenSLR LibriSpeech splits under `RHYTHM_BENCH_CACHE` (defaults to `~/.cache/rhythm-asr-bench/`).
 
 ---
 
@@ -241,14 +256,14 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 | `engine.py` | `ParakeetUnifiedEngine` (`80 / 160 / 240 ms` CUDA encoder + CPU decoder/joiner + dynamic warmup + `AudioLeveler` AGC) |
 | `cohere_refiner.py` | Pure-ONNX Cohere Transcribe 2 (2B / Nano) runner with Slaney 128-mel frontend, ping-pong CUDA `IOBinding`, and dynamic-shape ORT arena shrinkage |
 | `refiner.py` | Background Pass 2 `TranscriptRefiner` queue with generation-guarded `prewarm_async()`, multilingual source prompt routing (Cohere, Parakeet TDT v2/v3, Canary-1B-v2), and Live Dual-Language Subtitles (Canary native AST + Local LLM) |
-| `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter`, deadband guard, auto/manual merge, and LRU stale-guest recycling |
+| `speaker_id.py` | `SpeakerDiarizer` (`ReDimNet2+` / `ReDimNet2-B6` / `ResNet293-LM` / `CAM++`), `SileroStreamVad`, `PyannoteSegmenter`, deadband guard, auto/manual merge, and LRU stale-guest recycling |
 | `text_format.py` | Smart formatting, `custom_vocab` + `KeywordWatchMatcher` prefix-trie matchers, cross-speaker `dedupe_boundary_overlap()`, phrase-stutter collapse, `CaptionBuffer` turn caching, and `TranscriptLogger` |
 | `replay_clip.py` | Opt-in ShadowPlay 0-VRAM circular RAM audio buffer (`Ctrl+Alt+K`, `~1.83 MB` at 60 s), atomic `.wav` + `.txt` clip saver, and X/Markdown quote formatter |
 | `transcript_analyzer.py` | Zero-dep toggle-able local LLM & `$0` stats analyzer (Ollama / LM Studio / OpenAI-compat), vocab hint extractor, recent transcript scanner, map-reduce engine |
 | `gui_config.py` | Persistent `config.json` dataclass, 7 `MODEL_PRESETS`, `LEGACY_PRESET_ALIASES`, 6 `LOOK_PRESETS`, Analyzer & telemetry settings |
 | `ui_theme.py` / `ios_widgets.py` | Dark / OLED / Light QSS themes, custom PySide6 switches, collapsible disclosure cards, segmented controls, and vector quick-action tiles |
 | `web_bridge.py` / `web/` | Pure-stdlib `asyncio` HTTP + RFC 6455 WebSocket loopback bridge (`127.0.0.1:8765`), 1-click pairing, local Ollama proxy, Vite/React 19 PWA (`web/dist/`), and transparent OBS Browser Source (`/obs`) |
-| `vocab_packs/*.vocab` | 6 audited toggle-able community vocabulary packs (`tech_ai`, `finance_macro`, `yeshivish_torah`, `yiddish_conversational`, `medical_clinical`, `legal_litigation`) |
+| `vocab_packs/*.vocab` | 6 audited toggle-able community vocabulary packs (`tech_ai`, `finance_macro`, `yeshivish_torah`, `yiddish_conversational`, `medical_clinical`, `legal_policy`) |
 | `telemetry.py` | Opt-in, non-blocking background JSONL diagnostic telemetry logger (64-bit Win32 RSS + `gc_objects` + `nvidia-smi` VRAM; zero allocation when OFF) |
 | `analyze_telemetry.py` | `$0` local scorecard CLI for `telemetry/*.jsonl` latency, speaker cosine histograms, Pass 2 diffs, and steady-state RAM/VRAM drift |
 | `cuda_env.py` / `verify_cuda.py` | Windows `.venv` CUDA 12 / cuDNN 9 DLL bootstrap, tuned `CUDAExecutionProvider` options, and GPU verification script |
@@ -274,7 +289,7 @@ The Analyzer defaults to `http://127.0.0.1:11434` (`qwen3.5:9b`), sends `keep_al
 * **Upstream Open-Weight Models (downloaded locally at setup time, governed by their respective licenses):**
   * **NVIDIA NeMo (`Parakeet Unified 0.6B`, `Parakeet TDT 0.6B v2/v3`, `Canary-1B-v2`):** NVIDIA (`CC-BY-4.0`)
   * **Cohere Transcribe 2 (`2B` & `450M Nano` ONNX):** Cohere / `onnx-community` (`Apache-2.0`)
-  * **ReDimNet2-B6 & WeSpeaker (`ResNet293-LM`, `CAM++`):** IDRnd / WeSpeaker / `k2-fsa` / `soniqo`
+  * **ReDimNet2+, ReDimNet2-B6 & WeSpeaker (`ResNet293-LM`, `CAM++`):** IDRnd / WeSpeaker / `k2-fsa` / `suprim` / `soniqo`
   * **Silero VAD v5 (`silero_vad.onnx`):** Silero Team (`MIT`)
   * **pyannote-segmentation-3.0 (`model.onnx`):** pyannote (`MIT`)
 

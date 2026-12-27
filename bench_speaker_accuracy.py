@@ -10,9 +10,10 @@ test-clean + test-other = 73 completely unseen evaluation speakers):
   5. ReDimNet2-B6 (soniqo/ReDimNet2-B6-ONNX-FP32, 6s window)
   6. ReDimNet2-B6 + AS-Norm
 
-Downloads audio strictly into D:\\dev-cache\\parakeet-asr-bench\\librispeech\\ so the
-project workspace stays clean. Saves reproducible Markdown + JSON reports under
-bench_results/ and compact candidate cohort .npz files under D:\\dev-cache\\parakeet-asr-bench\\cohorts\\.
+Downloads audio into the configurable benchmark cache directory (`RHYTHM_BENCH_CACHE`,
+defaulting to `~/.cache/rhythm-asr-bench/librispeech/`) so the project workspace stays
+clean. Saves reproducible Markdown + JSON reports under `bench_results/` and compact
+candidate cohort `.npz` files under `<cache>/cohorts/`.
 """
 
 from __future__ import annotations
@@ -44,7 +45,11 @@ from speaker_id import RESNET293_MODEL, SAMPLE_RATE, kaldi_fbank_80, preprocess_
 ROOT = Path(__file__).resolve().parent
 SPEAKER_DIR = ROOT / "models" / "speaker"
 RESULTS_DIR = ROOT / "bench_results"
-CACHE_ROOT = Path(r"D:\dev-cache\parakeet-asr-bench")
+CACHE_ROOT = Path(
+    os.environ.get("RHYTHM_BENCH_CACHE")
+    or os.environ.get("PARAKEET_BENCH_CACHE")
+    or str(Path.home() / ".cache" / "rhythm-asr-bench")
+)
 LIBRI_DIR = CACHE_ROOT / "librispeech"
 ARCHIVES_DIR = LIBRI_DIR / "archives"
 EXTRACTED_DIR = LIBRI_DIR / "subset"
@@ -166,7 +171,7 @@ def _download_file(urls: list[str] | str, dst: Path) -> None:
 
 
 def ensure_librispeech_subset(max_clips_per_spk: int = 6) -> dict[str, dict[str, list[Path]]]:
-    """Download OpenSLR LibriSpeech dev/test tarballs to D:\\dev-cache and extract <= N clips/speaker."""
+    """Download OpenSLR LibriSpeech dev/test tarballs to CACHE_ROOT and extract <= N clips/speaker."""
     ARCHIVES_DIR.mkdir(parents=True, exist_ok=True)
     EXTRACTED_DIR.mkdir(parents=True, exist_ok=True)
     manifest_path = EXTRACTED_DIR / f"manifest_max{max_clips_per_spk}.json"

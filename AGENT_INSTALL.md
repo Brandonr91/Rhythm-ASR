@@ -11,8 +11,8 @@ Point any coding agent (Antigravity, Claude Code, Cursor, Codex, or Gemini CLI) 
 1. **OS Check:** Confirm Windows 10 or 11 x64 (Rhythm-ASR uses native Windows WASAPI loopback via `PyAudioWPatch`).
 2. **Python Check:** Locate Python `3.11`, `3.12`, or `3.13` (`py -3.13 --version`, `py -3.12 --version`, `py -3.11 --version`, or `python --version`). Stop and ask the user to install Python 3.13 from `python.org` if none is present.
 3. **Hardware Detection:** Query NVIDIA GPU VRAM via `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`:
-   - `>= 11500 MiB`: tier `best` (`Best · Cohere 2B (Multi)` + `ReDimNet2-B6`, CUDA)
-   - `>= 7500 MiB`: tier `balanced` (`Balanced · TDT v3 INT8 (Multi)` + `ReDimNet2-B6`, CUDA)
+   - `>= 11500 MiB`: tier `best` (`Best · Cohere 2B (Multi)` + `ReDimNet2+`, CUDA)
+   - `>= 7500 MiB`: tier `balanced` (`Balanced · TDT v3 INT8 (Multi)` + `ReDimNet2+`, CUDA)
    - `>= 3500 MiB`: tier `eco` (`Eco · Low VRAM (EN)` + `CAM++` CPU Speaker ID, CUDA Pass 1)
    - `< 3500 MiB` or no NVIDIA GPU: tier `cpu` (`Eco · Low VRAM (EN)`, `onnxruntime` CPU-only)
 4. **Optional Ollama Check:** Probe `http://127.0.0.1:11434/api/tags` (`0.5 s` timeout). If Ollama is absent, continue cleanly (live captions, Speaker ID, Pass 2 refiner, and `$0` Speaker Talk Stats do not require Ollama).

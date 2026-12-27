@@ -1,6 +1,6 @@
 # Rhythm-ASR Operating Invariants & Templates
 
-**Canonical Stamp:** `doc_id=INV-CORE | version=v1.1 | updated=2026-12-24 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=INV-CORE | version=v1.2 | updated=2026-12-26 | authority=git-main-canonical`
 
 *Agents MUST load `[GLOBAL]` plus ONLY the scope tag(s) matching the active GitHub Issue (`[AUDIO-ASR]`, `[SPEAKER-ID]`, `[VOCAB-TEXT]`, `[UI-PARITY]`, `[RELEASE]`). Always read `docs/spine/LEDGER.md` first for live baselines, metering ceilings, and Gate A/B/C rules.*
 
@@ -9,12 +9,12 @@
 ## `[GLOBAL]` Core Engineering, Hygiene & Governance Laws
 
 * **Platform & Dependency Discipline:** Windows 10/11 x64, Python `3.11` to `3.13` isolated inside `.venv/`, zero PyTorch runtime dependencies (`onnxruntime-gpu` CUDA 12 / cuDNN 9 on NVIDIA GPUs; `onnxruntime` CPU-only fallback on non-NVIDIA PCs). Keep `requirements.txt` and `requirements-cpu.txt` in exact package parity except for CUDA packages.
-* **Windows PowerShell 5.1 Compatibility:** Every repo `.ps1` script and agent shell command must parse cleanly in Windows PowerShell 5.1 (`Parser::ParseFile` 0 errors): no `&&`, `||`, ternary `?:`, or `??`; use `-LiteralPath` on path checks; prepend `D:\dev-tools\Git\cmd;C:\Program Files\GitHub CLI;` and set `GIT_TERMINAL_PROMPT=0` / `GCM_INTERACTIVE=never`; check `$LASTEXITCODE` after native calls.
+* **Windows PowerShell 5.1 Compatibility:** Every repo `.ps1` script and agent shell command must parse cleanly in Windows PowerShell 5.1 (`Parser::ParseFile` 0 errors): no `&&`, `||`, ternary `?:`, or `??`; use `-LiteralPath` on path checks; ensure `git` and `gh` are on `$env:PATH` and set `GIT_TERMINAL_PROMPT=0` / `GCM_INTERACTIVE=never`; check `$LASTEXITCODE` after native calls.
 * **Encoding, Line Endings & Zero Em Dashes:** All source, script, schema, JSON, JSONL, and Markdown files MUST be UTF-8 without BOM, LF line endings (write JSON/JSONL via Python `encoding="utf-8"`), and contain zero `U+2014` em dashes.
 * **Code-Over-Prose & Quiet Gates:** Enforce every mechanical check (manifest SHA-256, syntax, PS 5.1 AST, config schema parity, vocab collisions, privacy ignore checks, audit stamps) via deterministic exit codes in `scripts/verify_release.py`. Run verbose suites through `scripts/run_quiet.py` with a hard `max_retries = 2` circuit breaker.
 * **Privacy & Hardware-Agnostic Branding:** Never commit `config.json`, `voiceprints.json`, `transcripts/`, `telemetry/`, `models/`, `*.log`, raw audio captures, or `.env*`. Never hardcode personal paths (`C:\Users\...`) or machine-specific GPU labels (`RTX 5080`) into live UI strings, configs, or setup scripts.
 * **Separation of Duties (`SELF_VERIFY = []`):** Every code or governance edit requires an independent read-only verification pass before Gate C.
-* **Derived Memory Isolation:** Optional `laptop_hindsight` retention uses strictly `bank_id: "rhythm-asr-memory"` (1 to 3 line verified gotchas only; never duplicate spine docs or touch `torahcloud-memory`).
+* **Derived Memory Isolation:** Any optional external session memory must remain strictly isolated to Rhythm-ASR (1 to 3 line verified gotchas only) and never duplicate or override `docs/spine/`.
 
 ---
 

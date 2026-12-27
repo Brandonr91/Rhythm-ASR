@@ -1,9 +1,9 @@
 # Rhythm-ASR Agent Instructions
 
 ## 1. Source of Truth & Scope
-- **Task & Roadmap Source of Truth:** GitHub Issues on `Brandonr91/Rhythm-ASR` (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2). Never touch Linear (`RHY`) for Rhythm-ASR work.
+- **Task & Roadmap Source of Truth:** GitHub Issues on `Brandonr91/Rhythm-ASR` (native Issue Types, Sub-Issues, `blocked-by` dependencies, Milestones, and Projects v2).
 - **Canonical Governance Spine (Active Write Layer):** `docs/spine/LEDGER.md`, `docs/spine/INV-CORE.md`, and `docs/spine/CONTRACTS.md`, integrity-locked by `docs/spine/manifest.json` (SHA-256 verified).
-- **Derived Memory (Optional, Non-Blocking):** If `laptop_hindsight` is available, read/retain concise 1-to-3 line Windows/WASAPI/ORT/CUDA gotchas strictly in `bank_id: "rhythm-asr-memory"` (isolated from `torahcloud-memory`). Never duplicate spine docs into memory.
+- **Derived Memory (Optional, Non-Blocking):** Any optional external session memory must remain strictly scoped to Rhythm-ASR (1-to-3 line Windows/WASAPI/ORT/CUDA gotchas only) and never duplicate or override `docs/spine/`.
 
 ## 2. Turn-1 Mandatory Read-Only Boot (STOP Before Editing)
 1. Read `docs/spine/LEDGER.md` first (current baseline SHA, metering ceilings, active versions, Gate A/B/C rules).
@@ -12,7 +12,7 @@
 4. Check local `git status --short`, active `overlay_app.py` processes, and emit a compact 4-column **Module Triage Table** (`Doc/Contract ID | Version | ENGAGE/SKIP | Reason`), then **STOP for explicit user approval** before editing.
 
 ## 3. Hard Execution & Shell Rules
-- **Windows PowerShell 5.1 Safe:** Run commands sequentially without `&&` or POSIX flags; prepend `D:\dev-tools\Git\cmd;C:\Program Files\GitHub CLI;` to `$env:PATH`; set `$env:GIT_TERMINAL_PROMPT="0"` and `$env:GCM_INTERACTIVE="never"`; check `$LASTEXITCODE`.
+- **Windows PowerShell 5.1 Safe:** Run commands sequentially without `&&` or POSIX flags; ensure `git` and `gh` are available on `$env:PATH`; set `$env:GIT_TERMINAL_PROMPT="0"` and `$env:GCM_INTERACTIVE="never"`; check `$LASTEXITCODE`.
 - **Encoding & Prose Hygiene:** UTF-8 without BOM, LF line endings (write JSON/JSONL via Python `encoding="utf-8"`), and zero em dashes (`U+2014`) anywhere in code, docs, or comments.
 - **Backup-Before-Write & Privacy:** Back up target files to gitignored `backups/` before destructive or config edits and print rollback commands. Never commit `config.json`, `voiceprints.json`, `transcripts/`, `telemetry/`, `models/`, `*.log`, or `.env*`.
 - **Separation of Duties (`SELF_VERIFY = []`):** Never self-verify builder edits; run an independent read-only auditor against diffs and `INV-CORE.md` before Gate C.

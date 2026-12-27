@@ -38,3 +38,11 @@
 | `clip-20261224-150546.wav` | 15.19 | `redimnet2_b6` | `True` | 1 | 1.000 | 1123.50 |
 | `youtube_capture.wav` | 20.0 | `redimnet2_plus` | `True` | 1 | 1.000 | 1337.49 |
 | `clip-20261224-150546.wav` | 15.19 | `redimnet2_plus` | `True` | 1 | 1.000 | 1109.74 |
+
+## 5. Post-IOBinding Pass 2 Cohere-2B Q4F16 CUDA Latency (`0.wav`, Companion JSON)
+
+Recorded in `bench_results/xspaces_ab_20261225.json` (`cohere_pass2`):
+
+| Model | Provider | Preallocated Empty KV Tensors | Load (s) | VRAM Delta (MiB) | Audio (s) | Infer p50 (ms) | Infer p95 (ms) | RTF p50 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `cohere-2b/q4f16` | `CUDAExecutionProvider` | 32 | 4.823 | 2175 | 7.43 | 392.00 | 597.21 | 0.0527 |

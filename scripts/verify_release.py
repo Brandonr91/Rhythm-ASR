@@ -5664,8 +5664,39 @@ def stage_6_privacy_and_deps() -> None:
     cpu_non_ort = {p for p in cpu_reqs if not p.startswith("onnxruntime==")}
     assert gpu_non_cuda == cpu_non_ort, f"requirements.txt vs requirements-cpu.txt drift: {gpu_non_cuda ^ cpu_non_ort}"
     assert any(p.startswith("onnxruntime==") for p in cpu_reqs), "requirements-cpu.txt missing onnxruntime"
+    unpinned = sorted(p for p in (gpu_reqs | cpu_reqs) if "==" not in p)
+    assert not unpinned, f"Unpinned packages in requirements*.txt: {unpinned}"
 
-    print(f"[ok] Privacy, Git index ({len(tracked)} tracked files), and requirements GPU/CPU parity verified")
+    # Verify .github/workflows/ci.yml includes the Web PWA typecheck + build gate
+    ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "npm run typecheck" in ci_txt and "npm run build" in ci_txt, (
+        ".github/workflows/ci.yml must run web npm run typecheck and npm run build"
+    )
+
+    # Verify public docs & scripts contain zero personal/internal machine strings
+    banned_personal = (
+        "torahcloud" + "-memory",
+        "laptop" + "_hindsight",
+        "Office-" + "2707",
+        "D:\\" + "dev-tools",
+        "D:\\" + "dev-cache",
+    )
+    personal_hits: list[str] = []
+    for rel in tracked:
+        if rel in ("docs/audit-stamps.jsonl", "docs/release-ledger.jsonl"):
+            continue
+        p = REPO_ROOT / rel
+        if p.suffix.lower() not in (".md", ".py", ".ps1", ".yml", ".yaml", ".txt", ".json"):
+            continue
+        if not p.is_file():
+            continue
+        body = p.read_text(encoding="utf-8", errors="ignore")
+        for needle in banned_personal:
+            if needle in body:
+                personal_hits.append(f"{rel}: {needle}")
+    assert not personal_hits, f"Personal/internal strings leaked in public repo files: {personal_hits[:8]}"
+
+    print(f"[ok] Privacy, Git index ({len(tracked)} tracked files), pinned requirements, Web CI, and public-doc hygiene verified")
 
 
 def stage_7_cuda_smoke() -> None:

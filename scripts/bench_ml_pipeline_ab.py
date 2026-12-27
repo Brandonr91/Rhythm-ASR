@@ -24,6 +24,7 @@ from datetime import datetime
 import gc
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -38,7 +39,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TEST_WAV = (
     REPO_ROOT / "models" / "parakeet-unified-en-0.6b-streaming-240ms" / "test_wavs" / "0.wav"
 )
-CACHE_ROOT = Path(r"D:\dev-cache\parakeet-asr-bench")
+CACHE_ROOT = Path(
+    os.environ.get("RHYTHM_BENCH_CACHE")
+    or os.environ.get("PARAKEET_BENCH_CACHE")
+    or str(Path.home() / ".cache" / "rhythm-asr-bench")
+)
 FIXTURES_CACHE_DIR = CACHE_ROOT / "issue18_fixtures"
 
 if str(REPO_ROOT) not in sys.path:
@@ -421,7 +426,7 @@ def _write_rttm(path: Path, file_id: str, segments: list[tuple[float, float, str
 
 
 def ensure_issue18_fixtures() -> dict[str, dict[str, Any]]:
-    """Deterministically assemble and cache the 3 real-audio Issue #18 fixtures in D:\\dev-cache."""
+    """Deterministically assemble and cache the 3 real-audio Issue #18 fixtures in CACHE_ROOT."""
     import soundfile as sf
 
     manifest_p = CACHE_ROOT / "librispeech" / "subset" / "manifest_max6.json"
@@ -429,8 +434,8 @@ def ensure_issue18_fixtures() -> dict[str, dict[str, Any]]:
     fleurs_p = CACHE_ROOT / "fleurs_es_en" / "parallel_es_en.json"
     if not manifest_p.is_file() or not trans_p.is_file() or not fleurs_p.is_file():
         raise FileNotFoundError(
-            "Benchmark speech cache missing in D:\\dev-cache\\parakeet-asr-bench. "
-            "Run bench_speaker_accuracy.py --download-only and cache extractor first."
+            f"Benchmark speech cache missing in {CACHE_ROOT}. "
+            "Set RHYTHM_BENCH_CACHE (or PARAKEET_BENCH_CACHE) or run bench_speaker_accuracy.py --download-only first."
         )
 
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -1400,7 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
     report["cohere_pass2"] = _bench_cohere_pass2(pcm, args.iters)
 
     if args.run_xspaces_suite:
-        print("[suite] Assembling/loading 3 real-audio Issue #18 fixtures in D:\\dev-cache ...", flush=True)
+        print(f"[suite] Assembling/loading 3 real-audio Issue #18 fixtures in {CACHE_ROOT} ...", flush=True)
         fixtures = ensure_issue18_fixtures()
         suite_out: dict[str, Any] = {}
 
