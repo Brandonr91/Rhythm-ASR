@@ -5512,6 +5512,115 @@ def _test_perf_batch_issue29() -> None:
         assert "pass3_acoustic_redecode_enabled" in stab_p3a and "pass3_beam_size" in stab_p3a
         assert "pass3a_redecode_switch" in sw_src and "pass3a_beam_btns" in sw_src
 
+        # 12f. Maxed-spec refinement regressions: ring silence-pad (0 premature evictions + burst/seam safety),
+        #      Pass 3C post-call backoff clock domain + >= 30s timeout, Pass 3A 34.5s tail preservation & coverage skip, WASAPI callback
+        ring_gap = replay_clip.RollingAudioSlotRing(enabled=True, max_slots=5, slot_seconds=60, sample_rate=16000)
+        t_cursor = 100.0
+        for blk_i in range(180):
+            # Inject 0.60 s brief gap every 10 s (including right across 60 s slot seams)
+            if blk_i > 0 and (blk_i % 10) == 0:
+                t_cursor += 0.60
+            t_cursor += 1.0
+            ring_gap.push(np.full(16000, 0.10, dtype=np.float32), mono_t=t_cursor)
+        assert ring_gap.evicted_slots == 0, f"Brief <= 10s gaps must silence-pad in-place with 0 premature evictions, got {ring_gap.evicted_slots}"
+        assert ring_gap.slot_count <= 4
+        ext_mid = ring_gap.extract_range(120.0, 145.0)
+        assert len(ext_mid) >= int(24.5 * 16000), f"Expected unbroken 25s extract across padded gaps, got {len(ext_mid)/16000.0:.2f}s"
+        # Bursty 80ms stall delivering 8x 10ms catch-up packets right across a 60s slot rollover must NOT wipe the ring
+        ring_burst = replay_clip.RollingAudioSlotRing(enabled=True, max_slots=5, slot_seconds=60, sample_rate=16000)
+        tb = 1000.0
+        for i_b in range(6050):
+            if i_b == 5990:
+                tb += 0.08
+                for _ in range(8):
+                    ring_burst.push(np.full(160, 0.10, dtype=np.float32), mono_t=tb)
+            else:
+                tb += 0.01
+                ring_burst.push(np.full(160, 0.10, dtype=np.float32), mono_t=tb)
+        assert ring_burst.slot_count == 2 and ring_burst.evicted_slots == 0, f"Burst across rollover falsely wiped ring: slots={ring_burst.slot_count}"
+        ring_gap.configure(enabled=False)
+        ring_burst.configure(enabled=False)
+
+        assert _p3c_mod.PASS3_LLM_TIMEOUT_S >= 30.0
+        tx_bo = text_format.TranscriptLogger(td_path / "p3c_bo")
+        cfg_bo = gui_config.OverlayConfig(refiner_enabled=False, pass3_refiner_enabled=True, pass3_acoustic_redecode_enabled=False)
+        tx_bo._records.append(text_format.TranscriptEntry("12:00:01", "Speaker 1", "One two three four five six words here.", polished=True, started_t=10.0, created_t=15.0))
+        tx_bo._invalidate_grouped_cache()
+        bo_attempts = [0]
+        def _slow_err_then_ok(txt, **kw):
+            bo_attempts[0] += 1
+            if bo_attempts[0] == 1:
+                time.sleep(0.05)
+                raise RuntimeError("simulated timeout")
+            return txt
+        p3c_bo = _p3c_mod.Pass3Refiner(
+            transcript=tx_bo,
+            get_config=lambda: cfg_bo,
+            is_refiner_active=lambda: False,
+            llm_edit_fn=_slow_err_then_ok,
+            enabled=True,
+        )
+        err_r = p3c_bo.process_once(now=60.0)
+        assert err_r is not None and err_r.status == "error"
+        assert p3c_bo.process_once(now=70.0) is None, "Must stay in backoff until 60 + elapsed + 15s"
+        ok_r = p3c_bo.process_once(now=76.0)
+        assert ok_r is not None and ok_r.status == "unchanged" and bo_attempts[0] == 2
+        tx_bo.close()
+
+        # Pass 3A audio coverage pre-check skips GPU beam decode on partial/truncated audio,
+        # and 34.5s span preserves full tail without chopping into cand.span_end_t
+        assert _p3a_mod.PASS3A_PRE_PAD_S >= 0.50
+        tx_cov = text_format.TranscriptLogger(td_path / "p3a_cov")
+        cfg_cov = gui_config.OverlayConfig(refiner_enabled=True, pass3_acoustic_redecode_enabled=True, pass3_beam_size=3)
+        tx_cov._records.extend([
+            text_format.TranscriptEntry("12:00:01", "Speaker 1", "First long part of a twenty five second span here", polished=True, started_t=10.0, created_t=22.0),
+            text_format.TranscriptEntry("12:00:13", "Speaker 1", "Second part continuing to thirty five seconds total.", polished=True, started_t=22.5, created_t=35.0),
+        ])
+        tx_cov._invalidate_grouped_cache()
+        ring_short = replay_clip.RollingAudioSlotRing(enabled=True, sample_rate=16000)
+        for sec_s in range(30, 36):  # Only 6s out of 25s present (< 72% floor)
+            ring_short.push(np.full(16000, 0.05, dtype=np.float32), mono_t=float(sec_s + 1))
+        cov_calls = [0]
+        p3a_cov = _p3a_mod.Pass3AAcousticRedecoder(
+            transcript=tx_cov,
+            audio_ring=ring_short,
+            refiner=ref_p3a,
+            get_config=lambda: cfg_cov,
+            redecode_fn=lambda pcm, **kw: (cov_calls.__setitem__(0, cov_calls[0] + 1), ("x", "ok"))[1],
+            enabled=True,
+        )
+        assert p3a_cov.process_once(now=55.0) is None
+        assert cov_calls[0] == 0 and tx_cov._records[0].pass3a_done is True and tx_cov._records[1].pass3a_done is True
+        tx_cov.close()
+        ring_short.configure(enabled=False)
+
+        tx_tail = text_format.TranscriptLogger(td_path / "p3a_tail")
+        tx_tail._records.extend([
+            text_format.TranscriptEntry("12:00:01", "Speaker 1", "First half of a full thirty four point five second span", polished=True, started_t=10.0, created_t=27.0),
+            text_format.TranscriptEntry("12:00:18", "Speaker 1", "Second half finishing right at forty four point five seconds.", polished=True, started_t=27.5, created_t=44.5),
+        ])
+        tx_tail._invalidate_grouped_cache()
+        ring_tail = replay_clip.RollingAudioSlotRing(enabled=True, sample_rate=16000)
+        for sec_t in range(9, 46):
+            val_t = 0.90 if sec_t >= 44 else 0.10
+            ring_tail.push(np.full(16000, val_t, dtype=np.float32), mono_t=float(sec_t + 1))
+        tail_max: list[float] = []
+        p3a_tail = _p3a_mod.Pass3AAcousticRedecoder(
+            transcript=tx_tail,
+            audio_ring=ring_tail,
+            refiner=ref_p3a,
+            get_config=lambda: cfg_cov,
+            redecode_fn=lambda pcm, **kw: (tail_max.append(float(np.max(pcm[-4000:]))), ("First half of a full thirty four point five second span Second half finishing right at forty four point five seconds.", "ok"))[1],
+            enabled=True,
+        )
+        res_tail = p3a_tail.process_once(now=65.0)
+        assert res_tail is not None and tail_max and tail_max[0] > 0.80, f"34.5s span tail was truncated: tail_max={tail_max}"
+        tx_tail.close()
+        ring_tail.configure(enabled=False)
+
+        assert "stream_callback=_audio_cb" in oa_p3a_src and "pass3_audio_ring.push(pcm_16k, mono_t=t_cap)" in oa_p3a_src
+        assert "silent_idle_chunk" in oa_p3a_src and "from_live_audio = False" in oa_p3a_src
+
 
 def stage_5_audit_stamps() -> None:
     subprocess.run(

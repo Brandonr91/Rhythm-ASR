@@ -20,6 +20,7 @@ import ctypes
 import gc
 import logging
 import math
+import queue
 import subprocess
 import sys
 import threading
@@ -849,8 +850,35 @@ class CaptureWorker(QObject):
                                     sp_short = SpeakerDiarizer.short_model_tag(self.diarizer.active_model_name)
                                     sp_tag = f" + {sp_short}"
 
-                                # Open the WASAPI stream BEFORE marking live / clearing reconnect_notified
-                                # so a sleeping monitor whose endpoint still enumerates never flickers live->loading.
+                                # Open the WASAPI stream with a non-blocking callback queue BEFORE marking live
+                                # so 20-35 ms CUDA inference steps never overflow PortAudio's 10 ms buffer and
+                                # a sleeping monitor whose endpoint still enumerates never flickers live->loading.
+                                pcm_q: queue.Queue[tuple[bytes, float]] = queue.Queue(maxsize=256)
+
+                                def _audio_cb(in_data, _frame_count, _time_info, _status_flags):
+                                    try:
+                                        if self._stop_evt.is_set():
+                                            return (None, pyaudio.paComplete)
+                                        if in_data:
+                                            t_cb = time.monotonic()
+                                            try:
+                                                pcm_q.put_nowait((in_data, t_cb))
+                                            except queue.Full:
+                                                try:
+                                                    pcm_q.get_nowait()
+                                                except queue.Empty:
+                                                    pass
+                                                try:
+                                                    pcm_q.put_nowait((in_data, t_cb))
+                                                except queue.Full:
+                                                    pass
+                                        return (None, pyaudio.paContinue)
+                                    except Exception:
+                                        return (
+                                            None,
+                                            pyaudio.paComplete if self._stop_evt.is_set() else pyaudio.paContinue,
+                                        )
+
                                 stream = p.open(
                                     format=pyaudio.paFloat32,
                                     channels=ch,
@@ -858,6 +886,7 @@ class CaptureWorker(QObject):
                                     input=True,
                                     input_device_index=int(target["index"]),
                                     frames_per_buffer=frames,
+                                    stream_callback=_audio_cb,
                                 )
 
                             self._active_label = label
@@ -877,6 +906,7 @@ class CaptureWorker(QObject):
                             last_sp_ids = tuple(sid for sid, _ in self.diarizer.list_speakers())
                             self.speakers_changed.emit()
                             silence_gate = IdleSilenceGate(sample_rate=SAMPLE_RATE)
+                            silent_idle_chunk = np.zeros(int(round(0.25 * SAMPLE_RATE)), dtype=np.float32)
                             rollup_t0 = time.monotonic()
                             r_step_ms: list[float] = []
                             r_active_s = 0.0
@@ -897,25 +927,39 @@ class CaptureWorker(QObject):
                                         right_frames=pending_cfg[1],
                                         use_agc=pending_cfg[2],
                                     )
-                                raw = stream.read(frames, exception_on_overflow=False)
-                                pcm = np.frombuffer(raw, dtype=np.float32)
-                                if ch > 1:
-                                    pcm = pcm.reshape(-1, ch).mean(axis=1)
-                                if resampler is not None and pcm.size > 0:
-                                    pcm_16k = resampler.resample_chunk(pcm).astype(np.float32, copy=False)
-                                else:
-                                    pcm_16k = pcm.astype(np.float32, copy=False)
-                                if pcm_16k.size == 0:
-                                    continue
+                                from_live_audio = True
+                                try:
+                                    raw, t_cap = pcm_q.get(timeout=0.25)
+                                except queue.Empty:
+                                    if self._stop_evt.is_set():
+                                        break
+                                    if not stream.is_active():
+                                        raise OSError("WASAPI loopback stream stopped unexpectedly")
+                                    # When Windows desktop playback stops completely, WASAPI pauses callbacks
+                                    # while stream.is_active() stays True. Advance IdleSilenceGate / engine.flush()
+                                    # / auto-stop with synthetic silence without overwriting the speech audio rings.
+                                    from_live_audio = False
+                                    t_cap = time.monotonic()
+                                    pcm_16k = silent_idle_chunk
+                                if from_live_audio:
+                                    pcm = np.frombuffer(raw, dtype=np.float32)
+                                    if ch > 1:
+                                        pcm = pcm.reshape(-1, ch).mean(axis=1)
+                                    if resampler is not None and pcm.size > 0:
+                                        pcm_16k = resampler.resample_chunk(pcm).astype(np.float32, copy=False)
+                                    else:
+                                        pcm_16k = pcm.astype(np.float32, copy=False)
+                                    if pcm_16k.size == 0:
+                                        continue
 
-                                if self.cfg.replay_buffer_enabled:
-                                    self.replay_buf.push(pcm_16k)
-                                if (
-                                    self.cfg.pass3_refiner_enabled
-                                    or (self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled)
-                                    or (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)
-                                ):
-                                    self.pass3_audio_ring.push(pcm_16k)
+                                    if self.cfg.replay_buffer_enabled:
+                                        self.replay_buf.push(pcm_16k)
+                                    if (
+                                        self.cfg.pass3_refiner_enabled
+                                        or (self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled)
+                                        or (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)
+                                    ):
+                                        self.pass3_audio_ring.push(pcm_16k, mono_t=t_cap)
 
                                 telem_on = telem is not None and telem.enabled
                                 chunk_s = float(pcm_16k.size) / float(SAMPLE_RATE)
@@ -952,7 +996,7 @@ class CaptureWorker(QObject):
                                             sp_ready = self._ensure_diarizer()
                                             sp_load_failed = not sp_ready
                                     if sp_ready:
-                                        speaker_id = self.diarizer.feed_audio(pcm_16k, time.monotonic())
+                                        speaker_id = self.diarizer.feed_audio(pcm_16k, t_cap)
                                         cur_sp_ver = getattr(self.diarizer, "speakers_version", -1)
                                         if cur_sp_ver < 0 or cur_sp_ver != last_sp_ver:
                                             last_sp_ver = cur_sp_ver

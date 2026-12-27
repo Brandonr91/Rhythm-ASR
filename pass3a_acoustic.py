@@ -44,9 +44,12 @@ PASS3A_MIN_SINGLE_SPAN_S = 10.0
 PASS3A_MAX_SPAN_S = 34.5
 PASS3A_TARGET_READY_S = 20.0
 PASS3A_BLOCK_GAP_S = 8.0
-PASS3A_AUDIO_PAD_S = 0.15
+PASS3A_PRE_PAD_S = 0.65
+PASS3A_POST_PAD_S = 0.25
+PASS3A_AUDIO_PAD_S = PASS3A_PRE_PAD_S
 PASS3A_MAX_EXTRACT_S = 34.8
 PASS3A_MIN_EXTRACT_SAMPLES = 16000
+PASS3A_MIN_AUDIO_COVERAGE = 0.72
 PASS3A_MIN_WORDS = 4
 PASS3A_MAX_WORDS = 200
 PASS3A_MIN_RETENTION_CAP = 0.72
@@ -470,13 +473,28 @@ class Pass3AAcousticRedecoder:
         if cand is None:
             return None
 
-        ext_start = max(0.0, cand.span_start_t - PASS3A_AUDIO_PAD_S)
-        ext_end = cand.span_end_t + PASS3A_AUDIO_PAD_S
+        ext_start = max(0.0, cand.span_start_t - PASS3A_PRE_PAD_S)
+        ext_end = cand.span_end_t + PASS3A_POST_PAD_S
+        # Trim excess padding before ever cutting into [cand.span_start_t, cand.span_end_t]
+        excess = (ext_end - ext_start) - PASS3A_MAX_EXTRACT_S
+        if excess > 0.0:
+            trim_post = min(excess, max(0.0, ext_end - cand.span_end_t))
+            ext_end -= trim_post
+            excess -= trim_post
+        if excess > 0.0:
+            trim_pre = min(excess, max(0.0, cand.span_start_t - ext_start))
+            ext_start += trim_pre
+            excess -= trim_pre
         if (ext_end - ext_start) > PASS3A_MAX_EXTRACT_S:
             ext_end = ext_start + PASS3A_MAX_EXTRACT_S
         pcm = self.audio_ring.extract_range(ext_start, ext_end)
-        if pcm.size < PASS3A_MIN_EXTRACT_SAMPLES:
-            # Audio has already rolled out of the 5-min ring; mark pass3a_done so Pass 3A moves on
+        extracted_s = float(pcm.size) / 16000.0
+        min_required_s = max(
+            float(PASS3A_MIN_EXTRACT_SAMPLES) / 16000.0,
+            min(float(cand.audio_dur_s), PASS3A_MAX_EXTRACT_S) * PASS3A_MIN_AUDIO_COVERAGE,
+        )
+        if pcm.size < PASS3A_MIN_EXTRACT_SAMPLES or extracted_s < min_required_s:
+            # Audio is incomplete or rolled out of the ring; skip GPU beam decode and mark pass3a_done
             self.transcript.mark_pass3a_done(
                 cand.start_idx,
                 cand.end_idx,
@@ -526,8 +544,9 @@ class Pass3AAcousticRedecoder:
             )
 
         if r_status in ("busy", "yielded"):
+            bo_base = time.monotonic() if now is None else (t_now + max(0.0, time.perf_counter() - t0))
             with self._lock:
-                self._backoff_until = time.monotonic() + PASS3A_BUSY_BACKOFF_S
+                self._backoff_until = bo_base + PASS3A_BUSY_BACKOFF_S
             self._emit_telemetry(
                 {
                     "start_idx": int(cand.start_idx),
@@ -560,13 +579,15 @@ class Pass3AAcousticRedecoder:
             )
 
         if r_status == "unloaded":
+            bo_base = time.monotonic() if now is None else (t_now + max(0.0, time.perf_counter() - t0))
             with self._lock:
-                self._backoff_until = time.monotonic() + PASS3A_UNLOADED_BACKOFF_S
+                self._backoff_until = bo_base + PASS3A_UNLOADED_BACKOFF_S
             return None
 
         if r_status != "ok" or not (cand_text or "").strip():
+            bo_base = time.monotonic() if now is None else (t_now + max(0.0, time.perf_counter() - t0))
             with self._lock:
-                self._backoff_until = time.monotonic() + PASS3A_ERROR_BACKOFF_S
+                self._backoff_until = bo_base + PASS3A_ERROR_BACKOFF_S
             # Mark pass3a_done on timeout/empty so a single hard span does not spin forever
             if r_status in ("timeout", "ok"):
                 self.transcript.mark_pass3a_done(

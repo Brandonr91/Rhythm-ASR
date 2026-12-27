@@ -32,7 +32,8 @@ DEFAULT_REPLAY_SECONDS = 60
 
 PASS3_SLOT_COUNT = 5
 PASS3_SLOT_SECONDS = 60
-PASS3_MAX_GAP_S = 0.50
+PASS3_MAX_GAP_S = 10.0
+PASS3_PAD_GAP_MIN_S = 0.20
 
 _LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s*(?:([^:\n]{1,64}):\s*)?(.*)$")
 
@@ -425,29 +426,50 @@ class RollingAudioSlotRing:
         with self._lock:
             if not self._enabled:
                 return
+            active = self._slots[-1] if self._slots else None
+            if (
+                active is not None
+                and active.filled > 0
+                and cur_start < (active.start_mono_t - 1.5)
+                and cur_start < (self._slots[0].start_mono_t - 1.0)
+            ):
+                # True non-monotonic backwards clock reset: recycle out-of-order slots to preserve sorted bounds
+                while self._slots:
+                    old_s = self._slots.popleft()
+                    old_s.filled = 0
+                    old_s.start_mono_t = 0.0
+                    old_s.end_mono_t = 0.0
+                    self._pool.append(old_s)
+                active = None
+
+            if active is not None and active.filled > 0:
+                delta = cur_start - active.end_mono_t
+                if delta > PASS3_MAX_GAP_S:
+                    # True long silence/pause discontinuity (> 10 s): open a fresh slot at cur_start
+                    active = self._acquire_slot_locked(cur_start)
+                elif delta > PASS3_PAD_GAP_MIN_S:
+                    # Brief pause or minor WASAPI drop (<= 10 s): silence-pad in-place inside active 60 s
+                    # slots instead of abandoning partially-filled slots, preserving full 5-min retention
+                    # and wall-clock timestamp alignment.
+                    pad_rem = int(round(delta * sr_f))
+                    while pad_rem > 0:
+                        if active.filled >= slot_cap:
+                            active = self._acquire_slot_locked(active.end_mono_t)
+                        pad_take = min(pad_rem, slot_cap - active.filled)
+                        if np is not None and isinstance(active.pcm, np.ndarray):
+                            active.pcm[active.filled : active.filled + pad_take] = 0
+                        else:
+                            active.pcm[active.filled : active.filled + pad_take] = array("h", [0]) * pad_take
+                        active.filled += pad_take
+                        active.end_mono_t = active.start_mono_t + (active.filled / sr_f)
+                        pad_rem -= pad_take
+
             while pos < n_in:
                 active = self._slots[-1] if self._slots else None
-                if active is not None and active.filled > 0 and cur_start < (active.start_mono_t - 0.05):
-                    # Non-monotonic backwards clock reset: recycle out-of-order slots to preserve sorted time bounds
-                    while self._slots:
-                        old_s = self._slots.popleft()
-                        old_s.filled = 0
-                        old_s.start_mono_t = 0.0
-                        old_s.end_mono_t = 0.0
-                        self._pool.append(old_s)
-                    active = None
                 if active is None:
                     active = self._acquire_slot_locked(cur_start)
-                else:
-                    gap = abs(cur_start - active.end_mono_t)
-                    if active.filled >= slot_cap:
-                        # Continuous 60 s slot rollover: anchor to exact previous end_mono_t so WASAPI jitter
-                        # never causes overlapping or gapped samples across slot seams.
-                        next_start = active.end_mono_t if gap <= PASS3_MAX_GAP_S else max(cur_start, active.end_mono_t)
-                        active = self._acquire_slot_locked(next_start)
-                    elif active.filled > 0 and gap > PASS3_MAX_GAP_S:
-                        next_start = max(cur_start, active.end_mono_t)
-                        active = self._acquire_slot_locked(next_start)
+                elif active.filled >= slot_cap:
+                    active = self._acquire_slot_locked(active.end_mono_t)
                 take = min(n_in - pos, slot_cap - active.filled)
                 active.pcm[active.filled : active.filled + take] = pcm_i16[pos : pos + take]
                 active.filled += take

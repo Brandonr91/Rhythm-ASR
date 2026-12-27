@@ -52,7 +52,7 @@ PASS3_MAX_BLOCK_WORDS = 220
 PASS3_MIN_BLOCK_WORDS = 3
 PASS3_READY_WORDS = 75
 PASS3_CONTEXT_MAX_CHARS = 6000
-PASS3_LLM_TIMEOUT_S = 18.0
+PASS3_LLM_TIMEOUT_S = 35.0
 PASS3_ERROR_BACKOFF_S = 15.0
 
 _PASS3_CTX_TAG_RE = re.compile(r"<context>.*?</context>", re.DOTALL | re.IGNORECASE)
@@ -835,8 +835,9 @@ class Pass3Refiner:
                 cand_block.end_idx,
                 exc,
             )
+            backoff_base = time.monotonic() if now is None else (t_now + max(0.0, time.perf_counter() - t0))
             with self._lock:
-                self._error_backoff_until = t_now + PASS3_ERROR_BACKOFF_S
+                self._error_backoff_until = backoff_base + PASS3_ERROR_BACKOFF_S
             err_res = Pass3JobResult(
                 start_idx=cand_block.start_idx,
                 end_idx=cand_block.end_idx,
