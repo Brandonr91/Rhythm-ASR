@@ -1,0 +1,103 @@
+"""Canonical re-export facade for `rhythm_asr.app` (42/42 symbols)."""
+
+from __future__ import annotations
+
+from rhythm_asr.app.constants import (
+    APP_DIR,
+    ERROR_ALREADY_EXISTS,
+    HK_COPY,
+    HK_LOCK,
+    HK_RECAP,
+    HK_REPLAY,
+    HK_TOGGLE,
+    HK_VISIBLE,
+    INSTANCE_KEY,
+    LOG_FILE,
+    MODEL_DIR,
+    MOD_ALT,
+    MOD_CONTROL,
+    MOD_NOREPEAT,
+    STATE_COLORS,
+    TRANSCRIPTS_DIR,
+    WM_HOTKEY,
+    logger,
+)
+from rhythm_asr.app.hotkeys import (
+    HotkeyFilter,
+    _WIN_MSG,
+    _WIN_MSG_PTR,
+)
+from rhythm_asr.app.capture import (
+    CaptureWorker,
+    IdleSilenceGate,
+    StandbyAudioWatchdog,
+    _PORTAUDIO_LOCK,
+    _portaudio_session,
+    _select_loopback_device,
+    list_loopback_names,
+)
+from rhythm_asr.app.overlay_widget import (
+    CaptionOverlay,
+    _block_height,
+    _effect_margin,
+    _gaussian_blur_alpha,
+    _make_anim,
+    _make_font,
+)
+from rhythm_asr.app.bridge_adapter import (
+    QtBridgeAdapter,
+    _qt_argb_to_css_hex,
+)
+from rhythm_asr.app.controller import (
+    OverlayApp,
+    _INSTANCE_MUTEX,
+    _bring_window_front,
+    _make_tray_icon,
+    _setup_logging,
+    main,
+)
+
+__all__ = [
+    "APP_DIR",
+    "CaptionOverlay",
+    "CaptureWorker",
+    "ERROR_ALREADY_EXISTS",
+    "HK_COPY",
+    "HK_LOCK",
+    "HK_RECAP",
+    "HK_REPLAY",
+    "HK_TOGGLE",
+    "HK_VISIBLE",
+    "HotkeyFilter",
+    "INSTANCE_KEY",
+    "IdleSilenceGate",
+    "LOG_FILE",
+    "MODEL_DIR",
+    "MOD_ALT",
+    "MOD_CONTROL",
+    "MOD_NOREPEAT",
+    "OverlayApp",
+    "QtBridgeAdapter",
+    "STATE_COLORS",
+    "StandbyAudioWatchdog",
+    "TRANSCRIPTS_DIR",
+    "WM_HOTKEY",
+    "_INSTANCE_MUTEX",
+    "_PORTAUDIO_LOCK",
+    "_WIN_MSG",
+    "_WIN_MSG_PTR",
+    "_block_height",
+    "_bring_window_front",
+    "_effect_margin",
+    "_gaussian_blur_alpha",
+    "_make_anim",
+    "_make_font",
+    "_make_tray_icon",
+    "_portaudio_session",
+    "_qt_argb_to_css_hex",
+    "_select_loopback_device",
+    "_setup_logging",
+    "list_loopback_names",
+    "logger",
+    "main",
+]

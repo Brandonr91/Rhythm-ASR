@@ -814,7 +814,7 @@ def test_web_bridge_v2_wave0() -> None:
             import gui_config as _gc
             import text_format as _tf
             import transcript_analyzer as _ta
-            ov_tree = _ast.parse((REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8"))
+            ov_tree = _ast.parse((REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8"))
             ov_imports = {
                 alias.asname or alias.name
                 for node in _ast.walk(ov_tree)

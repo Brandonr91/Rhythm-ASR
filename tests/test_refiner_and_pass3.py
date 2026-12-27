@@ -1036,7 +1036,7 @@ def test_pass3_phase1() -> None:
 
         # 8d. Execute real overlay_app.AppController._on_pass3_block_ready via AST (zero Qt import)
         #     comparing canary_ast (preserve translation, 0 LLM submits) vs local_llm (clear + re-submit)
-        ov_tree_p3 = ast.parse((REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8"))
+        ov_tree_p3 = ast.parse((REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8"))
         on_p3_fn_node = None
         for node_p3 in ast.walk(ov_tree_p3):
             if isinstance(node_p3, ast.FunctionDef) and node_p3.name == "_on_pass3_block_ready":
@@ -1298,7 +1298,7 @@ def test_perf_batch_issue29() -> None:
         assert abs(rep["refiner"]["weighted_rtf"] - 0.1222) < 0.002
 
         # 7. Structural guard for Ollama num_ctx unification & Web PWA performance fixes (B-01, B-04, B-05, B-07, B-11)
-        ov_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+        ov_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8")
         assert "unified_ctx = 8192 if bool(getattr(cfg_snap, \"pass3_refiner_enabled\", False)) else 2048" in ov_src
         vlog_src = (REPO_ROOT / "web" / "src" / "components" / "VirtualLog.tsx").read_text(encoding="utf-8")
         app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
@@ -1859,7 +1859,7 @@ def test_perf_batch_issue29() -> None:
             assert got_mid_err and open_calls[0] == 1, f"Mid-stream URLError must not retry: calls={open_calls[0]}"
 
             # 11i. overlay_app wires non-blocking shutdown-cancellable startup warm check
-            oa_src_oll = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+            oa_src_oll = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8")
             assert "ensure_local_ollama_running" in oa_src_oll and "rhythm-ollama-autostart" in oa_src_oll and "_shutdown_evt" in oa_src_oll
         finally:
             (
@@ -2086,7 +2086,11 @@ def test_perf_batch_issue29() -> None:
         assert ring_p3a.allocated_bytes == 0
 
         # 12e. CaptureWorker live push guard includes standalone Pass 3A, telemetry scorecard & cross-surface UI parity
-        oa_p3a_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+        oa_p3a_src = (
+            (REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "src" / "rhythm_asr" / "app" / "capture.py").read_text(encoding="utf-8")
+        )
         assert "or (self.cfg.pass3_acoustic_redecode_enabled and self.cfg.refiner_enabled)" in oa_p3a_src
         telem_p3a_path = td_path / "p3a_telem.jsonl"
         telem_p3a_path.write_text(

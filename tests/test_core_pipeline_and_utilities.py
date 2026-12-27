@@ -88,8 +88,8 @@ def test_core_regressions_and_overlay_guards() -> None:
         assert rep["resources"]["rss_steady_start_mb"] == 600.0
 
     # 4. HotkeyFilter zero-ctypes-leak static + runtime invariant
-    overlay_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
-    tree = ast.parse(overlay_src)
+    hotkeys_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "hotkeys.py").read_text(encoding="utf-8")
+    tree = ast.parse(hotkeys_src)
     top_names = {
         node.name for node in tree.body if isinstance(node, ast.ClassDef)
     } | {
@@ -234,9 +234,15 @@ def test_core_regressions_and_overlay_guards() -> None:
     assert trk.sustained_s == 0.0
 
     # Static guards: _notify_tray routes all OverlayApp tray toasts, PortAudio is serialized, & Vocab Pack pills escape '&'
+    overlay_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8")
+    capture_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "capture.py").read_text(encoding="utf-8")
+    cap_tree = ast.parse(capture_src)
+    cap_top_names = {
+        t.id for node in cap_tree.body if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Name)
+    }
     assert overlay_src.count("self.tray.showMessage(") == 1, "All OverlayApp tray notifications must go through _notify_tray()"
-    assert "_PORTAUDIO_LOCK" in top_names, "overlay_app.py must serialize PortAudio init/open/close/terminate under _PORTAUDIO_LOCK"
-    assert "with pyaudio.PyAudio(" not in overlay_src, "Bare 'with pyaudio.PyAudio()' runs terminate() outside _PORTAUDIO_LOCK"
+    assert "_PORTAUDIO_LOCK" in cap_top_names, "rhythm_asr/app/capture.py must serialize PortAudio init/open/close/terminate under _PORTAUDIO_LOCK"
+    assert "with pyaudio.PyAudio(" not in capture_src and "with pyaudio.PyAudio(" not in overlay_src, "Bare 'with pyaudio.PyAudio()' runs terminate() outside _PORTAUDIO_LOCK"
     settings_src = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
     assert 'pk.title.replace("&", "&&")' in settings_src, "Vocab pack pill titles must escape '&' as '&&'"
 
@@ -480,7 +486,7 @@ def test_keyword_watch_v2_1() -> None:
     assert t4 == ["NVIDIA"]
 
     # 5. Single tray.showMessage call-site invariant in overlay_app.py + load_config() clamping
-    ov_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+    ov_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "controller.py").read_text(encoding="utf-8")
     assert ov_src.count("self.tray.showMessage(") == 1, "overlay_app.py must route all tray alerts through _notify_tray()"
     with tempfile.TemporaryDirectory() as td:
         for raw_val, expected in ((True, 30), (1, 5), (999, 300), ("bad", 30)):
