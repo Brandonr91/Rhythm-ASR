@@ -32,6 +32,16 @@ def cuda_ort_providers() -> list[str | tuple[str, dict[str, str]]]:
     ]
 
 
+def make_cuda_shrink_run_options(ort_mod: object) -> object | None:
+    """Return ORT RunOptions configured to shrink idle `gpu:0` CUDA BFC arena blocks post-warmup."""
+    try:
+        ro = ort_mod.RunOptions()  # type: ignore[attr-defined]
+        ro.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        return ro
+    except Exception:
+        return None
+
+
 def configure_cuda_dlls() -> list[Path]:
     """Thread-safely register `.venv/.../nvidia/*/bin` DLL directories exactly once."""
     global _CONFIGURED

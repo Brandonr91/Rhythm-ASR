@@ -5055,6 +5055,21 @@ def _test_perf_batch_issue29() -> None:
         assert "pass3_speaker_recluster_enabled" in stab_src and "pass3_speaker_ensemble_enabled" in stab_src
         assert "pass3b_recluster_switch" in sw_src and "pass3b_ensemble_switch" in sw_src
 
+        # 10. Post-warmup CUDA BFC arena shrinkage helper & wiring (engine.py + speaker_id.py)
+        import cuda_env as _cuda_env_mod
+        class _FakeRO:
+            def __init__(self):
+                self.entries: dict[str, str] = {}
+            def add_run_config_entry(self, k: str, v: str) -> None:
+                self.entries[k] = v
+        fake_ort = _types.SimpleNamespace(RunOptions=_FakeRO)
+        ro_chk = _cuda_env_mod.make_cuda_shrink_run_options(fake_ort)
+        assert ro_chk is not None and ro_chk.entries.get("memory.enable_memory_arena_shrinkage") == "gpu:0"
+        assert _cuda_env_mod.make_cuda_shrink_run_options(object()) is None
+        eng_src = (REPO_ROOT / "engine.py").read_text(encoding="utf-8")
+        sp_src = (REPO_ROOT / "speaker_id.py").read_text(encoding="utf-8")
+        assert "make_cuda_shrink_run_options" in eng_src and "make_cuda_shrink_run_options" in sp_src
+
 
 def stage_5_audit_stamps() -> None:
     subprocess.run(

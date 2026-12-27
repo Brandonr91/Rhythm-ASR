@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import soxr
 
-from cuda_env import configure_cuda_dlls, cuda_ort_providers
+from cuda_env import configure_cuda_dlls, cuda_ort_providers, make_cuda_shrink_run_options
 
 SAMPLE_RATE = 16000
 HOP = 160              # 10 ms per feature frame
@@ -194,6 +194,15 @@ class ParakeetUnifiedEngine:
             (self.min_chunks * SUB + self.right_frames + 1) * HOP + 512,
         )
         self.feed(np.zeros(warm_samples, dtype=np.float32), SAMPLE_RATE, bypass_agc=True)
+        # Reclaim transient post-warmup CUDA BFC arena blocks without affecting steady-state latency
+        if self.active_provider == "CUDAExecutionProvider":
+            shrink_ro = make_cuda_shrink_run_options(ort)
+            if shrink_ro is not None:
+                self.enc.run(
+                    None,
+                    {"audio_signal": warm, "length": np.array([warm_len], dtype=np.int64)},
+                    run_options=shrink_ro,
+                )
         self.reset()
 
         self._loaded = True

@@ -23,7 +23,7 @@ from typing import Callable
 
 import numpy as np
 
-from cuda_env import configure_cuda_dlls, cuda_ort_providers
+from cuda_env import configure_cuda_dlls, cuda_ort_providers, make_cuda_shrink_run_options
 
 logger = logging.getLogger("parakeet_speaker")
 
@@ -1152,7 +1152,12 @@ class SpeakerDiarizer:
             dummy = np.zeros((1, REDIMNET2_B6_WIN), dtype=np.float32)
         else:
             dummy = np.zeros((1, 100, 80), dtype=np.float32)
-        out = sess.run([out_name], {in_name: dummy})[0]
+        shrink_ro = (
+            make_cuda_shrink_run_options(ort)
+            if active_prov == "CUDAExecutionProvider"
+            else None
+        )
+        out = sess.run([out_name], {in_name: dummy}, run_options=shrink_ro)[0]
         emb_dim = int(out.shape[-1])
         model_ver = canonical_speaker_model_version(target_path.name, emb_dim)
 
