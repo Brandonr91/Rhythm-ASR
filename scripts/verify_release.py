@@ -5070,6 +5070,214 @@ def _test_perf_batch_issue29() -> None:
         sp_src = (REPO_ROOT / "speaker_id.py").read_text(encoding="utf-8")
         assert "make_cuda_shrink_run_options" in eng_src and "make_cuda_shrink_run_options" in sp_src
 
+        # 11. Local Ollama auto-start guardrails (loopback-only, single-flight, no-respawn after manual quit, retry)
+        import io as _io
+        import urllib.error as _urlerr
+        import transcript_analyzer
+        orig_ta_state = (
+            transcript_analyzer._ollama_launching,
+            transcript_analyzer._ollama_spawned,
+            transcript_analyzer._ollama_spawn_ts,
+            transcript_analyzer._ollama_seen_up,
+            transcript_analyzer._ollama_auto_attempted,
+            transcript_analyzer._ollama_spawned_proc,
+            transcript_analyzer._probe_ollama_version,
+            transcript_analyzer._find_ollama_launch_cmd,
+            transcript_analyzer._spawn_local_ollama,
+            transcript_analyzer._HTTP_OPENER,
+        )
+        try:
+            def _reset_ollama_state() -> None:
+                transcript_analyzer._ollama_launching = False
+                transcript_analyzer._ollama_spawned = False
+                transcript_analyzer._ollama_spawn_ts = 0.0
+                transcript_analyzer._ollama_seen_up = False
+                transcript_analyzer._ollama_auto_attempted = False
+                transcript_analyzer._ollama_spawned_proc = None
+                transcript_analyzer._OLLAMA_BOOT_EVT.set()
+
+            # 11a. Non-loopback URLs must never trigger auto-start
+            _reset_ollama_state()
+            spawn_calls: list[tuple[list[str], bool]] = []
+            transcript_analyzer._probe_ollama_version = lambda url, timeout=1.0: False
+            transcript_analyzer._find_ollama_launch_cmd = lambda: (["ollama", "serve"], False)
+            transcript_analyzer._spawn_local_ollama = lambda cmd, is_gui: (spawn_calls.append((cmd, is_gui)), True)[1]
+            assert transcript_analyzer.ensure_local_ollama_running("https://example.com:11434", wait_s=1.0) is False
+            assert transcript_analyzer.ensure_local_ollama_running("http://192.168.1.50:11434", wait_s=1.0) is False
+            assert len(spawn_calls) == 0
+
+            # 11b. Already-running Ollama marks seen_up=True without spawning; subsequent stop does NOT respawn
+            _reset_ollama_state()
+            server_up = [True]
+            transcript_analyzer._probe_ollama_version = lambda url, timeout=1.0: server_up[0]
+            assert transcript_analyzer.ensure_local_ollama_running("http://127.0.0.1:11434", wait_s=1.0) is True
+            assert len(spawn_calls) == 0 and transcript_analyzer._ollama_seen_up is True
+            server_up[0] = False
+            assert transcript_analyzer.ensure_local_ollama_running("http://127.0.0.1:11434", wait_s=1.0) is False
+            assert len(spawn_calls) == 0, "Must not respawn Ollama after user manually closed it mid-session"
+
+            # 11c. Concurrent cold start spawns once (single-flight); peer still succeeds even if leader cancels early
+            _reset_ollama_state()
+            server_up[0] = False
+            spawn_started = threading.Event()
+            leader_cancel = threading.Event()
+            def _slow_spawn_peer_test(cmd: list[str], is_gui: bool) -> bool:
+                spawn_calls.append((cmd, is_gui))
+                spawn_started.set()
+                def _delayed_ready() -> None:
+                    time.sleep(0.18)
+                    server_up[0] = True
+                threading.Thread(target=_delayed_ready, daemon=True).start()
+                leader_cancel.set()
+                return True
+            transcript_analyzer._spawn_local_ollama = _slow_spawn_peer_test
+            res_leader: list[bool] = []
+            res_peer: list[bool] = []
+            t_a = threading.Thread(target=lambda: res_leader.append(transcript_analyzer.ensure_local_ollama_running("http://127.0.0.1:11434", cancel_evt=leader_cancel, wait_s=3.0)))
+            t_b = threading.Thread(target=lambda: (spawn_started.wait(1.0), res_peer.append(transcript_analyzer.ensure_local_ollama_running("http://127.0.0.1:11434", wait_s=3.0))))
+            t_a.start()
+            t_b.start()
+            t_a.join(5.0)
+            t_b.join(5.0)
+            assert res_leader == [False] and res_peer == [True] and len(spawn_calls) == 1, f"Unexpected single-flight result: leader={res_leader}, peer={res_peer}, spawns={len(spawn_calls)}"
+
+            # 11d. Missing binary fails softly without raising
+            _reset_ollama_state()
+            server_up[0] = False
+            transcript_analyzer._find_ollama_launch_cmd = lambda: None
+            assert transcript_analyzer.ensure_local_ollama_running("http://127.0.0.1:11434", wait_s=1.0) is False
+
+            # 11e. _stream_chat_request and list_backend_models each cold-start and retry independently on URLError
+            class _FakeResp:
+                def __init__(self, payload_bytes: bytes, *, mid_stream_err: Exception | None = None):
+                    self._bio = _io.BytesIO(payload_bytes)
+                    self.status = 200
+                    self._mid_stream_err = mid_stream_err
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def __iter__(self):
+                    for ln in self._bio:
+                        yield ln
+                    if self._mid_stream_err is not None:
+                        raise self._mid_stream_err
+                def read(self):
+                    return self._bio.read()
+
+            _reset_ollama_state()
+            server_up[0] = False
+            spawn_calls.clear()
+            transcript_analyzer._find_ollama_launch_cmd = lambda: (["ollama", "serve"], False)
+            transcript_analyzer._spawn_local_ollama = lambda cmd, is_gui: (spawn_calls.append((cmd, is_gui)), server_up.__setitem__(0, True), True)[2]
+            class _FakeOpener:
+                def open(self, req, timeout=5.0):
+                    if not server_up[0]:
+                        raise _urlerr.URLError("Connection refused")
+                    if req.full_url.endswith("/api/tags"):
+                        return _FakeResp(b'{"models":[{"name":"qwen3.5-text:9b"}]}')
+                    return _FakeResp(b'{"message":{"content":"OK"},"done":true}\n')
+            transcript_analyzer._HTTP_OPENER = _FakeOpener()
+            out_txt = transcript_analyzer._stream_chat_request(
+                provider="ollama",
+                model="qwen3.5-text:9b",
+                base_url="",
+                api_key_env="",
+                system_prompt="sys",
+                user_prompt="hi",
+                fast_no_think=True,
+                keep_alive=0,
+            )
+            assert out_txt == "OK" and len(spawn_calls) == 1
+
+            # Reset completely so list_backend_models exercises its own cold-start URLError -> auto-start -> retry
+            _reset_ollama_state()
+            server_up[0] = False
+            spawn_calls.clear()
+            assert transcript_analyzer.list_backend_models("ollama") == ["qwen3.5-text:9b"]
+            assert len(spawn_calls) == 1, f"Expected list_backend_models cold start to spawn once, got {len(spawn_calls)}"
+
+            # 11f. HTTPError (including failing HTTP 400 think:false fallback) must NEVER trigger auto-start or misreport connection error
+            _reset_ollama_state()
+            server_up[0] = True
+            spawn_calls.clear()
+            http400_calls = [0]
+            class _Http400Opener:
+                def open(self, req, timeout=5.0):
+                    http400_calls[0] += 1
+                    raise _urlerr.HTTPError(req.full_url, 400, "Bad Request", {}, _io.BytesIO(b'{"error":"bad option"}'))
+            transcript_analyzer._HTTP_OPENER = _Http400Opener()
+            err_msg = ""
+            try:
+                transcript_analyzer._stream_chat_request(
+                    provider="ollama", model="qwen3.5-text:9b", base_url="", api_key_env="",
+                    system_prompt="sys", user_prompt="hi", fast_no_think=True, keep_alive=0,
+                )
+            except RuntimeError as exc_400:
+                err_msg = str(exc_400)
+            assert "HTTP 400" in err_msg and "bad option" in err_msg and "Could not connect" not in err_msg, f"Bad 400 error: {err_msg}"
+            assert http400_calls[0] == 2 and len(spawn_calls) == 0, f"Expected 2 attempts (payload+fallback) and 0 spawns, got calls={http400_calls[0]}, spawns={len(spawn_calls)}"
+
+            http500_seen = False
+            try:
+                transcript_analyzer.list_backend_models("ollama")
+            except _urlerr.HTTPError:
+                http500_seen = True
+            assert http500_seen and len(spawn_calls) == 0, "list_backend_models must propagate HTTPError without spawning"
+
+            # 11g. cancel_evt during cold-start retry raises InterruptedError (not connection RuntimeError)
+            _reset_ollama_state()
+            server_up[0] = False
+            cancel_mid = threading.Event()
+            transcript_analyzer._HTTP_OPENER = _FakeOpener()
+            transcript_analyzer._spawn_local_ollama = lambda cmd, is_gui: (cancel_mid.set(), True)[1]
+            got_interrupted = False
+            try:
+                transcript_analyzer._stream_chat_request(
+                    provider="ollama", model="qwen3.5-text:9b", base_url="", api_key_env="",
+                    system_prompt="sys", user_prompt="hi", fast_no_think=True, keep_alive=0, cancel_evt=cancel_mid,
+                )
+            except InterruptedError:
+                got_interrupted = True
+            assert got_interrupted, "Expected InterruptedError when cancel_evt fires during Ollama cold-start wait"
+
+            # 11h. Already-opened stream that raises mid-stream URLError must NOT retry
+            _reset_ollama_state()
+            server_up[0] = True
+            open_calls = [0]
+            class _MidStreamFailOpener:
+                def open(self, req, timeout=5.0):
+                    open_calls[0] += 1
+                    return _FakeResp(b'{"message":{"content":"part"},"done":false}\n', mid_stream_err=_urlerr.URLError("reset"))
+            transcript_analyzer._HTTP_OPENER = _MidStreamFailOpener()
+            got_mid_err = False
+            try:
+                transcript_analyzer._stream_chat_request(
+                    provider="ollama", model="qwen3.5-text:9b", base_url="", api_key_env="",
+                    system_prompt="sys", user_prompt="hi", fast_no_think=True, keep_alive=0,
+                )
+            except RuntimeError:
+                got_mid_err = True
+            assert got_mid_err and open_calls[0] == 1, f"Mid-stream URLError must not retry: calls={open_calls[0]}"
+
+            # 11i. overlay_app wires non-blocking shutdown-cancellable startup warm check
+            oa_src_oll = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+            assert "ensure_local_ollama_running" in oa_src_oll and "rhythm-ollama-autostart" in oa_src_oll and "_shutdown_evt" in oa_src_oll
+        finally:
+            (
+                transcript_analyzer._ollama_launching,
+                transcript_analyzer._ollama_spawned,
+                transcript_analyzer._ollama_spawn_ts,
+                transcript_analyzer._ollama_seen_up,
+                transcript_analyzer._ollama_auto_attempted,
+                transcript_analyzer._ollama_spawned_proc,
+                transcript_analyzer._probe_ollama_version,
+                transcript_analyzer._find_ollama_launch_cmd,
+                transcript_analyzer._spawn_local_ollama,
+                transcript_analyzer._HTTP_OPENER,
+            ) = orig_ta_state
+            transcript_analyzer._OLLAMA_BOOT_EVT.set()
+
 
 def stage_5_audit_stamps() -> None:
     subprocess.run(

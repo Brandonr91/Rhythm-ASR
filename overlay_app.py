@@ -106,7 +106,9 @@ from text_format import (
     format_polished_words,
 )
 from transcript_analyzer import (
+    DEFAULT_OLLAMA_URL,
     AnalysisOptions,
+    ensure_local_ollama_running,
     run_catch_me_up,
     translate_utterance_llm,
     validate_catch_me_up_lines,
@@ -2182,6 +2184,8 @@ class OverlayApp(QObject):
         self._recap_cancel: threading.Event | None = None
         self._recap_thread: threading.Thread | None = None
         self._recap_job_id: int = 0
+        self._shutdown_evt = threading.Event()
+        self._ollama_autostart_thread: threading.Thread | None = None
         self._tools_menu: QMenu | None = None
         self._restart_requested: bool = False
         self.last_saved_transcript_path: Path | None = None
@@ -2509,6 +2513,25 @@ class OverlayApp(QObject):
             self.pass3_refiner.start()
         if self.cfg.pass3_speaker_recluster_enabled and self.cfg.speaker_id_enabled:
             self.pass3b_reclusterer.start()
+        needs_local_ollama = (
+            self.cfg.summary_provider == "ollama"
+            and (
+                self.cfg.pass3_refiner_enabled
+                or (self.cfg.dual_subtitles_enabled and self.cfg.dual_translator != "canary_ast")
+            )
+        )
+        if needs_local_ollama and (
+            self._ollama_autostart_thread is None or not self._ollama_autostart_thread.is_alive()
+        ):
+            th_oll = threading.Thread(
+                target=ensure_local_ollama_running,
+                args=(DEFAULT_OLLAMA_URL,),
+                kwargs={"cancel_evt": self._shutdown_evt},
+                name="rhythm-ollama-autostart",
+                daemon=True,
+            )
+            self._ollama_autostart_thread = th_oll
+            th_oll.start()
 
     def _sync_standby_watchdog(self, *, clear_cooldown: bool = False) -> None:
         if self.worker.running or not self.cfg.standby_audio_remind_enabled:
@@ -4537,6 +4560,7 @@ class OverlayApp(QObject):
                 self._analyzer_dialog = None
 
     def _cleanup(self) -> None:
+        self._shutdown_evt.set()
         self._tick_timer.stop()
         self.overlay.stop_timers()
         self.hotkeys.unregister()

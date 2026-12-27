@@ -21,8 +21,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -32,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
+
+log = logging.getLogger("parakeet_analyzer")
 
 _LINE_SP_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+([^:\[\]\r\n]{1,48}):\s+(.*)$")
 _LINE_TS_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+(.*)$")
@@ -424,6 +430,215 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 _LLM_API_KEY_ENV_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,119}_API_KEY$")
 
+_OLLAMA_LAUNCH_LOCK = threading.Lock()
+_OLLAMA_BOOT_EVT = threading.Event()
+_OLLAMA_BOOT_EVT.set()
+_ollama_launching: bool = False
+_ollama_spawned: bool = False
+_ollama_spawn_ts: float = 0.0
+_ollama_seen_up: bool = False
+_ollama_auto_attempted: bool = False
+_ollama_spawned_proc: subprocess.Popen | None = None
+_OLLAMA_BOOT_GRACE_S = 20.0
+
+
+def _is_loopback_ollama_url(url: str) -> bool:
+    parts = urlsplit((url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    host = parts.hostname.strip().lower().rstrip(".")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _probe_ollama_version(base_url: str, timeout: float = 1.0) -> bool:
+    url = f"{(base_url or DEFAULT_OLLAMA_URL).rstrip('/')}/api/version"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with _HTTP_OPENER.open(req, timeout=max(0.2, float(timeout))) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def _find_ollama_launch_cmd() -> tuple[list[str], bool] | None:
+    """Locate local Ollama tray app (preferred on Windows) or CLI `ollama serve`."""
+    if sys.platform == "win32":
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        prog_files = (os.environ.get("ProgramFiles") or "").strip()
+        gui_candidates = []
+        cli_candidates = []
+        if local_app:
+            gui_candidates.append(Path(local_app) / "Programs" / "Ollama" / "ollama app.exe")
+            cli_candidates.append(Path(local_app) / "Programs" / "Ollama" / "ollama.exe")
+        if prog_files:
+            gui_candidates.append(Path(prog_files) / "Ollama" / "ollama app.exe")
+            cli_candidates.append(Path(prog_files) / "Ollama" / "ollama.exe")
+        for gui_exe in gui_candidates:
+            if gui_exe.is_file():
+                return ([str(gui_exe)], True)
+        cli_exe = shutil.which("ollama")
+        if cli_exe:
+            return ([cli_exe, "serve"], False)
+        for cli_fallback in cli_candidates:
+            if cli_fallback.is_file():
+                return ([str(cli_fallback), "serve"], False)
+        return None
+    cli_exe = shutil.which("ollama")
+    if cli_exe:
+        return ([cli_exe, "serve"], False)
+    return None
+
+
+def _spawn_local_ollama(cmd: list[str], is_gui_app: bool) -> bool:
+    global _ollama_spawned_proc
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        # DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive on Win32
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = (detached | new_group) if is_gui_app else (no_window | new_group)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        # Hold reference to avoid Python ResourceWarning on detached Popen GC
+        _ollama_spawned_proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
+        return True
+    except OSError as exc:
+        log.warning("Failed to auto-start local Ollama (%s): %s", cmd[0], exc)
+        return False
+
+
+def _mark_local_ollama_up(base_url: str) -> None:
+    global _ollama_seen_up
+    if _is_loopback_ollama_url(base_url):
+        with _OLLAMA_LAUNCH_LOCK:
+            _ollama_seen_up = True
+
+
+def _poll_local_ollama_until(
+    base: str,
+    *,
+    deadline: float,
+    cancel_evt: threading.Event | None = None,
+) -> bool:
+    while time.monotonic() < deadline:
+        if cancel_evt is not None and cancel_evt.is_set():
+            return False
+        if _probe_ollama_version(base, timeout=0.8):
+            _mark_local_ollama_up(base)
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        step = min(0.25, rem)
+        if cancel_evt is not None:
+            cancel_evt.wait(timeout=step)
+        else:
+            time.sleep(step)
+    return False
+
+
+def ensure_local_ollama_running(
+    base_url: str = DEFAULT_OLLAMA_URL,
+    *,
+    cancel_evt: threading.Event | None = None,
+    wait_s: float = 15.0,
+) -> bool:
+    """Start local loopback Ollama once per session if it is not running yet.
+
+    Guardrails:
+      - Strictly loopback (`127.0.0.1`, `localhost`, `::1`); never triggers for remote hosts.
+      - Single-flight across concurrent callers (`Pass 3C`, Live Translation, Analyzer, Settings).
+      - Never respawns if Ollama was already observed running earlier in this session and later
+        quit by the user, or if an auto-start attempt already ran this session.
+    """
+    global _ollama_launching, _ollama_spawned, _ollama_spawn_ts, _ollama_seen_up, _ollama_auto_attempted
+
+    base = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if not _is_loopback_ollama_url(base):
+        return False
+    if cancel_evt is not None and cancel_evt.is_set():
+        return False
+    if _probe_ollama_version(base, timeout=1.0):
+        _mark_local_ollama_up(base)
+        return True
+
+    wait_for_peer = False
+    with _OLLAMA_LAUNCH_LOCK:
+        if _ollama_launching:
+            wait_for_peer = True
+        elif (
+            _ollama_spawned
+            and not _ollama_seen_up
+            and (time.monotonic() - _ollama_spawn_ts) < _OLLAMA_BOOT_GRACE_S
+        ):
+            # A prior caller spawned Ollama and exited early (cancelled or shorter wait_s)
+            wait_for_peer = True
+        elif _ollama_seen_up or _ollama_auto_attempted:
+            return False
+        else:
+            _ollama_auto_attempted = True
+            _ollama_launching = True
+            _OLLAMA_BOOT_EVT.clear()
+
+    budget = max(1.0, float(wait_s))
+    if wait_for_peer:
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
+            if cancel_evt is not None and cancel_evt.is_set():
+                return False
+            step = min(0.25, max(0.05, deadline - time.monotonic()))
+            if _OLLAMA_BOOT_EVT.wait(timeout=step):
+                break
+        if cancel_evt is not None and cancel_evt.is_set():
+            return False
+        with _OLLAMA_LAUNCH_LOCK:
+            spawned = _ollama_spawned
+            seen_up = _ollama_seen_up
+        if seen_up:
+            if _probe_ollama_version(base, timeout=1.0):
+                return True
+            return False
+        if spawned:
+            # Leader may have cancelled or had a shorter wait_s while Ollama is still booting
+            return _poll_local_ollama_until(base, deadline=deadline, cancel_evt=cancel_evt)
+        return False
+
+    ready = False
+    try:
+        found = _find_ollama_launch_cmd()
+        if found is None:
+            log.info("Local Ollama executable not found; skipping auto-start")
+            return False
+        cmd, is_gui_app = found
+        t0 = time.monotonic()
+        if not _spawn_local_ollama(cmd, is_gui_app):
+            return False
+        with _OLLAMA_LAUNCH_LOCK:
+            _ollama_spawned = True
+            _ollama_spawn_ts = t0
+        log.info("Auto-starting local Ollama (%s)...", cmd[0])
+        deadline = t0 + budget
+        if _poll_local_ollama_until(base, deadline=deadline, cancel_evt=cancel_evt):
+            ready = True
+            log.info("Local Ollama became ready in %.2fs", time.monotonic() - t0)
+            return True
+        if cancel_evt is None or not cancel_evt.is_set():
+            log.warning("Local Ollama did not respond on %s within %.1fs", base, budget)
+        return False
+    finally:
+        with _OLLAMA_LAUNCH_LOCK:
+            if ready:
+                _ollama_seen_up = True
+            _ollama_launching = False
+            _OLLAMA_BOOT_EVT.set()
+
 
 def _validate_endpoint_host(url: str) -> str:
     parts = urlsplit(url)
@@ -478,8 +693,19 @@ def list_backend_models(provider: str, base_url: str = "", api_key_env: str = ""
     else:
         url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
     req = urllib.request.Request(url, headers=_auth_headers(p, api_key_env), method="GET")
-    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    try:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError:
+        if p == "ollama" and ensure_local_ollama_running(base, wait_s=min(15.0, max(8.0, float(timeout)))):
+            with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        else:
+            raise
+    if p == "ollama":
+        _mark_local_ollama_up(base)
     if p == "ollama":
         models = [str(m.get("name", "")).strip() for m in data.get("models", []) if isinstance(m, dict)]
     else:
@@ -602,6 +828,9 @@ def _stream_chat_request(
         if num_predict is not None and int(num_predict) > 0:
             payload["max_tokens"] = int(num_predict)
 
+    opened = [False]
+    emitted_any = [False]
+
     def _execute(body_dict: dict[str, object]) -> str:
         raw_body = json.dumps(body_dict).encode("utf-8")
         req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
@@ -609,6 +838,9 @@ def _stream_chat_request(
         chunks: list[str] = []
         raw_chunks: list[str] = []
         with _HTTP_OPENER.open(req, timeout=max(1.0, float(timeout))) as resp:
+            opened[0] = True
+            if p == "ollama":
+                _mark_local_ollama_up(base)
             for raw_line in resp:
                 if cancel_evt is not None and cancel_evt.is_set():
                     raise InterruptedError("Analysis cancelled by user.")
@@ -626,6 +858,7 @@ def _stream_chat_request(
                         if vis:
                             chunks.append(vis)
                             if on_token is not None:
+                                emitted_any[0] = True
                                 on_token(vis)
                     if obj.get("done"):
                         break
@@ -646,11 +879,13 @@ def _stream_chat_request(
                             if vis:
                                 chunks.append(vis)
                                 if on_token is not None:
+                                    emitted_any[0] = True
                                     on_token(vis)
         tail = stripper.flush()
         if tail:
             chunks.append(tail)
             if on_token is not None:
+                emitted_any[0] = True
                 on_token(tail)
         cleaned = clean_llm_output("".join(chunks), strip_think=fast_no_think)
         if not cleaned and raw_chunks:
@@ -658,25 +893,46 @@ def _stream_chat_request(
             fallback_txt = re.sub(r"</?think>", "", "".join(raw_chunks), flags=re.IGNORECASE).strip()
             if fallback_txt:
                 if on_token is not None:
+                    emitted_any[0] = True
                     on_token(fallback_txt)
                 return fallback_txt
         return cleaned
 
-    try:
-        return _execute(payload)
-    except urllib.error.HTTPError as exc:
-        # Older Ollama servers may reject `"think": false` with HTTP 400; retry cleanly without it
-        if p == "ollama" and exc.code == 400 and "think" in payload:
-            fallback = dict(payload)
-            fallback.pop("think", None)
-            return _execute(fallback)
-        err_body = ""
+    def _run_once() -> str:
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body or exc.reason}") from exc
+            return _execute(payload)
+        except urllib.error.HTTPError as exc:
+            # Older Ollama servers may reject `"think": false` with HTTP 400; retry cleanly without it
+            if p == "ollama" and exc.code == 400 and "think" in payload:
+                fallback = dict(payload)
+                fallback.pop("think", None)
+                try:
+                    return _execute(fallback)
+                except urllib.error.HTTPError as fb_exc:
+                    exc = fb_exc
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body or exc.reason}") from exc
+
+    try:
+        return _run_once()
+    except urllib.error.HTTPError:
+        raise
     except urllib.error.URLError as exc:
+        if cancel_evt is not None and cancel_evt.is_set():
+            raise InterruptedError("Analysis cancelled by user.") from exc
+        if p == "ollama" and not opened[0] and not emitted_any[0]:
+            started = ensure_local_ollama_running(base, cancel_evt=cancel_evt)
+            if cancel_evt is not None and cancel_evt.is_set():
+                raise InterruptedError("Analysis cancelled by user.") from exc
+            if started:
+                try:
+                    return _run_once()
+                except urllib.error.URLError as retry_exc:
+                    exc = retry_exc
         hint = (
             "Make sure Ollama is running (`ollama serve`)."
             if p == "ollama"
