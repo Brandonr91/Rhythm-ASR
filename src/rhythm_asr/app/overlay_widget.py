@@ -36,7 +36,12 @@ from PySide6.QtWidgets import QMenu, QWidget
 
 from rhythm_asr.gui_config import OverlayConfig
 from rhythm_asr.speaker_id import speaker_color
-from rhythm_asr.text_format import DisplayLine
+from rhythm_asr.text_format import (
+    DisplayLine,
+    HighlightSpan,
+    KeywordWatchMatcher,
+    compute_overlay_highlights,
+)
 
 
 def _make_font(cfg: OverlayConfig, scale: float = 1.0) -> QFont:
@@ -130,6 +135,8 @@ class CaptionOverlay(QWidget):
         self._line_cache_max = 48
         self._cached_font: QFont | None = None
         self._cached_fm: QFontMetricsF | None = None
+        self._highlight_kw_matcher: KeywordWatchMatcher | None = None
+        self._highlight_vocab_terms: frozenset[str] = frozenset()
 
         self.setWindowTitle("Rhythm-ASR Overlay")
         self.setWindowFlags(
@@ -152,6 +159,18 @@ class CaptionOverlay(QWidget):
         self._topmost_timer = QTimer(self, interval=2000, timeout=self._keep_topmost)
 
         self.apply_config(initial=True)
+
+    def set_highlight_sources(
+        self,
+        keyword_matcher: KeywordWatchMatcher | None,
+        vocab_terms: frozenset[str],
+    ) -> None:
+        if keyword_matcher is self._highlight_kw_matcher and vocab_terms == self._highlight_vocab_terms:
+            return
+        self._highlight_kw_matcher = keyword_matcher
+        self._highlight_vocab_terms = vocab_terms
+        self._line_cache.clear()
+        self.update()
 
     def stop_timers(self) -> None:
         self._hover_poll.stop()
@@ -442,6 +461,7 @@ class CaptionOverlay(QWidget):
                 [self._outgoing],
                 base_opacity * self._scroll * self._scroll,
                 (self._scroll - 1.0) - (len(self.lines) - 1),
+                is_live_block=False,
             )
             p.restore()
         self._paint_lines(p, rect, self.lines, base_opacity, self._scroll)
@@ -461,8 +481,33 @@ class CaptionOverlay(QWidget):
             c.shadow_color,
             round(float(c.shadow_offset), 2),
             round(float(c.shadow_softness), 2),
+            bool(c.overlay_highlight_entities),
+            bool(c.overlay_highlight_nouns),
+            bool(c.overlay_highlight_keywords),
+            c.overlay_highlight_entity_color,
+            c.overlay_highlight_keyword_color,
             round(dpr, 2),
         )
+
+    @staticmethod
+    def _dim_fill_color(base: QColor) -> QColor:
+        """Return a solid, calm muted tint for non-noun connective text (no outline bleed)."""
+        lum = 0.2126 * base.redF() + 0.7152 * base.greenF() + 0.0722 * base.blueF()
+        out = QColor(base)
+        if lum >= 0.40:
+            out.setRed(max(0, int(round(base.red() * 0.68))))
+            out.setGreen(max(0, int(round(base.green() * 0.68))))
+            out.setBlue(max(0, int(round(base.blue() * 0.68))))
+        else:
+            out.setRed(min(255, int(round(base.red() + (255 - base.red()) * 0.32))))
+            out.setGreen(min(255, int(round(base.green() + (255 - base.green()) * 0.32))))
+            out.setBlue(min(255, int(round(base.blue() + (255 - base.blue()) * 0.32))))
+        return out
+
+    @staticmethod
+    def _has_rtl(text: str) -> bool:
+        """Detect Hebrew/Arabic/Syriac RTL code points so Qt native Bidi layout is preserved."""
+        return any("\u0590" <= ch <= "\u08ff" or "\ufb1d" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufeff" for ch in text)
 
     def _get_line_pixmap(
         self,
@@ -475,8 +520,15 @@ class CaptionOverlay(QWidget):
         dpr: float,
         *,
         is_translation: bool = False,
+        spans: tuple[HighlightSpan, ...] = (),
+        allow_nouns_dim: bool = True,
     ) -> tuple[QPixmap, float, float]:
-        key = (prefix, body, sp_hex, is_translation, self._style_cache_key(dpr))
+        is_rtl = self._has_rtl(body)
+        if is_rtl:
+            spans = ()
+            allow_nouns_dim = False
+        span_key = tuple((s.start, s.end, s.kind) for s in spans) if spans else ()
+        key = (prefix, body, sp_hex, is_translation, span_key, allow_nouns_dim, self._style_cache_key(dpr))
         cached = self._line_cache.get(key)
         if cached is not None:
             self._line_cache.move_to_end(key)
@@ -494,10 +546,48 @@ class CaptionOverlay(QWidget):
         img.setDevicePixelRatio(dpr)
 
         baseline = margin + fm.ascent()
+        nouns_dim = bool(allow_nouns_dim and self.cfg.overlay_highlight_nouns and not is_translation)
+        use_spans = bool(body and not is_translation and not is_rtl and (spans or nouns_dim))
 
         # Build vector glyph paths once so outline, shadow, and fill align with zero scalloping
         has_colored_prefix = bool(prefix and sp_hex)
-        if has_colored_prefix:
+        prefix_path: QPainterPath | None = None
+        body_path: QPainterPath | None = None
+        span_paths: dict[str, QPainterPath] | None = None
+
+        if use_spans:
+            combined_path = QPainterPath()
+            if prefix:
+                prefix_path = QPainterPath()
+                prefix_path.addText(QPointF(pad_x, baseline), font, prefix)
+                combined_path.addPath(prefix_path)
+            span_paths = {}
+            default_kind = "dim" if nouns_dim else "base"
+            cursor = 0
+            body_len = len(body)
+            runs: list[tuple[int, int, str]] = []
+            for sp in spans:
+                st = max(cursor, min(body_len, sp.start))
+                en = max(st, min(body_len, sp.end))
+                if st > cursor:
+                    runs.append((cursor, st, default_kind))
+                if en > st:
+                    runs.append((st, en, sp.kind))
+                    cursor = en
+            if cursor < body_len:
+                runs.append((cursor, body_len, default_kind))
+            for st, en, kind in runs:
+                seg_txt = body[st:en]
+                if not seg_txt:
+                    continue
+                x_pos = pad_x + fm.horizontalAdvance(f"{prefix}{body[:st]}")
+                bucket = span_paths.get(kind)
+                if bucket is None:
+                    bucket = QPainterPath()
+                    span_paths[kind] = bucket
+                bucket.addText(QPointF(x_pos, baseline), font, seg_txt)
+                combined_path.addText(QPointF(x_pos, baseline), font, seg_txt)
+        elif has_colored_prefix:
             prefix_path = QPainterPath()
             prefix_path.addText(QPointF(pad_x, baseline), font, prefix)
             body_path = QPainterPath()
@@ -506,8 +596,6 @@ class CaptionOverlay(QWidget):
             combined_path = QPainterPath(prefix_path)
             combined_path.addPath(body_path)
         else:
-            prefix_path = None
-            body_path = None
             combined_path = QPainterPath()
             combined_path.addText(QPointF(pad_x, baseline), font, full)
 
@@ -535,7 +623,19 @@ class CaptionOverlay(QWidget):
             p.strokePath(combined_path, outline_pen)
 
         fill_color = QColor("#FFFFD580") if is_translation else QColor(self.cfg.text_color)
-        if has_colored_prefix and prefix_path is not None and body_path is not None:
+        if span_paths is not None:
+            if prefix_path is not None:
+                p.fillPath(prefix_path, QColor(sp_hex) if has_colored_prefix else fill_color)
+            kind_colors = {
+                "base": fill_color,
+                "noun": fill_color,
+                "dim": self._dim_fill_color(fill_color),
+                "entity": QColor(self.cfg.overlay_highlight_entity_color),
+                "keyword": QColor(self.cfg.overlay_highlight_keyword_color),
+            }
+            for kind, path_obj in span_paths.items():
+                p.fillPath(path_obj, kind_colors.get(kind, fill_color))
+        elif has_colored_prefix and prefix_path is not None and body_path is not None:
             p.fillPath(prefix_path, QColor(sp_hex))
             if body:
                 p.fillPath(body_path, fill_color)
@@ -614,6 +714,8 @@ class CaptionOverlay(QWidget):
         lines: list[DisplayLine],
         opacity: float,
         shift_lines: float,
+        *,
+        is_live_block: bool = True,
     ) -> None:
         p.save()
         p.setOpacity(opacity)
@@ -645,6 +747,30 @@ class CaptionOverlay(QWidget):
                 if (prefix and not is_tr and self.cfg.speaker_colors_enabled and dl.speaker_id)
                 else ""
             )
+            line_spans: tuple[HighlightSpan, ...] = ()
+            allow_nouns_dim = True
+            if (
+                not is_tr
+                and dl.text
+                and not self._has_rtl(body)
+                and (
+                    self.cfg.overlay_highlight_entities
+                    or self.cfg.overlay_highlight_nouns
+                    or self.cfg.overlay_highlight_keywords
+                )
+            ):
+                if len(body) == len(dl.text):
+                    line_spans = compute_overlay_highlights(
+                        dl.text,
+                        entities=bool(self.cfg.overlay_highlight_entities),
+                        nouns=bool(self.cfg.overlay_highlight_nouns),
+                        keywords=bool(self.cfg.overlay_highlight_keywords),
+                        keyword_matcher=self._highlight_kw_matcher,
+                        vocab_terms=self._highlight_vocab_terms,
+                        skip_trailing_word=(is_live_block and i == len(lines) - 1),
+                    )
+                else:
+                    allow_nouns_dim = False
             pm, w, pad_x = self._get_line_pixmap(
                 prefix,
                 body,
@@ -654,6 +780,8 @@ class CaptionOverlay(QWidget):
                 margin,
                 dpr,
                 is_translation=is_tr,
+                spans=line_spans,
+                allow_nouns_dim=allow_nouns_dim,
             )
 
             baseline = last_baseline - (len(lines) - 1 - i) * step

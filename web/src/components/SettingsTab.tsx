@@ -462,6 +462,154 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span className="switch-thumb" />
           </button>
         </div>
+
+        <details className="adv-disclosure" style={{ marginTop: 10 }}>
+          <summary className="adv-disclosure-summary">
+            <span>Live word highlights (overlay &amp; /obs)</span>
+            <span className="adv-disclosure-badge tabular">
+              {[
+                config.overlay_highlight_entities ? "Entities" : "",
+                config.overlay_highlight_nouns ? "Nouns" : "",
+                config.overlay_highlight_keywords ? "Keywords" : "",
+              ]
+                .filter(Boolean)
+                .join(" + ") || "OFF"}
+            </span>
+          </summary>
+          <div className="adv-disclosure-body">
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Stackable modes</span>
+                <span className="setting-sub">
+                  Toggle individually or all three at once (priority: Keyword &gt; Entity &gt; Noun)
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    onPatchConfig({
+                      overlay_highlight_entities: true,
+                      overlay_highlight_nouns: true,
+                      overlay_highlight_keywords: true,
+                    })
+                  }
+                >
+                  All On
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    onPatchConfig({
+                      overlay_highlight_entities: false,
+                      overlay_highlight_nouns: false,
+                      overlay_highlight_keywords: false,
+                    })
+                  }
+                >
+                  All Off
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Entities, proper nouns &amp; vocab</span>
+                <span className="setting-sub">
+                  Names, acronyms, numbers, and matched vocab pack terms
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <input
+                  type="color"
+                  aria-label="Entity highlight color"
+                  value={`#${(config.overlay_highlight_entity_color || "#FF7DD3FC").replace(/^#/, "").slice(-6).toLowerCase()}`}
+                  onChange={(e) =>
+                    onPatchConfig({
+                      overlay_highlight_entity_color: `#FF${e.target.value.replace(/^#/, "").toUpperCase()}`,
+                    })
+                  }
+                  style={{ width: 28, height: 26, border: "none", background: "transparent", cursor: "pointer" }}
+                />
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Highlight entities, proper nouns, and vocab"
+                  aria-checked={Boolean(config.overlay_highlight_entities)}
+                  className="switch-btn"
+                  onClick={() =>
+                    onPatchConfig({
+                      overlay_highlight_entities: !config.overlay_highlight_entities,
+                    })
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Subtle Bionic noun contrast</span>
+                <span className="setting-sub">
+                  Keeps settled English nouns crisp while softly muting connective words
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable subtle Bionic noun contrast"
+                aria-checked={Boolean(config.overlay_highlight_nouns)}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    overlay_highlight_nouns: !config.overlay_highlight_nouns,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Keyword Watch on overlay</span>
+                <span className="setting-sub">
+                  Highlights your Keyword Watch list directly on live captions
+                </span>
+              </div>
+              <div className="setting-ctrl">
+                <input
+                  type="color"
+                  aria-label="Keyword highlight color"
+                  value={`#${(config.overlay_highlight_keyword_color || "#FFFFB84D").replace(/^#/, "").slice(-6).toLowerCase()}`}
+                  onChange={(e) =>
+                    onPatchConfig({
+                      overlay_highlight_keyword_color: `#FF${e.target.value.replace(/^#/, "").toUpperCase()}`,
+                    })
+                  }
+                  style={{ width: 28, height: 26, border: "none", background: "transparent", cursor: "pointer" }}
+                />
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Highlight Keyword Watch terms on overlay"
+                  aria-checked={Boolean(config.overlay_highlight_keywords)}
+                  className="switch-btn"
+                  onClick={() =>
+                    onPatchConfig({
+                      overlay_highlight_keywords: !config.overlay_highlight_keywords,
+                    })
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
       </>
       ) : null}

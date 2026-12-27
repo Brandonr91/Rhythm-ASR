@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from rhythm_asr.text.caption_buffer import CaptionBuffer, DisplayLine
+from rhythm_asr.text.highlights import (
+    HighlightSpan,
+    compute_overlay_highlights,
+    extract_vocab_highlight_terms,
+)
 from rhythm_asr.text.diff_guard import (
     FILLERS,
     _ALNUM_ONLY_RE,
@@ -97,6 +102,7 @@ __all__ = [
     "CustomVocabRules",
     "DisplayLine",
     "FILLERS",
+    "HighlightSpan",
     "KeywordAlertTracker",
     "KeywordWatchMatcher",
     "LogSearchMatch",
@@ -149,11 +155,13 @@ __all__ = [
     "_within_one_edit",
     "apply_custom_vocab",
     "compile_keyword_watch",
+    "compute_overlay_highlights",
     "compute_refiner_diff_metrics",
     "dedupe_boundary_overlap",
     "evaluate_pass3_diff_guard",
     "extract_log_body_offset",
     "extract_log_speaker",
+    "extract_vocab_highlight_terms",
     "find_match_spans",
     "format_polished_words",
     "format_word",

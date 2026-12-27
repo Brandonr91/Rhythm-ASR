@@ -53,6 +53,10 @@ interface EffectiveStyle {
   fadeMs: number;
   showSpeakers: boolean;
   speakerColors: boolean;
+  highlightNouns: boolean;
+  entityColorCss: string;
+  keywordColorCss: string;
+  dimColorCss: string;
 }
 
 const DEFAULT_FALLBACK_CONFIG: Partial<OverlayConfig> = {
@@ -204,6 +208,38 @@ function qtColorToCssRgba(
   return `rgba(${r}, ${g}, ${b}, ${Number(finalAlpha.toFixed(3))})`;
 }
 
+function qtColorToDimmedCssRgba(
+  raw: string | undefined,
+  fallbackRgb: [number, number, number]
+): string {
+  const s = (raw || "").trim();
+  let r = fallbackRgb[0];
+  let g = fallbackRgb[1];
+  let b = fallbackRgb[2];
+  let a = 1;
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) {
+    r = parseInt(s.slice(1, 3), 16);
+    g = parseInt(s.slice(3, 5), 16);
+    b = parseInt(s.slice(5, 7), 16);
+  } else if (/^#[0-9a-fA-F]{8}$/.test(s)) {
+    a = parseInt(s.slice(1, 3), 16) / 255;
+    r = parseInt(s.slice(3, 5), 16);
+    g = parseInt(s.slice(5, 7), 16);
+    b = parseInt(s.slice(7, 9), 16);
+  }
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  if (lum >= 0.4) {
+    r = Math.max(0, Math.round(r * 0.68));
+    g = Math.max(0, Math.round(g * 0.68));
+    b = Math.max(0, Math.round(b * 0.68));
+  } else {
+    r = Math.min(255, Math.round(r + (255 - r) * 0.32));
+    g = Math.min(255, Math.round(g + (255 - g) * 0.32));
+    b = Math.min(255, Math.round(b + (255 - b) * 0.32));
+  }
+  return `rgba(${r}, ${g}, ${b}, ${Number(Math.max(0, Math.min(1, a)).toFixed(3))})`;
+}
+
 function consumeObsAuthHash(): { token: string; bridgeUrl?: string } | null {
   const rawHash = window.location.hash || "";
   if (!rawHash.includes("token=") && !rawHash.includes("pair=")) {
@@ -329,6 +365,10 @@ function computeEffectiveStyle(
     fadeMs,
     showSpeakers,
     speakerColors,
+    highlightNouns: Boolean(cfg.overlay_highlight_nouns),
+    entityColorCss: qtColorToCssRgba(cfg.overlay_highlight_entity_color, [125, 211, 252]),
+    keywordColorCss: qtColorToCssRgba(cfg.overlay_highlight_keyword_color, [255, 184, 77]),
+    dimColorCss: qtColorToDimmedCssRgba(cfg.text_color, [234, 234, 234]),
   };
 }
 
@@ -500,9 +540,45 @@ function bootObsOverlay(): void {
         glyphs.appendChild(spSpan);
       }
 
-      const bodySpan = document.createElement("span");
-      bodySpan.textContent = ln.text;
-      glyphs.appendChild(bodySpan);
+      const bodyText = ln.text || "";
+      const spans = !ln.is_translation && Array.isArray(ln.spans) ? ln.spans : [];
+      const useSpans = Boolean(bodyText && !ln.is_translation && (spans.length > 0 || style.highlightNouns));
+      if (useSpans) {
+        let cursor = 0;
+        const nLen = bodyText.length;
+        const appendRun = (txt: string, kind: "base" | "dim" | "noun" | "entity" | "keyword") => {
+          if (!txt) return;
+          const seg = document.createElement("span");
+          seg.textContent = txt;
+          if (kind === "entity") {
+            seg.style.color = style.entityColorCss;
+          } else if (kind === "keyword") {
+            seg.style.color = style.keywordColorCss;
+          } else if (kind === "dim") {
+            seg.style.color = style.dimColorCss;
+          }
+          glyphs.appendChild(seg);
+        };
+        const defaultKind: "base" | "dim" = style.highlightNouns ? "dim" : "base";
+        for (const sp of spans) {
+          const st = Math.max(cursor, Math.min(nLen, Number(sp[0]) || 0));
+          const en = Math.max(st, Math.min(nLen, Number(sp[1]) || 0));
+          if (st > cursor) {
+            appendRun(bodyText.slice(cursor, st), defaultKind);
+          }
+          if (en > st) {
+            appendRun(bodyText.slice(st, en), sp[2]);
+            cursor = en;
+          }
+        }
+        if (cursor < nLen) {
+          appendRun(bodyText.slice(cursor), defaultKind);
+        }
+      } else {
+        const bodySpan = document.createElement("span");
+        bodySpan.textContent = bodyText;
+        glyphs.appendChild(bodySpan);
+      }
 
       container.appendChild(glyphs);
       box.appendChild(p);

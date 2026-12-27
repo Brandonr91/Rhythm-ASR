@@ -337,7 +337,7 @@ def test_pass3_phase1() -> None:
 
     # 2. Config clamping & 115/115 cross-surface parity
     all_cfg_keys = {f.name for f in fields(gui_config.OverlayConfig)}
-    assert len(all_cfg_keys) == 115, f"Expected 115 config keys for CONTRACTS@v1.19, got {len(all_cfg_keys)}"
+    assert len(all_cfg_keys) == 120, f"Expected 120 config keys for CONTRACTS@v1.20, got {len(all_cfg_keys)}"
     with tempfile.TemporaryDirectory() as td_cfg:
         p_def = Path(td_cfg) / "p3_def.json"
         p_def.write_text(json.dumps({}), encoding="utf-8")

@@ -112,6 +112,11 @@ class OverlayConfig:
     hide_fillers: bool = True
     smart_formatting: bool = True
     collapse_stutters: bool = True
+    overlay_highlight_entities: bool = False  # highlight proper nouns, acronyms, numbers & matched vocab
+    overlay_highlight_nouns: bool = False     # subtle bionic-style contrast on settled English nouns
+    overlay_highlight_keywords: bool = False  # highlight Keyword Watch terms on live overlay & /obs
+    overlay_highlight_entity_color: str = "#FF7DD3FC"   # soft OLED sky cyan
+    overlay_highlight_keyword_color: str = "#FFFFB84D"  # warm OLED amber
     x: int | None = None
     y: int | None = None
     locked: bool = False
@@ -569,9 +574,24 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("pass3_speaker_recluster_enabled", False),
             ("pass3_speaker_ensemble_enabled", False),
             ("pass3_acoustic_redecode_enabled", False),
+            ("overlay_highlight_entities", False),
+            ("overlay_highlight_nouns", False),
+            ("overlay_highlight_keywords", False),
         ):
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef
+        for ckey, cdef in (
+            ("overlay_highlight_entity_color", "#FF7DD3FC"),
+            ("overlay_highlight_keyword_color", "#FFFFB84D"),
+        ):
+            if ckey in filtered:
+                cval = str(filtered[ckey]).strip() if isinstance(filtered[ckey], str) else ""
+                if len(cval) == 7 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
+                    filtered[ckey] = f"#FF{cval[1:].upper()}"
+                elif len(cval) == 9 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
+                    filtered[ckey] = cval.upper()
+                else:
+                    filtered[ckey] = cdef
         if "source_language" in filtered:
             sl = str(filtered["source_language"]).strip() if isinstance(filtered["source_language"], str) else ""
             filtered["source_language"] = sl.lower() if sl.lower() in VALID_SOURCE_LANGUAGES else "en"

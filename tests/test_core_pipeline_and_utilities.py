@@ -494,3 +494,129 @@ def test_keyword_watch_v2_1() -> None:
             cfg_p.write_text(json.dumps({"keyword_watch_cooldown_s": raw_val}), encoding="utf-8")
             loaded = gui_config.load_config(cfg_p)
             assert loaded.keyword_watch_cooldown_s == expected, f"Expected {expected} for {raw_val!r}, got {loaded.keyword_watch_cooldown_s}"
+
+
+def test_overlay_word_highlights() -> None:
+    import gui_config
+    import text_format
+    import web_bridge
+
+    # 1. Zero-cost OFF path
+    sample = "The Strait of Hormuz saw 11% traffic from IRGC and Polymarket today."
+    assert text_format.compute_overlay_highlights(sample) == ()
+
+    # 2. Entities, proper nouns, acronyms, numbers, & active vocab terms
+    vocab_rules = text_format.parse_custom_vocab("poly market => Polymarket")
+    vterms = text_format.extract_vocab_highlight_terms(vocab_rules)
+    assert "Polymarket" in vterms
+    ent_spans = text_format.compute_overlay_highlights(
+        sample, entities=True, vocab_terms=vterms
+    )
+    ent_texts = {sample[s.start : s.end] for s in ent_spans}
+    assert all(s.kind == "entity" for s in ent_spans)
+    assert "Strait of Hormuz" in ent_texts
+    assert "11%" in ent_texts
+    assert "IRGC" in ent_texts
+    assert "Polymarket" in ent_texts
+    assert "The" not in ent_texts
+
+    # 3. Subtle Bionic noun contrast + trailing-word anti-flicker guard
+    noun_line = "The company will launch a new rocket"
+    noun_spans_live = text_format.compute_overlay_highlights(
+        noun_line, nouns=True, skip_trailing_word=True
+    )
+    noun_live_words = {noun_line[s.start : s.end] for s in noun_spans_live}
+    assert "company" in noun_live_words
+    assert "rocket" not in noun_live_words, "Trailing unpunctuated word must be skipped to prevent live flicker"
+    assert not ({"The", "will", "launch", "a", "new"} & noun_live_words)
+
+    noun_line_done = "The company will launch a new rocket."
+    noun_spans_done = text_format.compute_overlay_highlights(
+        noun_line_done, nouns=True, skip_trailing_word=True
+    )
+    noun_done_words = {noun_line_done[s.start : s.end] for s in noun_spans_done}
+    assert "company" in noun_done_words and "rocket" in noun_done_words
+
+    # 4. Keyword Watch + all 3 modes stacked simultaneously (priority: keyword > entity > noun)
+    kw_m = text_format.compile_keyword_watch("Polymarket\nHormuz")
+    stacked = text_format.compute_overlay_highlights(
+        sample,
+        entities=True,
+        nouns=True,
+        keywords=True,
+        keyword_matcher=kw_m,
+        vocab_terms=vterms,
+        skip_trailing_word=False,
+    )
+    # Strictly sorted and non-overlapping
+    for a, b in zip(stacked, stacked[1:]):
+        assert a.end <= b.start, f"Overlapping highlight spans: {a} vs {b}"
+    by_txt = {sample[s.start : s.end]: s.kind for s in stacked}
+    assert by_txt.get("Polymarket") == "keyword", f"Expected keyword priority over entity/noun, got {by_txt}"
+    assert by_txt.get("Hormuz") == "keyword"
+    assert by_txt.get("11%") == "entity"
+    assert by_txt.get("IRGC") == "entity"
+    assert by_txt.get("traffic") == "noun"
+
+    # 5. Config validation & cross-surface parity (Qt, Web Bridge, Web PWA, OBS)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "hl_cfg.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "overlay_highlight_entities": True,
+                    "overlay_highlight_nouns": "bad",
+                    "overlay_highlight_keywords": True,
+                    "overlay_highlight_entity_color": "#7dd3fc",
+                    "overlay_highlight_keyword_color": "not-a-color",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = gui_config.load_config(p)
+        assert cfg.overlay_highlight_entities is True
+        assert cfg.overlay_highlight_nouns is False
+        assert cfg.overlay_highlight_keywords is True
+        assert cfg.overlay_highlight_entity_color == "#FF7DD3FC"
+        assert cfg.overlay_highlight_keyword_color == "#FFFFB84D"
+
+    clean, errs = web_bridge.sanitize_config_patch(
+        {
+            "overlay_highlight_entities": True,
+            "overlay_highlight_nouns": True,
+            "overlay_highlight_keywords": True,
+            "overlay_highlight_entity_color": "#38bdf8",
+            "overlay_highlight_keyword_color": "bad",
+        }
+    )
+    assert clean["overlay_highlight_entity_color"] == "#FF38BDF8"
+    assert any("overlay_highlight_keyword_color" in e for e in errs)
+
+    qt_sw = (REPO_ROOT / "src" / "rhythm_asr" / "ui" / "settings_window.py").read_text(encoding="utf-8")
+    web_st = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+    web_obs = (REPO_ROOT / "web" / "src" / "obs.ts").read_text(encoding="utf-8")
+    for k in (
+        "overlay_highlight_entities",
+        "overlay_highlight_nouns",
+        "overlay_highlight_keywords",
+        "overlay_highlight_entity_color",
+        "overlay_highlight_keyword_color",
+    ):
+        assert k in qt_sw and k in web_st, f"Missing {k} cross-surface UI parity"
+    assert "overlay_highlight_nouns" in web_obs and "overlay_highlight_entity_color" in web_obs
+
+    # 6. Round-1 audit edge cases: trailing commas, case-insensitive units, accented Latin,
+    #    sentence-initial multi-word entities, RTL Bidi bypass, and outgoing roll-up stability
+    edge_num = "In 2026, 16GB RAM ran at 3.5GHz and cost $200, total."
+    num_hits = {edge_num[s.start : s.end] for s in text_format.compute_overlay_highlights(edge_num, entities=True)}
+    assert {"2026", "16GB", "3.5GHz", "$200"} <= num_hits, f"Unexpected number entity hits: {num_hits}"
+    assert not any(t.endswith(",") for t in num_hits), f"Trailing comma swallowed in {num_hits}"
+
+    edge_acc = "New York City visited Café in München and São Paulo with José."
+    acc_hits = {edge_acc[s.start : s.end] for s in text_format.compute_overlay_highlights(edge_acc, entities=True)}
+    assert {"New York City", "Café", "München", "São Paulo", "José"} <= acc_hits, f"Unexpected accented/init hits: {acc_hits}"
+
+    ov_widget_src = (REPO_ROOT / "src" / "rhythm_asr" / "app" / "overlay_widget.py").read_text(encoding="utf-8")
+    assert "def _has_rtl(" in ov_widget_src and "is_live_block=False" in ov_widget_src
+    assert "spSig" not in web_obs, "obs.ts lineSignature must not depend on spans (would break roll-up)"
+    print("[ok] Overlay word highlights verified (Entities, Bionic Nouns, Keyword Watch, stacking, parity, edge cases)")

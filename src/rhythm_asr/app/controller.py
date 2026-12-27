@@ -74,8 +74,12 @@ from rhythm_asr.text_format import (
     TranscriptLogger,
     apply_custom_vocab,
     compile_keyword_watch,
+    compute_overlay_highlights,
     extract_log_speaker,
+    extract_vocab_highlight_terms,
     format_polished_words,
+    parse_custom_vocab,
+    resolve_effective_vocab_text,
 )
 from rhythm_asr.transcript_analyzer import (
     DEFAULT_OLLAMA_URL,
@@ -218,6 +222,8 @@ class OverlayApp(QObject):
         self._kw_raw_cached: str = self.cfg.keyword_watch_terms
         self._kw_matcher: KeywordWatchMatcher = compile_keyword_watch(self._kw_raw_cached)
         self._kw_tracker = KeywordAlertTracker()
+        self._hl_vocab_key: tuple[tuple[str, ...], str] | None = None
+        self._hl_vocab_terms: frozenset[str] = frozenset()
         self.diarizer = SpeakerDiarizer(
             threshold=self.cfg.speaker_threshold,
             max_speakers=self.cfg.speaker_max_count,
@@ -266,6 +272,7 @@ class OverlayApp(QObject):
             soak_metrics=self._effective_soak_metrics(),
         )
         self.overlay = CaptionOverlay(self.cfg)
+        self._sync_overlay_highlights()
         self.worker = CaptureWorker(self.cfg, self.diarizer)
         self.worker.telemetry = self.telemetry
         self.standby_watchdog = StandbyAudioWatchdog(self.cfg)
@@ -427,21 +434,39 @@ class OverlayApp(QObject):
     def _serialize_caption_lines(self) -> list[dict]:
         out: list[dict] = []
         use_colors = bool(self.cfg.speaker_colors_enabled)
-        for dl in self._logical_caption_lines:
+        hl_ent = bool(self.cfg.overlay_highlight_entities)
+        hl_noun = bool(self.cfg.overlay_highlight_nouns)
+        hl_kw = bool(self.cfg.overlay_highlight_keywords)
+        any_hl = hl_ent or hl_noun or hl_kw
+        if any_hl:
+            self._sync_overlay_highlights()
+        n_lines = len(self._logical_caption_lines)
+        for i, dl in enumerate(self._logical_caption_lines):
             sid = dl.speaker_id
             raw_sp_color = _qt_argb_to_css_hex(speaker_color(sid)) if sid else ""
             sp_label = self.diarizer.display_name(sid) if sid else ""
-            out.append(
-                {
-                    "text": dl.text,
-                    "speaker_id": sid,
-                    "speaker_label": sp_label,
-                    "speaker_prefix": dl.speaker_prefix,
-                    "color": raw_sp_color if use_colors else "",
-                    "speaker_color": raw_sp_color,
-                    "is_translation": bool(dl.is_translation),
-                }
-            )
+            item: dict[str, Any] = {
+                "text": dl.text,
+                "speaker_id": sid,
+                "speaker_label": sp_label,
+                "speaker_prefix": dl.speaker_prefix,
+                "color": raw_sp_color if use_colors else "",
+                "speaker_color": raw_sp_color,
+                "is_translation": bool(dl.is_translation),
+            }
+            if any_hl and not dl.is_translation and dl.text:
+                spans = compute_overlay_highlights(
+                    dl.text,
+                    entities=hl_ent,
+                    nouns=hl_noun,
+                    keywords=hl_kw,
+                    keyword_matcher=self._kw_matcher,
+                    vocab_terms=self._hl_vocab_terms,
+                    skip_trailing_word=(i == n_lines - 1),
+                )
+                if spans:
+                    item["spans"] = [[s.start, s.end, s.kind] for s in spans]
+            out.append(item)
         return out
 
     def _serialize_caption_blocks(self) -> dict:
@@ -1699,6 +1724,7 @@ class OverlayApp(QObject):
         if bool(self.cfg.dual_subtitles_enabled) and (not prev_dual or tr_params_changed):
             self._translate_latest_finalized_turn()
         self._sync_keyword_watch()
+        self._sync_overlay_highlights()
         self.overlay.apply_config()
         self._render_buffer(force_publish=True)
         self._sync_menus()
@@ -2070,6 +2096,22 @@ class OverlayApp(QObject):
             changed = True
         if changed and self.settings_win and self.settings_win.isVisible():
             self.settings_win.schedule_transcript_sync()
+
+    def _sync_overlay_highlights(self) -> None:
+        if self.cfg.keyword_watch_terms != self._kw_raw_cached:
+            self._kw_raw_cached = self.cfg.keyword_watch_terms
+            self._kw_matcher = compile_keyword_watch(self._kw_raw_cached)
+        if self.cfg.overlay_highlight_entities:
+            vkey = (tuple(self.cfg.enabled_vocab_packs), self.cfg.custom_vocab)
+            if vkey != self._hl_vocab_key:
+                self._hl_vocab_key = vkey
+                eff = resolve_effective_vocab_text(self.cfg)
+                self._hl_vocab_terms = extract_vocab_highlight_terms(parse_custom_vocab(eff))
+        else:
+            self._hl_vocab_key = None
+            self._hl_vocab_terms = frozenset()
+        if getattr(self, "overlay", None) is not None:
+            self.overlay.set_highlight_sources(self._kw_matcher, self._hl_vocab_terms)
 
     def _check_keyword_watch_turn(
         self,

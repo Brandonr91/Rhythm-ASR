@@ -60,6 +60,11 @@ export interface OverlayConfig {
   hide_fillers: boolean;
   smart_formatting: boolean;
   collapse_stutters: boolean;
+  overlay_highlight_entities: boolean;
+  overlay_highlight_nouns: boolean;
+  overlay_highlight_keywords: boolean;
+  overlay_highlight_entity_color: string;
+  overlay_highlight_keyword_color: string;
   x: number | null;
   y: number | null;
   locked: boolean;
@@ -146,6 +151,8 @@ export interface OverlayConfig {
   debug_soak_metrics: boolean;
 }
 
+export type HighlightSpanTuple = [number, number, "keyword" | "entity" | "noun"];
+
 export interface CaptionLine {
   text: string;
   speaker_id: string;
@@ -154,6 +161,7 @@ export interface CaptionLine {
   color: string;
   speaker_color?: string;
   is_translation?: boolean;
+  spans?: HighlightSpanTuple[];
 }
 
 export interface CaptionBlockLine {

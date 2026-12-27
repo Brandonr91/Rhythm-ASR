@@ -32,6 +32,7 @@ from tests.test_core_pipeline_and_utilities import (
     test_catch_me_up_v2_1,
     test_core_regressions_and_overlay_guards,
     test_keyword_watch_v2_1,
+    test_overlay_word_highlights,
     test_replay_clip_v2_1,
 )
 from tests.test_refiner_and_pass3 import (
@@ -73,6 +74,7 @@ def stage_4_unit_regressions() -> None:
         test_replay_clip_v2_1,
         test_catch_me_up_v2_1,
         test_keyword_watch_v2_1,
+        test_overlay_word_highlights,
         test_dual_subtitles_v2_1,
         test_translate_stacked_layout_v2_3,
         test_ml_opt_batch1_embeddings,
@@ -85,7 +87,7 @@ def stage_4_unit_regressions() -> None:
         test_perf_batch_issue29,
     ):
         fn()
-    print("[ok] Stage 4 modular unit & integration suite passed (17/17 sub-suites)")
+    print("[ok] Stage 4 modular unit & integration suite passed (18/18 sub-suites)")
 
 
 def stage_7_cuda_smoke() -> None:

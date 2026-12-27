@@ -428,6 +428,73 @@ class SettingsWindow(QWidget):
         col_card.add_widget_row(self.shadow_disc, pad_x=0, pad_y=0)
         col.addWidget(col_card)
 
+        # LIVE WORD HIGHLIGHTS (all 3 independently selectable or stackable at once)
+        col.addWidget(make_section_header("Live Word Highlights"))
+        hl_card = IOSCard()
+
+        hl_hdr = QWidget()
+        hl_hdr_lay = QHBoxLayout(hl_hdr)
+        hl_hdr_lay.setContentsMargins(0, 0, 0, 0)
+        hl_hdr_lay.setSpacing(8)
+        hl_hdr_lbl = QLabel("Highlight modes (stackable: Keyword > Entity > Noun)")
+        hl_hdr_lbl.setObjectName("iosMonoMuted")
+        self.btn_hl_all_on = QPushButton("All On")
+        self.btn_hl_all_on.setObjectName("iosGhostBtn")
+        self.btn_hl_all_on.clicked.connect(lambda: self._set_all_overlay_highlights(True))
+        self.btn_hl_all_off = QPushButton("All Off")
+        self.btn_hl_all_off.setObjectName("iosGhostBtn")
+        self.btn_hl_all_off.clicked.connect(lambda: self._set_all_overlay_highlights(False))
+        hl_hdr_lay.addWidget(hl_hdr_lbl, 1)
+        hl_hdr_lay.addWidget(self.btn_hl_all_on)
+        hl_hdr_lay.addWidget(self.btn_hl_all_off)
+        hl_card.add_widget_row(hl_hdr)
+
+        hl_ent_wrap = QWidget()
+        hl_ent_lay = QHBoxLayout(hl_ent_wrap)
+        hl_ent_lay.setContentsMargins(0, 0, 0, 0)
+        hl_ent_lay.setSpacing(8)
+        self.btn_hl_entity_color = IOSColorChip("")
+        self.btn_hl_entity_color.setToolTip("Entity / proper noun / vocab highlight color")
+        self.btn_hl_entity_color.clicked.connect(lambda: self._pick_color("overlay_highlight_entity_color"))
+        self.hl_entities_switch = IOSToggleSwitch()
+        self.hl_entities_switch.toggled.connect(self._on_look_changed)
+        self._switches.append(self.hl_entities_switch)
+        hl_ent_lay.addWidget(self.btn_hl_entity_color)
+        hl_ent_lay.addWidget(self.hl_entities_switch)
+        hl_card.add_row(
+            "Entities, Names & Vocab",
+            hl_ent_wrap,
+            subtitle="Proper nouns, acronyms, numbers, and active vocab pack terms",
+        )
+
+        self.hl_nouns_switch = IOSToggleSwitch()
+        self.hl_nouns_switch.toggled.connect(self._on_look_changed)
+        self._switches.append(self.hl_nouns_switch)
+        hl_card.add_row(
+            "Subtle Bionic Noun Contrast",
+            self.hl_nouns_switch,
+            subtitle="Keeps settled English nouns crisp while gently softening filler words",
+        )
+
+        hl_kw_wrap = QWidget()
+        hl_kw_lay = QHBoxLayout(hl_kw_wrap)
+        hl_kw_lay.setContentsMargins(0, 0, 0, 0)
+        hl_kw_lay.setSpacing(8)
+        self.btn_hl_keyword_color = IOSColorChip("")
+        self.btn_hl_keyword_color.setToolTip("Keyword Watch overlay highlight color")
+        self.btn_hl_keyword_color.clicked.connect(lambda: self._pick_color("overlay_highlight_keyword_color"))
+        self.hl_keywords_switch = IOSToggleSwitch()
+        self.hl_keywords_switch.toggled.connect(self._on_look_changed)
+        self._switches.append(self.hl_keywords_switch)
+        hl_kw_lay.addWidget(self.btn_hl_keyword_color)
+        hl_kw_lay.addWidget(self.hl_keywords_switch)
+        hl_card.add_row(
+            "Keyword Watch on Overlay",
+            hl_kw_wrap,
+            subtitle="Highlights your Keyword Watch terms directly on desktop overlay & /obs",
+        )
+        col.addWidget(hl_card)
+
         # BACKGROUND
         col.addWidget(make_section_header("Background"))
         bg_card = IOSCard()
@@ -2195,6 +2262,11 @@ class SettingsWindow(QWidget):
         self.shadow_off_spin.setValue(float(cfg.shadow_offset))
         self.shadow_soft_spin.setValue(float(cfg.shadow_softness))
         self.shadow_disc.set_summary(f"{float(cfg.shadow_offset):.2f} px · {float(cfg.shadow_softness):.2f} px soft")
+        self.hl_entities_switch.set_checked_instant(bool(cfg.overlay_highlight_entities))
+        self.hl_nouns_switch.set_checked_instant(bool(cfg.overlay_highlight_nouns))
+        self.hl_keywords_switch.set_checked_instant(bool(cfg.overlay_highlight_keywords))
+        self.btn_hl_entity_color.set_color(cfg.overlay_highlight_entity_color)
+        self.btn_hl_keyword_color.set_color(cfg.overlay_highlight_keyword_color)
         idx_bg = self.bg_combo.findData(cfg.background)
         if idx_bg >= 0:
             self.bg_combo.setCurrentIndex(idx_bg)
@@ -2379,7 +2451,7 @@ class SettingsWindow(QWidget):
         self.kw_cooldown_spin.setEnabled(bool(cfg.keyword_watch_enabled))
         if self.kw_terms_edit.toPlainText() != cfg.keyword_watch_terms:
             self.kw_terms_edit.setPlainText(cfg.keyword_watch_terms)
-        self.kw_terms_edit.setEnabled(bool(cfg.keyword_watch_enabled))
+        self.kw_terms_edit.setEnabled(bool(cfg.keyword_watch_enabled or cfg.overlay_highlight_keywords))
 
         self.visible_switch.set_checked_instant(bool(cfg.visible))
         self.autostart_switch.set_checked_instant(bool(cfg.autostart_live))
@@ -2483,11 +2555,23 @@ class SettingsWindow(QWidget):
         cfg.shadow_offset = self.shadow_off_spin.value()
         cfg.shadow_softness = self.shadow_soft_spin.value()
         self.shadow_disc.set_summary(f"{cfg.shadow_offset:.2f} px · {cfg.shadow_softness:.2f} px soft")
+        cfg.overlay_highlight_entities = self.hl_entities_switch.isChecked()
+        cfg.overlay_highlight_nouns = self.hl_nouns_switch.isChecked()
+        cfg.overlay_highlight_keywords = self.hl_keywords_switch.isChecked()
+        self.kw_terms_edit.setEnabled(bool(cfg.keyword_watch_enabled or cfg.overlay_highlight_keywords))
         cfg.background = str(self.bg_combo.currentData() or "none")
         cfg.bg_opacity = self.bg_opacity_slider.value()
         self.bg_opacity_lbl.setText(f"{cfg.bg_opacity}%")
         cfg.corner_radius = self.radius_spin.value()
         self.ctrl.apply_overlay_settings()
+
+    def _set_all_overlay_highlights(self, enabled: bool) -> None:
+        cfg = self.ctrl.cfg
+        cfg.overlay_highlight_entities = bool(enabled)
+        cfg.overlay_highlight_nouns = bool(enabled)
+        cfg.overlay_highlight_keywords = bool(enabled)
+        self.ctrl.apply_overlay_settings()
+        self.refresh()
 
     def _on_engine_tuning_changed(self) -> None:
         if self._syncing:
