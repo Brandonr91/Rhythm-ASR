@@ -1985,6 +1985,18 @@ class SettingsWindow(QWidget):
             self.pass3_retention_spin,
             subtitle="Fail-closed verbatim floor (0.60 to 0.95) rejecting summaries or inventions",
         )
+        self.pass3b_recluster_switch = self._new_switch(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "5-Min Speaker Re-Clustering (Pass 3B)",
+            self.pass3b_recluster_switch,
+            subtitle="Retroactively merges ghost splits & fixes turn speaker labels over 5x60s RAM ring (+0 MB VRAM)",
+        )
+        self.pass3b_ensemble_switch = self._new_switch(self._on_captions_changed)
+        adv_ref_card.add_row(
+            "Pass 3B Dual-Model Ensemble (B6)",
+            self.pass3b_ensemble_switch,
+            subtitle="Opt-in ReDimNet2+ & ReDimNet2-B6 consensus (+0.9 GB VRAM when ReDimNet2B6.onnx is installed)",
+        )
         self.btn_reset_ref_adv = QPushButton("Reset to Calibrated Defaults")
         self.btn_reset_ref_adv.setObjectName("compactPillBtn")
         self.btn_reset_ref_adv.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3523,6 +3535,10 @@ class SettingsWindow(QWidget):
         p3_win = max(30, min(60, int(cfg.pass3_window_s)))
         self.pass3_window_spin.setValue(p3_win)
         self.pass3_retention_spin.setValue(float(cfg.pass3_min_token_retention))
+        p3b_on = bool(getattr(cfg, "pass3_speaker_recluster_enabled", False))
+        p3b_ens = bool(getattr(cfg, "pass3_speaker_ensemble_enabled", False))
+        self.pass3b_recluster_switch.set_checked_instant(p3b_on)
+        self.pass3b_ensemble_switch.set_checked_instant(p3b_ens)
         ref_on = bool(cfg.refiner_enabled)
         p3_on = bool(cfg.pass3_refiner_enabled)
         self.overlay_polish_switch.setEnabled(ref_on)
@@ -3530,11 +3546,18 @@ class SettingsWindow(QWidget):
         self.refiner_retention_spin.setEnabled(ref_on)
         self.pass3_window_spin.setEnabled(p3_on)
         self.pass3_retention_spin.setEnabled(p3_on)
+        self.pass3b_recluster_switch.setEnabled(bool(cfg.speaker_id_enabled))
+        self.pass3b_ensemble_switch.setEnabled(bool(cfg.speaker_id_enabled) and p3b_on)
         for preset_s, pbtn in self.pass3_preset_btns:
             pbtn.setEnabled(p3_on)
             pbtn.setChecked(p3_win == preset_s)
-        self.btn_reset_ref_adv.setEnabled(ref_on or p3_on)
-        p3_tag = f"Pass 3 ON ({p3_win}s)" if p3_on else "Pass 3 OFF"
+        self.btn_reset_ref_adv.setEnabled(ref_on or p3_on or p3b_on or p3b_ens)
+        p3_parts = []
+        if p3_on:
+            p3_parts.append(f"3C {p3_win}s")
+        if p3b_on:
+            p3_parts.append("3B+B6" if p3b_ens else "3B")
+        p3_tag = ("Pass " + " & ".join(p3_parts)) if p3_parts else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
             f"{float(cfg.refiner_timeout_s):.1f}s timeout · {float(cfg.refiner_min_word_retention):.2f} retention · {p3_tag}"
         )
@@ -3776,16 +3799,30 @@ class SettingsWindow(QWidget):
         cfg.pass3_refiner_enabled = self.pass3_enabled_switch.isChecked()
         cfg.pass3_window_s = max(30, min(60, int(self.pass3_window_spin.value())))
         cfg.pass3_min_token_retention = round(float(self.pass3_retention_spin.value()), 2)
+        cfg.pass3_speaker_recluster_enabled = self.pass3b_recluster_switch.isChecked()
+        cfg.pass3_speaker_ensemble_enabled = self.pass3b_ensemble_switch.isChecked()
         self.overlay_polish_switch.setEnabled(cfg.refiner_enabled)
         self.refiner_timeout_spin.setEnabled(cfg.refiner_enabled)
         self.refiner_retention_spin.setEnabled(cfg.refiner_enabled)
         self.pass3_window_spin.setEnabled(cfg.pass3_refiner_enabled)
         self.pass3_retention_spin.setEnabled(cfg.pass3_refiner_enabled)
+        self.pass3b_recluster_switch.setEnabled(bool(cfg.speaker_id_enabled))
+        self.pass3b_ensemble_switch.setEnabled(bool(cfg.speaker_id_enabled) and cfg.pass3_speaker_recluster_enabled)
         for preset_s, pbtn in self.pass3_preset_btns:
             pbtn.setEnabled(cfg.pass3_refiner_enabled)
             pbtn.setChecked(cfg.pass3_window_s == preset_s)
-        self.btn_reset_ref_adv.setEnabled(cfg.refiner_enabled or cfg.pass3_refiner_enabled)
-        p3_tag = f"Pass 3 ON ({cfg.pass3_window_s}s)" if cfg.pass3_refiner_enabled else "Pass 3 OFF"
+        self.btn_reset_ref_adv.setEnabled(
+            cfg.refiner_enabled
+            or cfg.pass3_refiner_enabled
+            or cfg.pass3_speaker_recluster_enabled
+            or cfg.pass3_speaker_ensemble_enabled
+        )
+        p3_parts = []
+        if cfg.pass3_refiner_enabled:
+            p3_parts.append(f"3C {cfg.pass3_window_s}s")
+        if cfg.pass3_speaker_recluster_enabled:
+            p3_parts.append("3B+B6" if cfg.pass3_speaker_ensemble_enabled else "3B")
+        p3_tag = ("Pass " + " & ".join(p3_parts)) if p3_parts else "Pass 3 OFF"
         self.adv_refiner_disc.set_summary(
             f"{cfg.refiner_timeout_s:.1f}s timeout · {cfg.refiner_min_word_retention:.2f} retention · {p3_tag}"
         )
@@ -4021,6 +4058,7 @@ class SettingsWindow(QWidget):
         cfg = self.ctrl.cfg
         cfg.speaker_id_enabled = self.sp_enable_switch.isChecked()
         if not cfg.speaker_id_enabled:
+            self.ctrl.pass3b_reclusterer.stop()
             self.ctrl.diarizer.unload()
             gc.collect()
         cfg.speaker_use_vad = self.sp_vad_btn.isChecked()
@@ -4051,6 +4089,10 @@ class SettingsWindow(QWidget):
             self.btn_reset_sp_adv,
         ):
             sp_w.setEnabled(cfg.speaker_id_enabled)
+        self.pass3b_recluster_switch.setEnabled(cfg.speaker_id_enabled)
+        self.pass3b_ensemble_switch.setEnabled(
+            cfg.speaker_id_enabled and bool(cfg.pass3_speaker_recluster_enabled)
+        )
         sp_tag = SpeakerDiarizer.short_model_tag(cfg.speaker_model)
         sp_state_txt = f"{sp_tag} · Match {cfg.speaker_threshold:.2f} · Max {int(cfg.speaker_max_count)}" if cfg.speaker_id_enabled else "Disabled"
         self.sp_detect_disc.set_summary(sp_state_txt)
@@ -4089,6 +4131,8 @@ class SettingsWindow(QWidget):
         cfg.refiner_min_word_retention = 0.40
         cfg.pass3_window_s = 45
         cfg.pass3_min_token_retention = 0.78
+        cfg.pass3_speaker_recluster_enabled = False
+        cfg.pass3_speaker_ensemble_enabled = False
         self.ctrl.apply_overlay_settings()
         self.refresh()
 

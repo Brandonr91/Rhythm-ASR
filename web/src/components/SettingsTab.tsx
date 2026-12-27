@@ -764,8 +764,19 @@ export const SettingsTab = React.memo(function SettingsTab({
             <span>Advanced Pass 2 &amp; Pass 3 refiner</span>
             <span className="adv-disclosure-badge tabular">
               {config.refiner_timeout_s.toFixed(1)}s ·{" "}
-              {config.refiner_min_word_retention.toFixed(2)} ret · Pass 3{" "}
-              {config.pass3_refiner_enabled ? `${config.pass3_window_s ?? 45}s` : "OFF"}
+              {config.refiner_min_word_retention.toFixed(2)} ret ·{" "}
+              {config.pass3_refiner_enabled || config.pass3_speaker_recluster_enabled
+                ? `Pass ${[
+                    config.pass3_refiner_enabled ? `3C ${config.pass3_window_s ?? 45}s` : "",
+                    config.pass3_speaker_recluster_enabled
+                      ? config.pass3_speaker_ensemble_enabled
+                        ? "3B+B6"
+                        : "3B"
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" & ")}`
+                : "Pass 3 OFF"}
             </span>
           </summary>
           <div className="adv-disclosure-body">
@@ -908,17 +919,74 @@ export const SettingsTab = React.memo(function SettingsTab({
               </div>
             </div>
 
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">5-min speaker re-clustering (Pass 3B)</span>
+                <span className="setting-sub">
+                  Retroactively collapses ghost speaker splits &amp; fixes turn labels over the 5 x
+                  60 s RAM ring (+0 MB VRAM using resident speaker model)
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable 5-min speaker re-clustering"
+                aria-checked={Boolean(config.pass3_speaker_recluster_enabled)}
+                disabled={!config.speaker_id_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    pass3_speaker_recluster_enabled: !config.pass3_speaker_recluster_enabled,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-meta">
+                <span className="setting-label">Pass 3B dual-model ensemble (ReDimNet2-B6)</span>
+                <span className="setting-sub">
+                  Opt-in ReDimNet2+ &amp; ReDimNet2-B6 consensus (+0.9 GB VRAM when ReDimNet2B6.onnx
+                  is installed; falls back cleanly if absent)
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Enable Pass 3B dual-model speaker ensemble"
+                aria-checked={Boolean(config.pass3_speaker_ensemble_enabled)}
+                disabled={!config.speaker_id_enabled || !config.pass3_speaker_recluster_enabled}
+                className="switch-btn"
+                onClick={() =>
+                  onPatchConfig({
+                    pass3_speaker_ensemble_enabled: !config.pass3_speaker_ensemble_enabled,
+                  })
+                }
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
             <div className="adv-disclosure-footer">
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={!config.refiner_enabled && !config.pass3_refiner_enabled}
+                disabled={
+                  !config.refiner_enabled &&
+                  !config.pass3_refiner_enabled &&
+                  !config.pass3_speaker_recluster_enabled &&
+                  !config.pass3_speaker_ensemble_enabled
+                }
                 onClick={() =>
                   onPatchConfig({
                     refiner_timeout_s: 6.0,
                     refiner_min_word_retention: 0.4,
                     pass3_window_s: 45,
                     pass3_min_token_retention: 0.78,
+                    pass3_speaker_recluster_enabled: false,
+                    pass3_speaker_ensemble_enabled: false,
                   })
                 }
               >

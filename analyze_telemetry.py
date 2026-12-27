@@ -128,6 +128,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     ref_jobs = by_ev["refiner_job"]
     ref_errors = by_ev["refiner_error"]
     pass3_jobs = by_ev["pass3_job"]
+    pass3b_sweeps = by_ev["pass3b_sweep"]
     resources = by_ev["resource_sample"]
     turn_bounds = by_ev["turn_boundary"]
     tr_traces = by_ev["translation_trace"]
@@ -254,6 +255,8 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
         for p in pass3_jobs
         if p.get("ws_action")
     )
+    p3b_infers = [v for s in pass3b_sweeps if (v := _safe_float(s.get("infer_ms"))) is not None and v >= 0.0]
+    p3b_sweeps_ms = [v for s in pass3b_sweeps if (v := _safe_float(s.get("sweep_ms"))) is not None and v >= 0.0]
 
     # Speaker ID decisions & cosine histogram
     sp_decisions = Counter(str(e.get("decision", "?")) for e in sp_evals)
@@ -330,6 +333,19 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "token_retention_p50": round(_pct(p3_rets, 0.5), 3),
             "reject_reasons": dict(p3_reject_reasons),
             "ws_actions": dict(p3_ws_actions),
+        },
+        "pass3b": {
+            "sweeps": len(pass3b_sweeps),
+            "turns_evaluated": sum(_safe_int(s.get("turns_evaluated", 0)) for s in pass3b_sweeps),
+            "new_embs": sum(_safe_int(s.get("new_embs", 0)) for s in pass3b_sweeps),
+            "merges": sum(_safe_int(s.get("merges", 0)) for s in pass3b_sweeps),
+            "turn_flips": sum(_safe_int(s.get("turn_flips", 0)) for s in pass3b_sweeps),
+            "vetoed_pairs": sum(_safe_int(s.get("vetoed_pairs", 0)) for s in pass3b_sweeps),
+            "ensemble_sweeps": sum(1 for s in pass3b_sweeps if bool(s.get("ensemble_active"))),
+            "infer_p50_ms": round(_pct(p3b_infers, 0.5), 1),
+            "infer_p95_ms": round(_pct(p3b_infers, 0.95), 1),
+            "sweep_p50_ms": round(_pct(p3b_sweeps_ms, 0.5), 1),
+            "sweep_p95_ms": round(_pct(p3b_sweeps_ms, 0.95), 1),
         },
         "speaker": {
             "evals": len(sp_evals),
@@ -441,6 +457,18 @@ def format_scorecard(report: dict[str, Any]) -> str:
         )
         if p3.get("reject_reasons"):
             lines.append(f"   Diff-guard rejections: {p3['reject_reasons']}")
+
+    p3b = report.get("pass3b") or {}
+    if p3b.get("sweeps"):
+        lines.append("\n2C. PASS 3B 5-MIN SPEAKER RE-CLUSTERING")
+        lines.append(
+            f"   Sweeps: {p3b['sweeps']} (ensemble={p3b['ensemble_sweeps']}) | Turns: {p3b['turns_evaluated']} "
+            f"(new_embs={p3b['new_embs']}) | Merges: {p3b['merges']} | Flips: {p3b['turn_flips']} | Vetoed: {p3b['vetoed_pairs']}"
+        )
+        lines.append(
+            f"   Infer p50={p3b['infer_p50_ms']} ms, p95={p3b['infer_p95_ms']} ms | "
+            f"Sweep p50={p3b['sweep_p50_ms']} ms, p95={p3b['sweep_p95_ms']} ms"
+        )
 
     s = report["speaker"]
     lines.append("\n3. SPEAKER ID & DIARIZATION")

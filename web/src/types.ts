@@ -112,6 +112,8 @@ export interface OverlayConfig {
   pass3_refiner_enabled: boolean;
   pass3_window_s: number;
   pass3_min_token_retention: number;
+  pass3_speaker_recluster_enabled: boolean;
+  pass3_speaker_ensemble_enabled: boolean;
   overlay_polish_enabled: boolean;
   source_language: string;
   dual_subtitles_enabled: boolean;

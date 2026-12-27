@@ -3740,14 +3740,16 @@ def _test_pass3_phase1() -> None:
     ring.configure(enabled=False)
     assert ring.allocated_bytes == 0 and ring.slot_count == 0
 
-    # 2. Config clamping & 111/111 cross-surface parity
+    # 2. Config clamping & 113/113 cross-surface parity
     all_cfg_keys = {f.name for f in fields(gui_config.OverlayConfig)}
-    assert len(all_cfg_keys) == 111, f"Expected 111 config keys for CONTRACTS@v1.17, got {len(all_cfg_keys)}"
+    assert len(all_cfg_keys) == 113, f"Expected 113 config keys for CONTRACTS@v1.18, got {len(all_cfg_keys)}"
     with tempfile.TemporaryDirectory() as td_cfg:
         p_def = Path(td_cfg) / "p3_def.json"
         p_def.write_text(json.dumps({}), encoding="utf-8")
         c_def = gui_config.load_config(p_def)
         assert c_def.pass3_refiner_enabled is False
+        assert c_def.pass3_speaker_recluster_enabled is False
+        assert c_def.pass3_speaker_ensemble_enabled is False
         assert c_def.pass3_window_s == 45
         assert abs(c_def.pass3_min_token_retention - 0.78) < 1e-6
 
@@ -4841,6 +4843,217 @@ def _test_perf_batch_issue29() -> None:
         finally:
             release_evt.set()
             ref_chk.unload()
+
+        # 9. Issue #28 Phase 2: Pass 3B 5-Minute Retroactive Speaker Re-Clustering & B6 Ensemble
+        import pass3b_speaker
+        import replay_clip as _rc_p3b
+
+        def _uvec(idx_dim: int, noise: float = 0.0) -> np.ndarray:
+            v = np.zeros(192, dtype=np.float32)
+            v[idx_dim] = 1.0
+            if noise:
+                v[(idx_dim + 1) % 192] = float(noise)
+            v /= float(np.linalg.norm(v))
+            return v
+
+        # 9a. Disabled state: 0 threads, 0 bytes, sweep_once returns None
+        ring_off_p3b = _rc_p3b.RollingAudioSlotRing(enabled=False, sample_rate=16000)
+        assert ring_off_p3b.allocated_bytes == 0
+        tx_p3b = text_format.TranscriptLogger(td_path / "p3b_disabled")
+        diar_p3b = _sp_mod.SpeakerDiarizer(threshold=0.49, max_speakers=10, asnorm_enabled=False)
+        cfg_p3b_off = gui_config.OverlayConfig(pass3_speaker_recluster_enabled=False, speaker_id_enabled=True)
+        p3b_off = pass3b_speaker.Pass3BSpeakerReclusterer(
+            transcript=tx_p3b,
+            audio_ring=ring_off_p3b,
+            diarizer=diar_p3b,
+            get_config=lambda: cfg_p3b_off,
+            enabled=False,
+        )
+        assert p3b_off.start() is False and p3b_off.is_running is False and p3b_off.ensemble_loaded is False
+        assert p3b_off.sweep_once(now=200.0) is None
+        tx_p3b.close()
+
+        # 9b. Pure agglomerative planner: ghost merge, overlap veto, protected veto, protected keep swap, B6 agreement veto
+        v1 = _uvec(0)
+        v1b = _uvec(0, noise=0.05)
+        v2 = _uvec(5)
+        b6_agree_a = _uvec(10)
+        b6_agree_b = _uvec(10, noise=0.04)
+        b6_disagree = _uvec(25)
+
+        t_feats = [
+            pass3b_speaker.Pass3BTurnFeature(0, "Speaker 1", "Speaker 1", 10.0, 14.0, 4.0, v1, 0.85, 0.0, b6_agree_a, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(1, "Speaker 1", "Speaker 1", 15.0, 19.0, 4.0, v1, 0.85, 0.0, b6_agree_a, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(2, "Speaker 3", "Speaker 3", 20.0, 24.0, 4.0, v1b, 0.85, 0.0, b6_agree_b, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(3, "Speaker 2", "Speaker 2", 25.0, 29.0, 4.0, v2, 0.85, 0.0, b6_disagree, 0.85),
+        ]
+        profs_base = {
+            "Speaker 1": {"saved": False, "named": False, "count": 6, "display_name": "Speaker 1", "seen": True},
+            "Speaker 2": {"saved": False, "named": False, "count": 5, "display_name": "Speaker 2", "seen": True},
+            "Speaker 3": {"saved": False, "named": False, "count": 2, "display_name": "Speaker 3", "seen": True},
+        }
+        dot_fn = lambda a, b: float(np.dot(a, b))
+        prof_sc_fn = lambda e: {"Speaker 1": float(np.dot(e, v1)), "Speaker 2": float(np.dot(e, v2)), "Speaker 3": float(np.dot(e, v1b))}
+
+        m_ok, _f_ok, v_ok = pass3b_speaker.plan_pass3b_actions(
+            t_feats, profiles=profs_base, vetoed_pairs=frozenset(), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn,
+        )
+        assert len(m_ok) == 1 and m_ok[0].drop_id == "Speaker 3" and m_ok[0].keep_id == "Speaker 1" and v_ok == 0
+
+        # Co-occurrence veto must block merge
+        m_veto, _, v_cnt = pass3b_speaker.plan_pass3b_actions(
+            t_feats, profiles=profs_base, vetoed_pairs=frozenset({("Speaker 1", "Speaker 3")}), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn,
+        )
+        assert m_veto == [] and v_cnt >= 1
+
+        # Both protected must block merge; single protected (Speaker 3 saved) must swap keep/drop
+        profs_both_prot = {k: dict(v) for k, v in profs_base.items()}
+        profs_both_prot["Speaker 1"]["saved"] = True
+        profs_both_prot["Speaker 3"]["named"] = True
+        m_bp, _, _ = pass3b_speaker.plan_pass3b_actions(
+            t_feats, profiles=profs_both_prot, vetoed_pairs=frozenset(), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn,
+        )
+        assert m_bp == []
+        profs_s3_saved = {k: dict(v) for k, v in profs_base.items()}
+        profs_s3_saved["Speaker 3"]["saved"] = True
+        m_swap, _, _ = pass3b_speaker.plan_pass3b_actions(
+            t_feats, profiles=profs_s3_saved, vetoed_pairs=frozenset(), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn,
+        )
+        assert len(m_swap) == 1 and m_swap[0].keep_id == "Speaker 3" and m_swap[0].drop_id == "Speaker 1"
+
+        # Dual-model B6 ensemble agreement vs disagreement veto
+        m_ens_ok, _, _ = pass3b_speaker.plan_pass3b_actions(
+            t_feats, profiles=profs_base, vetoed_pairs=frozenset(), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn, score_b6_pair=dot_fn,
+        )
+        assert len(m_ens_ok) == 1 and m_ens_ok[0].ensemble_used is True
+        t_feats_disagree = list(t_feats)
+        t_feats_disagree[2] = pass3b_speaker.Pass3BTurnFeature(2, "Speaker 3", "Speaker 3", 20.0, 24.0, 4.0, v1b, 0.85, 0.0, b6_disagree, 0.85)
+        m_ens_veto, _, _ = pass3b_speaker.plan_pass3b_actions(
+            t_feats_disagree, profiles=profs_base, vetoed_pairs=frozenset(), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_fn, score_b6_pair=dot_fn,
+        )
+        assert m_ens_veto == [], "B6 disagreement must veto cluster merge"
+
+        # 9c. High-margin single-turn misattribution flip (including lone 1-turn B6 ensemble flip) + paragraph re-stitching
+        t_flip_feats = [
+            pass3b_speaker.Pass3BTurnFeature(0, "Speaker 1", "Speaker 1", 10.0, 14.0, 4.0, v1, 0.85, 0.0, b6_agree_a, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(1, "Speaker 2", "Speaker 2", 15.0, 19.0, 4.0, v1b, 0.85, 0.0, b6_agree_b, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(2, "Speaker 1", "Speaker 1", 20.0, 24.0, 4.0, v1, 0.85, 0.0, b6_agree_a, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(3, "Speaker 2", "Speaker 2", 25.0, 29.0, 4.0, v2, 0.85, 0.0, b6_disagree, 0.85),
+            pass3b_speaker.Pass3BTurnFeature(4, "Speaker 2", "Speaker 2", 30.0, 34.0, 4.0, v2, 0.85, 0.0, b6_disagree, 0.85),
+        ]
+        profs_2 = {k: v for k, v in profs_base.items() if k in ("Speaker 1", "Speaker 2")}
+        prof_sc_2 = lambda e: {"Speaker 1": float(np.dot(e, v1)), "Speaker 2": float(np.dot(e, v2))}
+        m_fl, fl_list, _ = pass3b_speaker.plan_pass3b_actions(
+            t_flip_feats, profiles=profs_2, vetoed_pairs=frozenset({("Speaker 1", "Speaker 2")}), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_2, score_b6_pair=dot_fn,
+        )
+        assert m_fl == [] and len(fl_list) == 1 and fl_list[0].entry_idx == 1 and fl_list[0].new_speaker_id == "Speaker 1" and fl_list[0].ensemble_used is True
+
+        # Lone 1-turn misattribution must not be suppressed by B6 self-inclusion
+        t_lone_flip = t_flip_feats[:3]
+        _m_lone, fl_lone, _ = pass3b_speaker.plan_pass3b_actions(
+            t_lone_flip, profiles=profs_2, vetoed_pairs=frozenset({("Speaker 1", "Speaker 2")}), threshold=0.49,
+            score_primary_pair=dot_fn, score_primary_profiles=prof_sc_2, score_b6_pair=dot_fn,
+        )
+        assert len(fl_lone) == 1 and fl_lone[0].entry_idx == 1 and fl_lone[0].ensemble_used is True
+
+        tx_stitch = text_format.TranscriptLogger(td_path / "p3b_stitch")
+        cfg_st = gui_config.OverlayConfig(speaker_id_enabled=True)
+        tx_stitch._records.extend([
+            text_format.TranscriptEntry("12:00:01", "Speaker 1", "First part of the argument", polished=True, started_t=10.0, created_t=14.0),
+            text_format.TranscriptEntry("12:00:05", "Speaker 2", "continues right here seamlessly", polished=True, started_t=15.0, created_t=19.0),
+            text_format.TranscriptEntry("12:00:10", "Speaker 1", "and finishes the point cleanly.", polished=True, started_t=20.0, created_t=24.0),
+        ])
+        tx_stitch._invalidate_grouped_cache()
+        assert len(tx_stitch.entries) == 3
+        assert tx_stitch.replace_entry_speaker(1, "Speaker 1", cfg_st, expected_speaker="Wrong") is None
+        assert tx_stitch.replace_entry_speaker(1, "Speaker 1", cfg_st, expected_speaker="Speaker 2") is not None
+        assert len(tx_stitch.entries) == 1, f"Expected broken cross-speaker lines to re-stitch into 1 paragraph, got {tx_stitch.entries}"
+        tx_stitch.close()
+
+        # 9d. Real SpeakerDiarizer.get_pass3b_cluster_context + apply_pass3b_merge + sweep_once cache idempotency
+        diar_m = _sp_mod.SpeakerDiarizer(threshold=0.49, max_speakers=10, asnorm_enabled=False)
+        diar_m._profiles = [
+            _sp_mod.SpeakerProfile("Speaker 1", exemplars=[v1.copy()], qualities=[0.85], centroid=v1.copy(), centroid_weight=1.0, count=5, seen_in_session=True),
+            _sp_mod.SpeakerProfile("Speaker 2", exemplars=[v2.copy()], qualities=[0.85], centroid=v2.copy(), centroid_weight=1.0, count=5, seen_in_session=True),
+            _sp_mod.SpeakerProfile("Speaker 3", exemplars=[v1b.copy()], qualities=[0.85], centroid=v1b.copy(), centroid_weight=1.0, count=2, seen_in_session=True),
+        ]
+        diar_m.record_cooccurrence("Speaker 1", "Speaker 2", with_overlap=True)
+        real_ctx = diar_m.get_pass3b_cluster_context()
+        assert ("Speaker 1", "Speaker 2") in real_ctx["vetoed_pairs"]
+        assert real_ctx["active_model"] and real_ctx["active_provider"] in ("cuda", "cpu")
+        assert real_ctx["label_to_id"]["Speaker 1"] == "Speaker 1"
+        assert diar_m.apply_pass3b_merge("Speaker 2", "Speaker 1") is None, "Co-occurrence veto must block apply_pass3b_merge"
+        merged_res = diar_m.apply_pass3b_merge("Speaker 3", "Speaker 1", avg_sim=0.95, top2_sim=0.96)
+        assert merged_res == ("Speaker 3", "Speaker 3", "Speaker 1", "Speaker 1")
+
+        ring_live = _rc_p3b.RollingAudioSlotRing(enabled=True, sample_rate=16000, slot_seconds=60, max_slots=5)
+        tone = (0.05 * np.sin(np.linspace(0, 200, 16000, dtype=np.float32))).astype(np.float32)
+        for sec_i in range(40):
+            ring_live.push(tone, mono_t=100.0 + sec_i + 1.0)
+        tx_e2e = text_format.TranscriptLogger(td_path / "p3b_e2e")
+        tx_e2e._records.extend([
+            text_format.TranscriptEntry("12:01:00", "Speaker 1", "Alpha turn one.", polished=True, started_t=105.0, created_t=109.0),
+            text_format.TranscriptEntry("12:01:05", "Speaker 1", "Alpha turn two.", polished=True, started_t=110.0, created_t=114.0),
+            text_format.TranscriptEntry("12:01:10", "Speaker 3", "Ghost split turn.", polished=True, started_t=115.0, created_t=119.0),
+        ])
+        tx_e2e._invalidate_grouped_cache()
+
+        class _FakeDiar:
+            is_loaded = True
+            def get_pass3b_cluster_context(self):
+                return {
+                    "profiles": profs_base,
+                    "label_to_id": {"Speaker 1": "Speaker 1", "Speaker 2": "Speaker 2", "Speaker 3": "Speaker 3"},
+                    "vetoed_pairs": frozenset(),
+                    "threshold": 0.49,
+                    "active_model": "redimnet2_plus",
+                    "active_provider": "cpu",
+                    "asnorm_enabled": False,
+                }
+            def extract_turn_embedding_for_pass3b(self, _pcm):
+                return v1b, 0.85, 0.0, 1.0
+            def score_embeddings_pair(self, a, b):
+                return float(np.dot(a, b))
+            def score_embedding_against_profiles(self, e):
+                return prof_sc_fn(e)
+
+        p3b_telem_events: list[tuple[str, dict]] = []
+        cfg_p3b_on = gui_config.OverlayConfig(pass3_speaker_recluster_enabled=True, speaker_id_enabled=True)
+        p3b_e2e = pass3b_speaker.Pass3BSpeakerReclusterer(
+            transcript=tx_e2e,
+            audio_ring=ring_live,
+            diarizer=_FakeDiar(),  # type: ignore[arg-type]
+            get_config=lambda: cfg_p3b_on,
+            on_telemetry=lambda ev, f: p3b_telem_events.append((ev, f)),
+            enabled=True,
+        )
+        r1 = p3b_e2e.sweep_once(now=150.0)
+        assert r1 is not None and r1.new_embs == 3 and len(r1.merges) == 1 and r1.merges[0].drop_id == "Speaker 3"
+        r2 = p3b_e2e.sweep_once(now=155.0)
+        assert r2 is not None and r2.new_embs == 0, f"Expected cached embeddings reuse (0 new_embs), got {r2.new_embs}"
+        assert any(ev == "pass3b_sweep" for ev, _ in p3b_telem_events)
+        p3b_e2e.bump_epoch()
+        assert len(p3b_e2e._emb_cache) == 0
+        tx_e2e.close()
+
+        # Telemetry analyze_jsonl parsing for pass3b_sweep + UI parity checks
+        telem_p3b_path = td_path / "telemetry-p3b.jsonl"
+        telem_p3b_path.write_text(
+            json.dumps({"ts": "2026-12-26T00:00:01Z", "t_s": 60.0, "ev": "pass3b_sweep", "turns_evaluated": 8, "new_embs": 4, "merges": 1, "turn_flips": 2, "vetoed_pairs": 1, "ensemble_active": True, "infer_ms": 92.4, "sweep_ms": 98.1}) + "\n",
+            encoding="utf-8",
+        )
+        rep_p3b = analyze_telemetry.analyze_jsonl(telem_p3b_path)
+        assert rep_p3b["pass3b"]["sweeps"] == 1 and rep_p3b["pass3b"]["merges"] == 1 and rep_p3b["pass3b"]["turn_flips"] == 2 and rep_p3b["pass3b"]["ensemble_sweeps"] == 1
+        stab_src = (REPO_ROOT / "web" / "src" / "components" / "SettingsTab.tsx").read_text(encoding="utf-8")
+        assert "pass3_speaker_recluster_enabled" in stab_src and "pass3_speaker_ensemble_enabled" in stab_src
+        assert "pass3b_recluster_switch" in sw_src and "pass3b_ensemble_switch" in sw_src
 
 
 def stage_5_audit_stamps() -> None:

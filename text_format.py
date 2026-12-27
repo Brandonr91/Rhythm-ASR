@@ -3617,13 +3617,22 @@ class TranscriptLogger:
             self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))
         return formatted_line
 
-    def replace_entry_speaker(self, entry_index: int, speaker_label: str, cfg: OverlayConfig) -> str | None:
-        """Update a finalized transcript entry's speaker label retroactively (Pass 2 speaker polish)."""
+    def replace_entry_speaker(
+        self,
+        entry_index: int,
+        speaker_label: str,
+        cfg: OverlayConfig,
+        *,
+        expected_speaker: str | None = None,
+    ) -> str | None:
+        """Update a finalized transcript entry's speaker label retroactively (Pass 2 / Pass 3B)."""
         sp = speaker_label if cfg.speaker_id_enabled else ""
         with self._records_lock:
             if entry_index < 0 or entry_index >= len(self._records):
                 return None
             rec = self._records[entry_index]
+            if expected_speaker is not None and rec.speaker != expected_speaker:
+                return None
             if rec.speaker == sp:
                 return None
             old_span = self._find_group_span_locked(entry_index)
@@ -3643,6 +3652,20 @@ class TranscriptLogger:
                 rec.group_translation_lang = ""
                 rec.group_translation_start = -1
             self._invalidate_grouped_from(inv_from)
+            # Clear stale sibling group translation if entry_index stitched into a new neighbor group
+            new_span = self._find_group_span_locked(entry_index)
+            if new_span is not None:
+                new_s, new_e, _ = new_span
+                cleared_new = False
+                for idx_k in range(new_s, new_e + 1):
+                    rk = self._records[idx_k]
+                    if rk.group_translation:
+                        rk.group_translation = ""
+                        rk.group_translation_lang = ""
+                        rk.group_translation_start = -1
+                        cleared_new = True
+                if cleared_new:
+                    self._invalidate_grouped_from(min(inv_from, new_s))
             formatted_line = rec.format_line()
         if self._should_write_disk(cfg) and self.session_file is not None:
             self._schedule_disk_rewrite(self._resolve_dual_save_lang(cfg))

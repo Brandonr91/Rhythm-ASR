@@ -3233,3 +3233,201 @@ class SpeakerDiarizer:
             idx += 1
         self._next_guest_num = idx + 1
         return f"Speaker {idx}"
+
+    # --- Issue #28 Phase 2: Pass 3B 5-Minute Retroactive Speaker Re-Clustering Hooks ---
+
+    def extract_turn_embedding_for_pass3b(
+        self,
+        pcm_16k: np.ndarray,
+    ) -> tuple[np.ndarray | None, float, float, float]:
+        """Extract clean-speech L2-normalized embedding + (quality, ov_ratio, dom_share) for Pass 3B.
+
+        Preserves the single [1, 96000] CUDA Conv shape cache so background Pass 3B sweeps never
+        trigger cuDNN re-autotune stalls on live feed_audio() calls.
+        """
+        if not self.is_loaded or pcm_16k is None:
+            return None, 0.0, 0.0, 1.0
+        wav = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        if wav.size < int(1.0 * SAMPLE_RATE):
+            return None, 0.0, 0.0, 1.0
+
+        ov_ratio = 0.0
+        dom_share = 1.0
+        clean_pcm = wav
+        if self._seg_ready and self.use_vad:
+            try:
+                clean_pcm, ov_ratio, dom_share = self.segmenter.extract_dominant_utterance_with_share(wav)
+            except Exception:
+                clean_pcm, ov_ratio, dom_share = wav, 0.0, 1.0
+            if clean_pcm.size < int(self.MIN_SEG_CLEAN_S * SAMPLE_RATE):
+                return None, 0.0, float(ov_ratio), float(dom_share)
+
+        rms = float(np.sqrt(np.mean(clean_pcm * clean_pcm))) if clean_pcm.size > 0 else 0.0
+        if rms < self.SPEECH_RMS_THRESH * 0.70:
+            return None, 0.0, float(ov_ratio), float(dom_share)
+
+        if clean_pcm.size >= int(7.5 * SAMPLE_RATE):
+            wins = [clean_pcm[:REDIMNET2_B6_WIN], clean_pcm[-REDIMNET2_B6_WIN:]]
+            if clean_pcm.size >= int(13.0 * SAMPLE_RATE):
+                mid = (clean_pcm.size - REDIMNET2_B6_WIN) // 2
+                wins.insert(1, clean_pcm[mid : mid + REDIMNET2_B6_WIN])
+            batch_out = self.extract_embeddings_batch(wins, preserve_cuda_shape_cache=True)
+            if not batch_out:
+                return None, 0.0, float(ov_ratio), float(dom_share)
+            w_arr = np.array([max(0.2, sq) for _, sq in batch_out], dtype=np.float32)
+            e_stack = np.stack([e for e, _ in batch_out], axis=0)
+            mean_e = (e_stack * w_arr[:, None]).sum(axis=0)
+            e_norm = float(np.linalg.norm(mean_e))
+            if not np.isfinite(e_norm) or e_norm <= 1e-8:
+                return None, 0.0, float(ov_ratio), float(dom_share)
+            emb = (mean_e / e_norm).astype(np.float32, copy=False)
+            snr_q = float(np.mean([sq for _, sq in batch_out]))
+        else:
+            batch_out = self.extract_embeddings_batch([clean_pcm], preserve_cuda_shape_cache=True)
+            if not batch_out:
+                return None, 0.0, float(ov_ratio), float(dom_share)
+            emb, snr_q = batch_out[0]
+
+        dur_s = float(clean_pcm.size) / float(SAMPLE_RATE)
+        dur_q = min(1.0, max(0.30, dur_s / 3.5))
+        qual = float(max(0.20, min(1.0, 0.55 * snr_q + 0.45 * dur_q)))
+        return emb, qual, float(ov_ratio), float(dom_share)
+
+    def get_pass3b_cluster_context(self) -> dict[str, Any]:
+        """Return a thread-safe immutable snapshot of session speaker metadata and co-occurrence vetoes."""
+        with self._lock:
+            profiles: dict[str, dict[str, Any]] = {}
+            label_to_id: dict[str, str] = {}
+            vetoed: set[tuple[str, str]] = set()
+            for p in self._profiles:
+                sp_id = p.speaker_id
+                disp = self._custom_names.get(sp_id, sp_id)
+                profiles[sp_id] = {
+                    "saved": bool(p.saved),
+                    "named": bool(sp_id in self._custom_names),
+                    "count": int(p.count),
+                    "display_name": disp,
+                    "seen": bool(p.seen_in_session),
+                    "has_centroid": bool(p.centroid is not None),
+                }
+                if disp:
+                    label_to_id[disp] = sp_id
+            for sp_id in profiles:
+                label_to_id.setdefault(sp_id, sp_id)
+            sp_ids = list(profiles.keys())
+            for i in range(len(sp_ids)):
+                for j in range(i + 1, len(sp_ids)):
+                    a, b = sp_ids[i], sp_ids[j]
+                    if self._is_pair_vetoed_locked(a, b):
+                        vetoed.add((a, b) if a < b else (b, a))
+            return {
+                "profiles": profiles,
+                "label_to_id": label_to_id,
+                "vetoed_pairs": frozenset(vetoed),
+                "threshold": float(self.threshold),
+                "active_model": str(self.active_model_name or self.model_choice or ""),
+                "active_provider": str(self.active_provider or self.requested_provider or "cpu"),
+                "asnorm_enabled": bool(self.asnorm_enabled),
+            }
+
+    def score_embeddings_pair(self, emb_a: np.ndarray, emb_b: np.ndarray) -> float:
+        """Compute AS-Norm-calibrated (or raw-calibrated) similarity between two unit embeddings."""
+        raw_sim = float(np.dot(emb_a, emb_b))
+        with self._lock:
+            stats_a = self._cached_asnorm_stats_locked(emb_a)
+            stats_b = self._cached_asnorm_stats_locked(emb_b)
+            return self._score_raw_pair_locked(raw_sim, stats_a, stats_b)
+
+    def score_embedding_against_profiles(self, emb: np.ndarray) -> dict[str, float]:
+        """Score a unit embedding against all active/saved session speaker profiles."""
+        out: dict[str, float] = {}
+        with self._lock:
+            emb_stats = self._cached_asnorm_stats_locked(emb)
+            for p in self._profiles:
+                if p.centroid is None or (not p.seen_in_session and not p.saved):
+                    continue
+                out[p.speaker_id] = float(self._score_profile_locked(p, emb, emb_stats))
+        return out
+
+    def apply_pass3b_merge(
+        self,
+        drop_id: str,
+        keep_id: str,
+        *,
+        avg_sim: float = 0.0,
+        top2_sim: float = 0.0,
+    ) -> tuple[str, str, str, str] | None:
+        """Atomically re-verify vetoes and merge a ghost speaker into `keep_id` for Pass 3B.
+
+        Never writes to voiceprints.json automatically (RAM-only session adaptation for saved
+        profiles) and never merges two saved/user-named speakers or co-occurrence vetoed pairs.
+        Returns `(actual_drop_id, actual_drop_label, actual_keep_id, actual_keep_label)` or None.
+        """
+        if not drop_id or not keep_id or drop_id == keep_id:
+            return None
+        telem_payload: dict[str, Any] | None = None
+        with self._lock:
+            d_idx = next((i for i, p in enumerate(self._profiles) if p.speaker_id == drop_id), None)
+            k_idx = next((i for i, p in enumerate(self._profiles) if p.speaker_id == keep_id), None)
+            if d_idx is None or k_idx is None:
+                return None
+            drop_p = self._profiles[d_idx]
+            keep_p = self._profiles[k_idx]
+            drop_prot = bool(drop_p.saved or (drop_p.speaker_id in self._custom_names))
+            keep_prot = bool(keep_p.saved or (keep_p.speaker_id in self._custom_names))
+            if drop_prot and keep_prot:
+                return None
+            if drop_prot and not keep_prot:
+                keep_p, drop_p = drop_p, keep_p
+                k_idx, d_idx = d_idx, k_idx
+            actual_drop_id = drop_p.speaker_id
+            actual_keep_id = keep_p.speaker_id
+            if self._is_pair_vetoed_locked(actual_drop_id, actual_keep_id):
+                return None
+            drop_label = self._custom_names.get(actual_drop_id, actual_drop_id)
+            keep_label = self._custom_names.get(actual_keep_id, actual_keep_id)
+
+            if not keep_p.saved:
+                prev_cnt = keep_p.count
+                for ex, qv in zip(drop_p.exemplars, drop_p.qualities):
+                    keep_p.maybe_add_exemplar(ex, max_exemplars=self.MAX_EXEMPLARS, quality=qv)
+                keep_p.count = prev_cnt + drop_p.count
+            else:
+                keep_p.count += drop_p.count
+                if drop_p.exemplars:
+                    best_i = int(np.argmax(drop_p.qualities)) if drop_p.qualities else 0
+                    best_q = drop_p.qualities[best_i] if best_i < len(drop_p.qualities) else 0.78
+                    keep_p.maybe_add_session_adapter(drop_p.exemplars[best_i], quality=max(0.75, best_q))
+
+            keep_p.seen_in_session = keep_p.seen_in_session or drop_p.seen_in_session
+            keep_p.last_seen_t = max(keep_p.last_seen_t, drop_p.last_seen_t)
+            self._profiles.pop(d_idx)
+            self._custom_names.pop(actual_drop_id, None)
+            self._remap_cooccur_locked(actual_drop_id, actual_keep_id, drop_only=False)
+            self._speakers_ver += 1
+            if self._active_id == actual_drop_id:
+                self._active_id = actual_keep_id
+            if self._pending_id == actual_drop_id:
+                self._pending_id = actual_keep_id
+            if self.on_telemetry is not None:
+                telem_payload = {
+                    "old_id": actual_drop_id,
+                    "keep_id": actual_keep_id,
+                    "centroid_sim": round(float(avg_sim), 3),
+                    "exemplar_sim": round(float(top2_sim), 3),
+                    "sym_sim": round(float(avg_sim), 3),
+                    "reason": "pass3b_recluster",
+                }
+        if telem_payload is not None and self.on_telemetry is not None:
+            try:
+                self.on_telemetry("speaker_merge", telem_payload)
+            except Exception:
+                pass
+        logger.info(
+            "Pass 3B re-cluster merged %s -> %s (avg=%.3f, top2=%.3f)",
+            actual_drop_id,
+            actual_keep_id,
+            avg_sim,
+            top2_sim,
+        )
+        return actual_drop_id, drop_label, actual_keep_id, keep_label

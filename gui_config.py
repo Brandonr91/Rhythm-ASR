@@ -171,6 +171,8 @@ class OverlayConfig:
     pass3_refiner_enabled: bool = False  # opt-in 3rd-pass 5-min context LLM copy-editor + 5x60s audio ring (#28)
     pass3_window_s: int = 45          # 30..60 s settled lookback refinement block window (presets 30/45/60s)
     pass3_min_token_retention: float = 0.78  # 0.60..0.95 fail-closed Pass 3 content-token retention floor
+    pass3_speaker_recluster_enabled: bool = False  # opt-in Pass 3B 5-min retroactive speaker re-clustering (#28 Phase 2)
+    pass3_speaker_ensemble_enabled: bool = False   # opt-in Pass 3B dual-model ReDimNet2+ + ReDimNet2-B6 ensemble (+0.9 GiB)
     overlay_polish_enabled: bool = True  # retroactively polish finished sentence on live overlay
     source_language: str = "en"       # auto | en | he | yi | es | fr | de | ru | ar | pt | it | zh | ja | ko | uk | nl | pl
     dual_subtitles_enabled: bool = False  # opt-in Live Translation Subtitles (#9, #25)
@@ -560,6 +562,8 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             ("speaker_strict_cuda", True),
             ("dual_vocab_hints_enabled", True),
             ("pass3_refiner_enabled", False),
+            ("pass3_speaker_recluster_enabled", False),
+            ("pass3_speaker_ensemble_enabled", False),
         ):
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef
