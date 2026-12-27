@@ -137,6 +137,48 @@ function applyThemeToDocument(theme: UiTheme): void {
   }
 }
 
+const LOCAL_TEXT_COLORS_STORAGE_KEY = "rhythm_asr_local_text_colors_v1";
+
+interface LocalTextColors {
+  transcript_text_color: string;
+  translation_text_color: string;
+}
+
+function qtHexToCssHex(raw: string | undefined | null): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  const clean = s.startsWith("#") ? s.slice(1) : s;
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) return `#${clean.toLowerCase()}`;
+  if (/^[0-9a-fA-F]{8}$/.test(clean)) return `#${clean.slice(2).toLowerCase()}`;
+  return "";
+}
+
+function loadLocalTextColors(): LocalTextColors {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_TEXT_COLORS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalTextColors>;
+      return {
+        transcript_text_color:
+          typeof parsed.transcript_text_color === "string" ? parsed.transcript_text_color : "",
+        translation_text_color:
+          typeof parsed.translation_text_color === "string" ? parsed.translation_text_color : "",
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { transcript_text_color: "", translation_text_color: "" };
+}
+
+function saveLocalTextColors(colors: LocalTextColors): void {
+  try {
+    window.localStorage.setItem(LOCAL_TEXT_COLORS_STORAGE_KEY, JSON.stringify(colors));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function App(): React.ReactElement {
   const isHostedOrigin = !isLocalLoopbackHost(window.location.hostname);
   // Cached once outside render so React.StrictMode double-invocation never drops #pair=<token>.
@@ -249,6 +291,7 @@ export function App(): React.ReactElement {
   const liveTrDeltaSeqRef = useRef(0);
   const liveTrHydratingRef = useRef(false);
   const liveTrPostFetchOverlayRef = useRef<Map<number, TranscriptItem>>(new Map());
+  const [localTextColors, setLocalTextColors] = useState<LocalTextColors>(() => loadLocalTextColors());
   const transcriptDeltaRef = useRef<TranscriptDelta | null>(null);
   transcriptDeltaRef.current = transcriptDelta;
   const snapshotCountRef = useRef(0);
@@ -822,10 +865,72 @@ export function App(): React.ReactElement {
     token,
   ]);
 
+  const bridgeSupportsExtraColors = Boolean(
+    snapshot?.config &&
+      Object.prototype.hasOwnProperty.call(snapshot.config, "transcript_text_color") &&
+      Object.prototype.hasOwnProperty.call(snapshot.config, "translation_text_color")
+  );
+  const effectiveTranscriptTextColor = bridgeSupportsExtraColors
+    ? snapshot?.config.transcript_text_color || ""
+    : localTextColors.transcript_text_color || "";
+  const effectiveTranslationTextColor = bridgeSupportsExtraColors
+    ? snapshot?.config.translation_text_color || ""
+    : localTextColors.translation_text_color || "";
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const txCss = qtHexToCssHex(effectiveTranscriptTextColor);
+    const trCss = qtHexToCssHex(effectiveTranslationTextColor);
+    if (txCss) {
+      root.style.setProperty("--transcript-text-color", txCss);
+    } else {
+      root.style.removeProperty("--transcript-text-color");
+    }
+    if (trCss) {
+      root.style.setProperty("--translation-text-color", trCss);
+    } else {
+      root.style.removeProperty("--translation-text-color");
+    }
+  }, [effectiveTranscriptTextColor, effectiveTranslationTextColor]);
+
+  const effectiveSettingsConfig = useMemo(() => {
+    if (!snapshot?.config) return null;
+    if (bridgeSupportsExtraColors) return snapshot.config;
+    return {
+      ...snapshot.config,
+      transcript_text_color: localTextColors.transcript_text_color,
+      translation_text_color: localTextColors.translation_text_color,
+    };
+  }, [bridgeSupportsExtraColors, localTextColors, snapshot?.config]);
+
   const handlePatchConfig = useCallback(
     async (patch: Partial<OverlayConfig>) => {
+      const hasExtraTx = Object.prototype.hasOwnProperty.call(patch, "transcript_text_color");
+      const hasExtraTr = Object.prototype.hasOwnProperty.call(patch, "translation_text_color");
+      if (hasExtraTx || hasExtraTr) {
+        setLocalTextColors((prev) => {
+          const next: LocalTextColors = {
+            transcript_text_color: hasExtraTx
+              ? String(patch.transcript_text_color || "")
+              : prev.transcript_text_color,
+            translation_text_color: hasExtraTr
+              ? String(patch.translation_text_color || "")
+              : prev.translation_text_color,
+          };
+          saveLocalTextColors(next);
+          return next;
+        });
+      }
+      const bridgePatch: Partial<OverlayConfig> = { ...patch };
+      if (!bridgeSupportsExtraColors) {
+        delete bridgePatch.transcript_text_color;
+        delete bridgePatch.translation_text_color;
+      }
+      if (Object.keys(bridgePatch).length === 0) {
+        return;
+      }
       try {
-        const res = await client.patchConfig(patch);
+        const res = await client.patchConfig(bridgePatch);
         setSnapshot((prev) =>
           prev
             ? {
@@ -845,7 +950,7 @@ export function App(): React.ReactElement {
         notify(msg);
       }
     },
-    [client, notify]
+    [bridgeSupportsExtraColors, client, notify]
   );
 
   const handleAction = useCallback(
@@ -2007,7 +2112,7 @@ export function App(): React.ReactElement {
                 }
               >
                 <LazySettingsTab
-                  config={snapshot.config}
+                  config={effectiveSettingsConfig || snapshot.config}
                   lookPresets={snapshot.look_presets || []}
                   modelPresets={snapshot.model_presets || []}
                   devices={topbarDevices}

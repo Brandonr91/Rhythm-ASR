@@ -35,6 +35,8 @@ export interface OverlayConfig {
   italic: boolean;
   uppercase: boolean;
   text_color: string;
+  transcript_text_color?: string;
+  translation_text_color?: string;
   text_opacity: number;
   outline_color: string;
   outline_width: number;

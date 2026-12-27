@@ -1,6 +1,6 @@
 # Rhythm-ASR Shared Interface & Data Contracts (Wave 0 Locks)
 
-**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.20 | updated=2026-12-26 | authority=git-main-canonical`
+**Canonical Stamp:** `doc_id=CONTRACTS | version=v1.21 | updated=2026-12-27 | authority=git-main-canonical`
 
 *Any change touching the schemas or protocols below is a **Wave 0 Contract Lock** and MUST land and pass `scripts/verify_release.py` before downstream UI, installer, or feature work begins.*
 
@@ -38,8 +38,9 @@
   * `pass3_beam_size: int = 3` (`2..4`, beam search width for Pass 3A `CohereTranscribeOnnx` acoustic re-decoding; non-Cohere refiners cleanly perform unbroken single-pass re-decoding).
   * `pass3_window_s: int = 45` (`30..60`, presets `30s` / `45s` / `60s`; contiguous settled same-speaker block span evaluated after `>= 20 s` settle delay with up to 5 minutes of read-only prior transcript context at `temperature=0.0`).
   * `pass3_min_token_retention: float = 0.78` (`0.60..0.95`; fail-closed `passes_pass3_diff_guard` normalized content-token retention floor paired with `[-15%, +12%]` word-count delta, canonical `.vocab` lock, and zero speaker-label changes).
-* **Opt-In Overlay Word Highlights Config (`v1.20`, `120/120` config parity):**
+* **Opt-In Overlay Word Highlights & Custom Text Colors Config (`v1.21`, `122/122` config parity):**
   * `overlay_highlight_entities: bool = False` (proper nouns, acronyms, numbers, and active `vocab_packs` / `custom_vocab` canonical terms), `overlay_highlight_nouns: bool = False` (subtle Bionic-style contrast on settled English nouns with trailing-word anti-flicker guard), `overlay_highlight_keywords: bool = False` (highlights `KeywordWatchMatcher` terms directly on overlay and `/obs`), `overlay_highlight_entity_color: str = "#FF7DD3FC"`, `overlay_highlight_keyword_color: str = "#FFFFB84D"`. Independently selectable or stackable with priority `keyword > entity > noun`; zero allocation when all three are OFF.
+  * `transcript_text_color: str = ""` (`""` = theme Auto, or `#FFRRGGBB` / `#AARRGGBB` custom text color for main transcript log & live capture dock) and `translation_text_color: str = ""` (`""` = theme Auto / `#FFFFD580` on desktop overlay & `/obs`, or `#FFRRGGBB` / `#AARRGGBB` custom color across all translation surfaces); hex-validated in `web_bridge.sanitize_config_patch()` alongside `text_color`, `outline_color`, `shadow_color`, and `background_color`.
 * **Opt-In Attribution & Soak Diagnostics Config (`v1.13`, Issue `#15`):**
   * `telemetry_enabled: bool = False` (master JSONL logger), `debug_attribution_trace: bool = False` (correlated `entry_idx` trace events across `turn_boundary`, `translation_trace`, and `caption_emit`), `debug_soak_metrics: bool = False` (1h+ soak `soak_digest` watermarks and 50 MB JSONL rotation). Session-only CLI overrides (`--telemetry`, `--debug-attribution`, `--soak`) never mutate saved `config.json`.
 

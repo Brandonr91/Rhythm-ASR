@@ -85,6 +85,8 @@ class OverlayConfig:
     italic: bool = False
     uppercase: bool = False
     text_color: str = "#FFEAEAEA"
+    transcript_text_color: str = ""   # "" = theme Auto; hex #FFRRGGBB overrides transcript log body text
+    translation_text_color: str = ""  # "" = theme Auto (#FFFFD580 on overlay/OBS); hex #FFRRGGBB overrides translations
     text_opacity: int = 100           # 30..100 percent
     outline_color: str = "#FF000000"
     outline_width: float = 2.0
@@ -320,8 +322,30 @@ def apply_look_preset(cfg: OverlayConfig, preset_name: str) -> bool:
     return True
 
 
+_CALIBRATED_PRESET_BASE: dict[str, object] = {
+    # Reset calibrated Pass 2, Speaker, and Pass 3A/3B/3C knobs cleanly on every preset switch
+    "refiner_timeout_s": 6.0,
+    "refiner_min_word_retention": 0.40,
+    "speaker_threshold": 0.52,
+    "speaker_asnorm_enabled": True,
+    "speaker_ambiguity_margin": 0.035,
+    "speaker_enroll_min_quality": 0.52,
+    "speaker_collar_ms": 120,
+    "speaker_min_turn_s": 0.45,
+    "speaker_strict_cuda": True,
+    "pass3_refiner_enabled": False,
+    "pass3_window_s": 45,
+    "pass3_min_token_retention": 0.78,
+    "pass3_speaker_recluster_enabled": False,
+    "pass3_speaker_ensemble_enabled": False,
+    "pass3_acoustic_redecode_enabled": False,
+    "pass3_beam_size": 3,
+}
+
+
 MODEL_PRESETS: dict[str, dict] = {
     "Best · Cohere 2B (Multi)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Best · Cohere 2B (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
@@ -337,6 +361,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": True,
     },
     "Fast · Cohere Nano (Multi)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Fast · Cohere Nano (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
@@ -352,6 +377,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": True,
     },
     "Verbatim · TDT v3 FP32 (Multi)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Verbatim · TDT v3 FP32 (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
@@ -367,6 +393,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": True,
     },
     "Balanced · TDT v3 INT8 (Multi)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Balanced · TDT v3 INT8 (Multi)",
         "provider": "cuda",
         "step_chunks": 2,               # 160 ms Fast GPU step
@@ -382,6 +409,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": True,
     },
     "Alt · Canary 1B v2 (Multi)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Alt · Canary 1B v2 (Multi)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
@@ -397,6 +425,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": True,
     },
     "Instant · Live Only (EN)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Instant · Live Only (EN)",
         "provider": "cuda",
         "step_chunks": 1,               # 80 ms Ultra-Fast GPU step
@@ -412,6 +441,7 @@ MODEL_PRESETS: dict[str, dict] = {
         "overlay_polish_enabled": False,
     },
     "Eco · Low VRAM (EN)": {
+        **_CALIBRATED_PRESET_BASE,
         "model_preset": "Eco · Low VRAM (EN)",
         "provider": "cuda",
         "step_chunks": 3,               # 240 ms Balanced GPU step
@@ -581,6 +611,7 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
             if bkey in filtered and not isinstance(filtered[bkey], bool):
                 filtered[bkey] = bdef
         for ckey, cdef in (
+            ("text_color", "#FFEAEAEA"),
             ("overlay_highlight_entity_color", "#FF7DD3FC"),
             ("overlay_highlight_keyword_color", "#FFFFB84D"),
         ):
@@ -592,6 +623,17 @@ def load_config(path: Path = CONFIG_PATH) -> OverlayConfig:
                     filtered[ckey] = cval.upper()
                 else:
                     filtered[ckey] = cdef
+        for opt_ckey in ("transcript_text_color", "translation_text_color"):
+            if opt_ckey in filtered:
+                cval = str(filtered[opt_ckey]).strip() if isinstance(filtered[opt_ckey], str) else ""
+                if cval == "":
+                    filtered[opt_ckey] = ""
+                elif len(cval) == 7 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
+                    filtered[opt_ckey] = f"#FF{cval[1:].upper()}"
+                elif len(cval) == 9 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
+                    filtered[opt_ckey] = cval.upper()
+                else:
+                    filtered[opt_ckey] = ""
         if "source_language" in filtered:
             sl = str(filtered["source_language"]).strip() if isinstance(filtered["source_language"], str) else ""
             filtered["source_language"] = sl.lower() if sl.lower() in VALID_SOURCE_LANGUAGES else "en"

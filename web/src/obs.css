@@ -99,7 +99,7 @@ body {
 
 .obs-glyphs-translation {
   font-size: 0.86em;
-  color: rgba(255, 213, 128, 1);
+  color: var(--obs-tr-color, rgba(255, 213, 128, 1));
 }
 
 @keyframes obs-rollup-slide {

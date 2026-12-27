@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -29,7 +30,7 @@ import type {
   TranslationView,
   UiTheme,
 } from "../types";
-import { IconCopy, IconSearch } from "./Icons";
+import { IconSearch } from "./Icons";
 
 export interface VirtualLogViewCache {
   items: TranscriptItem[];
@@ -674,6 +675,12 @@ const SplitTranslationPane = React.memo(function SplitTranslationPane({
   );
 });
 
+function defaultTranscriptFilename(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `transcript-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.txt`;
+}
+
 export const VirtualLog = React.memo(function VirtualLog({
   client,
   theme,
@@ -735,6 +742,10 @@ export const VirtualLog = React.memo(function VirtualLog({
     initCache ? initCache.followBottom : !query.trim()
   );
   const [saveName, setSaveName] = useState(boundFilename || "");
+  const saveDialogTitleId = useId();
+  const saveDialogRef = useRef<HTMLDialogElement | null>(null);
+  const saveInputRef = useRef<HTMLInputElement | null>(null);
+  const saveOutsidePressRef = useRef(false);
   const [scrollTop, setScrollTop] = useState(() => (initCache ? initCache.scrollTop : 0));
   const [viewportHeight, setViewportHeight] = useState(430);
   const [viewportWidth, setViewportWidth] = useState(() =>
@@ -1545,19 +1556,70 @@ export const VirtualLog = React.memo(function VirtualLog({
     [targetLang, targetLangCode, targetLangLabel, translateEnabled, translationView]
   );
 
-  const copyRecent = async () => {
-    const slice20 = items.slice(-20);
-    const tail = formatActiveViewText(slice20);
-    if (!tail) {
-      onNotify("No transcript lines available to copy.");
+  const openSaveDialog = useCallback(() => {
+    const initial = (boundFilename || "").trim() || defaultTranscriptFilename();
+    setSaveName(initial);
+    const dlg = saveDialogRef.current;
+    if (!dlg) {
+      onSaveTranscript(initial);
       return;
     }
-    try {
-      await navigator.clipboard.writeText(tail);
-      onNotify(`Copied ${slice20.length} recent lines (${translateEnabled ? translationView.replace("_", " ") : "transcript"}).`);
-    } catch {
-      onNotify("Clipboard permission blocked by browser.");
+    if (!dlg.open) {
+      dlg.showModal();
     }
+    window.requestAnimationFrame(() => {
+      const inp = saveInputRef.current;
+      if (!inp) return;
+      inp.focus();
+      const dotIdx = inp.value.toLowerCase().endsWith(".txt") ? inp.value.length - 4 : inp.value.length;
+      inp.setSelectionRange(0, Math.max(0, dotIdx));
+    });
+  }, [boundFilename, onSaveTranscript]);
+
+  const closeSaveDialog = useCallback(() => {
+    const dlg = saveDialogRef.current;
+    if (dlg && dlg.open) {
+      dlg.close();
+    }
+  }, []);
+
+  const handleSaveSubmit = useCallback(
+    (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      const chosen = saveName.trim() || boundFilename || defaultTranscriptFilename();
+      onSaveTranscript(chosen);
+      closeSaveDialog();
+    },
+    [boundFilename, closeSaveDialog, onSaveTranscript, saveName]
+  );
+
+  const downloadTranscriptCopy = useCallback(() => {
+    const payload = formatActiveViewText(items);
+    if (!payload) {
+      onNotify("No transcript lines available to download.");
+      return;
+    }
+    const raw = (saveName.trim() || boundFilename || defaultTranscriptFilename())
+      .replace(/[\x00-\x1f\\/:*?"<>|]+/g, "-")
+      .trim();
+    const cleaned = raw && !/^\.+$/.test(raw) && !/^\.+\.txt$/i.test(raw) ? raw : defaultTranscriptFilename();
+    const fname = cleaned.toLowerCase().endsWith(".txt") ? cleaned : `${cleaned}.txt`;
+    const blob = new Blob([`${payload}\n`], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    closeSaveDialog();
+    onNotify(`Downloaded ${fname}`);
+  }, [boundFilename, closeSaveDialog, formatActiveViewText, items, onNotify, saveName]);
+
+  const isPointerOutsideDialog = (e: React.PointerEvent<HTMLDialogElement>, dlg: HTMLDialogElement): boolean => {
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
 
   const exportActiveView = () => {
@@ -1566,7 +1628,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       onNotify("No transcript lines available to export.");
       return;
     }
-    const baseStem = (saveName || boundFilename || "transcript-session").replace(/\.txt$/i, "");
+    const baseStem = (boundFilename || saveName || "transcript-session").replace(/\.txt$/i, "");
     const suffix = !translateEnabled
       ? ""
       : translationView === "translation_only"
@@ -1830,7 +1892,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       </div>
 
       <div className={mobileToolsOpen ? "log-controls-wrap log-controls-open" : "log-controls-wrap"}>
-      <div className="log-toolbar">
+      <div className="log-toolbar" role="toolbar" aria-label="Transcript actions and search">
         <button
           className={loggingEnabled ? "btn btn-primary log-desktop-logging-btn" : "btn log-desktop-logging-btn"}
           type="button"
@@ -1839,47 +1901,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           {loggingEnabled ? "Stop logging" : "Start logging"}
         </button>
 
-        <div style={{ display: "flex", gap: 8, flex: "1 1 220px", minWidth: 0 }}>
-          <input
-            id="log-filename"
-            name="log-filename"
-            className="input"
-            type="text"
-            aria-label="Transcript filename"
-            value={saveName}
-            onChange={(e) => setSaveName(e.target.value)}
-            placeholder="transcript-session.txt"
-          />
-          <button
-            className="btn"
-            type="button"
-            onClick={() => onSaveTranscript(saveName)}
-          >
-            Save .txt
-          </button>
-        </div>
-
-        <button className="btn" type="button" onClick={copyRecent}>
-          <IconCopy />
-          Copy recent
-        </button>
-        {translateEnabled ? (
-          <button
-            className="btn"
-            type="button"
-            title="Download a .txt file matching the active view tab"
-            onClick={exportActiveView}
-          >
-            Export view
-          </button>
-        ) : null}
-        <button className="btn btn-danger" type="button" onClick={handleClearClick}>
-          {confirmClear ? "Confirm clear?" : "Clear"}
-        </button>
-      </div>
-
-      <div className="log-search-row">
-        <div className="search-input-wrap">
+        <div className="search-input-wrap log-toolbar-search">
           <IconSearch />
           <input
             ref={searchInputRef}
@@ -1906,11 +1928,10 @@ export const VirtualLog = React.memo(function VirtualLog({
         <select
           id="log-speaker-filter"
           name="log-speaker-filter"
-          className="select"
+          className="select log-speaker-select"
           aria-label="Filter by speaker"
           value={speakerFilterId}
           onChange={(e) => onSpeakerFilterIdChange(e.target.value)}
-          style={{ width: "auto", minWidth: 140, maxWidth: "100%" }}
         >
           <option value="">All speakers</option>
           {speakerFilterId &&
@@ -1955,7 +1976,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div className="log-search-nav" role="group" aria-label="Search match navigation">
           <button
             className="btn"
             type="button"
@@ -1975,6 +1996,29 @@ export const VirtualLog = React.memo(function VirtualLog({
             Next
           </button>
         </div>
+
+        <button
+          className="btn"
+          type="button"
+          onClick={openSaveDialog}
+        >
+          Save Transcript
+        </button>
+
+        {translateEnabled ? (
+          <button
+            className="btn"
+            type="button"
+            title="Download a .txt file matching the active view tab"
+            onClick={exportActiveView}
+          >
+            Export view
+          </button>
+        ) : null}
+
+        <button className="btn btn-danger" type="button" onClick={handleClearClick}>
+          {confirmClear ? "Confirm clear?" : "Clear"}
+        </button>
       </div>
       </div>
 
@@ -2001,7 +2045,7 @@ export const VirtualLog = React.memo(function VirtualLog({
           </div>
           {dualLogTranslations ? (
             <span className="log-view-hint">
-              Save .txt writes Original Master + .{targetLangCode.toLowerCase()}.txt
+              Save Transcript writes Original Master + .{targetLangCode.toLowerCase()}.txt
             </span>
           ) : null}
         </div>
@@ -2302,6 +2346,82 @@ export const VirtualLog = React.memo(function VirtualLog({
           {boundFilename ? ` | File: ${boundFilename}` : hasUnsaved ? " | Unsaved session" : ""}
         </span>
       </div>
+
+      <dialog
+        ref={saveDialogRef}
+        className="save-transcript-dialog"
+        aria-labelledby={saveDialogTitleId}
+        {...({ closedby: "any" } as Record<string, string>)}
+        onPointerDown={(e) => {
+          if ("closedBy" in HTMLDialogElement.prototype) return;
+          saveOutsidePressRef.current = isPointerOutsideDialog(e, e.currentTarget);
+        }}
+        onPointerUp={(e) => {
+          if ("closedBy" in HTMLDialogElement.prototype) return;
+          if (saveOutsidePressRef.current && isPointerOutsideDialog(e, e.currentTarget)) {
+            e.currentTarget.close();
+          }
+          saveOutsidePressRef.current = false;
+        }}
+      >
+        <form onSubmit={handleSaveSubmit} className="save-dialog-form">
+          <div className="save-dialog-head">
+            <h2 id={saveDialogTitleId} className="save-dialog-title">
+              Save Transcript
+            </h2>
+            <button
+              type="button"
+              className="btn save-dialog-close"
+              aria-label="Close save transcript dialog"
+              onClick={closeSaveDialog}
+            >
+              ×
+            </button>
+          </div>
+
+          <p className="save-dialog-sub">
+            {sessionTotal} {sessionTotal === 1 ? "line" : "lines"} in session.{" "}
+            {translateEnabled && dualLogTranslations
+              ? `Saves Original Master + .${targetLangCode.toLowerCase()}.txt to your PC transcripts folder.`
+              : "Saves directly to your PC transcripts folder and binds future updates."}
+          </p>
+
+          <label className="save-dialog-label" htmlFor="save-transcript-filename">
+            Filename
+          </label>
+          <input
+            ref={saveInputRef}
+            id="save-transcript-filename"
+            name="save-transcript-filename"
+            className="input"
+            type="text"
+            value={saveName}
+            onChange={(e) => setSaveName(e.target.value)}
+            placeholder="transcript-session.txt"
+            autoComplete="off"
+          />
+
+          <div className="save-dialog-footer">
+            <button
+              type="button"
+              className="btn"
+              onClick={downloadTranscriptCopy}
+              disabled={items.length === 0}
+              title="Download a local .txt copy in this browser"
+            >
+              Download .txt
+            </button>
+            <div className="save-dialog-actions">
+              <button type="button" className="btn" onClick={closeSaveDialog}>
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary">
+                Save to PC
+              </button>
+            </div>
+          </div>
+        </form>
+      </dialog>
     </section>
   );
 });

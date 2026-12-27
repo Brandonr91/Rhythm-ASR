@@ -5,6 +5,8 @@
   "italic": false,
   "uppercase": false,
   "text_color": "#FFEAEAEA",
+  "transcript_text_color": "",
+  "translation_text_color": "",
   "text_opacity": 100,
   "outline_color": "#FF000000",
   "outline_width": 2.0,

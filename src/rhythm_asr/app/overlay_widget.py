@@ -476,6 +476,7 @@ class CaptionOverlay(QWidget):
             bool(c.italic),
             bool(c.uppercase),
             c.text_color,
+            c.translation_text_color,
             c.outline_color,
             round(float(c.outline_width), 2),
             c.shadow_color,
@@ -622,7 +623,8 @@ class CaptionOverlay(QWidget):
         if outline_pen is not None:
             p.strokePath(combined_path, outline_pen)
 
-        fill_color = QColor("#FFFFD580") if is_translation else QColor(self.cfg.text_color)
+        tr_hex = self.cfg.translation_text_color or "#FFFFD580"
+        fill_color = QColor(tr_hex) if is_translation else QColor(self.cfg.text_color)
         if span_paths is not None:
             if prefix_path is not None:
                 p.fillPath(prefix_path, QColor(sp_hex) if has_colored_prefix else fill_color)

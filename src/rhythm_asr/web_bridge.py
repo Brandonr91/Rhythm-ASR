@@ -423,12 +423,23 @@ def sanitize_config_patch(updates: object) -> tuple[dict[str, Any], list[str]]:
                 errors.append(f"{k} must be an integer")
                 continue
             clean[k] = max(lo, min(hi, v))
-        elif k in ("overlay_highlight_entity_color", "overlay_highlight_keyword_color"):
+        elif k in (
+            "text_color",
+            "outline_color",
+            "shadow_color",
+            "background_color",
+            "overlay_highlight_entity_color",
+            "overlay_highlight_keyword_color",
+            "transcript_text_color",
+            "translation_text_color",
+        ):
             if not isinstance(v, str):
                 errors.append(f"{k} must be a hex color string")
                 continue
             cval = v.strip()
-            if len(cval) == 7 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
+            if cval == "" and k in ("transcript_text_color", "translation_text_color"):
+                clean[k] = ""
+            elif len(cval) == 7 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
                 clean[k] = f"#FF{cval[1:].upper()}"
             elif len(cval) == 9 and cval.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in cval[1:]):
                 clean[k] = cval.upper()

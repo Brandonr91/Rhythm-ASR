@@ -387,12 +387,42 @@ class SettingsWindow(QWidget):
         cr.setContentsMargins(0, 0, 0, 0)
         cr.setSpacing(6)
         self.btn_text_color = IOSColorChip("")
+        self.btn_text_color.setToolTip("Main caption window text color")
         self.btn_text_color.clicked.connect(lambda: self._pick_color("text_color"))
         self.btn_outline_color = IOSColorChip("")
+        self.btn_outline_color.setToolTip("Main caption outline color")
         self.btn_outline_color.clicked.connect(lambda: self._pick_color("outline_color"))
         cr.addWidget(self.btn_text_color)
         cr.addWidget(self.btn_outline_color)
-        col_card.add_row("Colors", color_wrap)
+        col_card.add_row("Caption Text & Outline", color_wrap)
+
+        tx_color_wrap = QWidget()
+        tx_cr = QHBoxLayout(tx_color_wrap)
+        tx_cr.setContentsMargins(0, 0, 0, 0)
+        tx_cr.setSpacing(6)
+        self.btn_transcript_text_color = IOSColorChip("")
+        self.btn_transcript_text_color.setToolTip("Transcript log body text color")
+        self.btn_transcript_text_color.clicked.connect(lambda: self._pick_color("transcript_text_color"))
+        self.btn_transcript_text_reset = QPushButton("Auto")
+        self.btn_transcript_text_reset.setObjectName("iosGhostBtn")
+        self.btn_transcript_text_reset.clicked.connect(lambda: self._reset_color("transcript_text_color"))
+        tx_cr.addWidget(self.btn_transcript_text_color)
+        tx_cr.addWidget(self.btn_transcript_text_reset)
+        col_card.add_row("Transcript Box Text", tx_color_wrap)
+
+        tr_color_wrap = QWidget()
+        tr_cr = QHBoxLayout(tr_color_wrap)
+        tr_cr.setContentsMargins(0, 0, 0, 0)
+        tr_cr.setSpacing(6)
+        self.btn_translation_text_color = IOSColorChip("")
+        self.btn_translation_text_color.setToolTip("Translation text color (overlay, /obs, and transcript)")
+        self.btn_translation_text_color.clicked.connect(lambda: self._pick_color("translation_text_color"))
+        self.btn_translation_text_reset = QPushButton("Auto")
+        self.btn_translation_text_reset.setObjectName("iosGhostBtn")
+        self.btn_translation_text_reset.clicked.connect(lambda: self._reset_color("translation_text_color"))
+        tr_cr.addWidget(self.btn_translation_text_color)
+        tr_cr.addWidget(self.btn_translation_text_reset)
+        col_card.add_row("Translation Text", tr_color_wrap)
 
         self.text_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.text_opacity_slider.setRange(30, 100)
@@ -1757,11 +1787,13 @@ class SettingsWindow(QWidget):
         is_light = self.ctrl.cfg.ui_theme == "Light"
         sp_key = extract_log_speaker(line)
         sp_hex = pal["primary"] if is_light else (QColor(speaker_color(sp_key)).name() if sp_key else pal["text"])
+        custom_tx = self.ctrl.cfg.transcript_text_color
+        tx_hex = QColor(custom_tx).name() if custom_tx and QColor(custom_tx).isValid() else pal["text"]
         return render_log_line_spans_html(
             line,
             muted_color=pal["text_muted"],
             speaker_color_hex=sp_hex,
-            text_color=pal["text"],
+            text_color=tx_hex,
         )
 
     def _scroll_to_log_row(self, row_idx: int) -> None:
@@ -1853,7 +1885,7 @@ class SettingsWindow(QWidget):
 
     def _apply_log_lines_to_document(self, new_lines: list[str]) -> bool:
         """Update transcript_view incrementally when only tail lines changed; fall back to setHtml."""
-        cur_theme = self.ctrl.cfg.ui_theme
+        cur_theme = f"{self.ctrl.cfg.ui_theme}|{self.ctrl.cfg.transcript_text_color}"
         if not new_lines:
             changed = bool(self._rendered_lines) or self.transcript_view.document().characterCount() > 1
             if changed:
@@ -2253,8 +2285,18 @@ class SettingsWindow(QWidget):
         self.font_stepper.setValue(int(cfg.font_size))
         self.spacing_stepper.setValue(float(cfg.line_spacing))
         self.align_seg.set_current_data(cfg.align)
+        pal = get_palette(cfg.ui_theme)
         self.btn_text_color.set_color(cfg.text_color)
         self.btn_outline_color.set_color(cfg.outline_color)
+        self.btn_transcript_text_color.set_color(cfg.transcript_text_color or pal["text"])
+        self.btn_translation_text_color.set_color(cfg.translation_text_color or "#FFFFD580")
+        expected_render_key = f"{cfg.ui_theme}|{cfg.transcript_text_color}"
+        if self._rendered_theme and self._rendered_theme != expected_render_key:
+            self._rendered_theme = ""
+            if self.isVisible() and self.stack.currentIndex() == 2:
+                self.sync_transcript_view()
+            else:
+                self._transcript_dirty = True
         self.btn_bg_color.set_color(cfg.background_color)
         self.text_opacity_slider.setValue(int(cfg.text_opacity))
         self.text_opacity_lbl.setText(f"{int(cfg.text_opacity)}%")
@@ -2512,12 +2554,21 @@ class SettingsWindow(QWidget):
 
     # ------------------------------------------------------------------ Slots
     def _pick_color(self, field_name: str) -> None:
-        cur = QColor(getattr(self.ctrl.cfg, field_name))
+        raw_cur = getattr(self.ctrl.cfg, field_name)
+        if not raw_cur:
+            pal = get_palette(self.ctrl.cfg.ui_theme)
+            raw_cur = "#FFFFD580" if field_name == "translation_text_color" else pal["text"]
+        cur = QColor(raw_cur)
         picked = QColorDialog.getColor(cur, self, f"Select {field_name}")
         if picked.isValid():
             setattr(self.ctrl.cfg, field_name, picked.name(QColor.NameFormat.HexArgb).upper())
             self.ctrl.apply_overlay_settings()
             self.refresh()
+
+    def _reset_color(self, field_name: str) -> None:
+        setattr(self.ctrl.cfg, field_name, "")
+        self.ctrl.apply_overlay_settings()
+        self.refresh()
 
     def _browse_transcript_dir(self) -> None:
         start_dir = str(self.ctrl.transcript.target_dir(self.ctrl.cfg))

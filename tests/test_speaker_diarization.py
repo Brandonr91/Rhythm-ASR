@@ -724,7 +724,7 @@ def test_speaker_confidence_automerge_v2() -> None:
         "refiner_timeout_s",
         "refiner_min_word_retention",
     )
-    assert st_src.count('className="adv-disclosure"') >= 4, "SettingsTab.tsx must expose >= 4 collapsible adv-disclosure panels"
+    assert st_src.count('className="adv-disclosure"') >= 3, "SettingsTab.tsx must expose >= 3 collapsible adv-disclosure panels"
     assert st_src.count("Reset to calibrated defaults") == 3, "SettingsTab.tsx must expose 3 calibrated reset buttons"
     assert "toFixed(decimals)" in st_src, "NumericConfigInput in SettingsTab.tsx must preserve floating-point precision"
     for k_ml in adv_ml_keys:

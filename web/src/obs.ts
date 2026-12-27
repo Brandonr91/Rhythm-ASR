@@ -38,6 +38,7 @@ interface EffectiveStyle {
   uppercase: boolean;
   lineHeight: number;
   textColorCss: string;
+  translationColorCss: string;
   textOpacity: number;
   outlineWidthPx: number;
   outlineColorCss: string;
@@ -350,6 +351,7 @@ function computeEffectiveStyle(
     uppercase: ov.uppercase !== undefined ? ov.uppercase : Boolean(cfg.uppercase),
     lineHeight,
     textColorCss: qtColorToCssRgba(cfg.text_color, [234, 234, 234]),
+    translationColorCss: qtColorToCssRgba(cfg.translation_text_color, [255, 213, 128]),
     textOpacity,
     outlineWidthPx: Number((outlineW * 2).toFixed(2)),
     outlineColorCss: qtColorToCssRgba(cfg.outline_color, [0, 0, 0]),
@@ -476,6 +478,7 @@ function bootObsOverlay(): void {
     box.style.textTransform = style.uppercase ? "uppercase" : "none";
     box.style.lineHeight = String(style.lineHeight);
     box.style.color = style.textColorCss;
+    box.style.setProperty("--obs-tr-color", style.translationColorCss);
     box.style.setProperty("--obs-stroke-w", `${style.outlineWidthPx}px`);
     box.style.setProperty("--obs-stroke-color", style.outlineColorCss);
 
