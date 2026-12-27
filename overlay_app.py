@@ -2914,10 +2914,34 @@ class OverlayApp(QObject):
                 self.web_bridge.publish("recap_chunk", {"job_id": ws_job_id, "token": tok})
 
             try:
+                cfg_recap = self.bridge_adapter.get_config()
+                vram_recap = self.bridge_adapter.get_vram_mb()
+                live_llm_active = bool(
+                    getattr(cfg_recap, "pass3_refiner_enabled", False)
+                    or getattr(cfg_recap, "dual_subtitles_enabled", False)
+                )
+                heavy_canary_recap = (
+                    cfg_recap.provider == "cuda"
+                    and cfg_recap.refiner_enabled
+                    and cfg_recap.refiner_model == "canary-1b"
+                )
+                if live_llm_active and not heavy_canary_recap and not (0 < vram_recap < 11500):
+                    win_s_recap = max(30, min(60, int(getattr(cfg_recap, "pass3_window_s", 45) or 45)))
+                    recap_ka: int | str = (
+                        f"{max(120, win_s_recap * 2 + 30)}s"
+                        if getattr(cfg_recap, "pass3_refiner_enabled", False)
+                        else "45s"
+                    )
+                    recap_pref_ctx = 8192 if getattr(cfg_recap, "pass3_refiner_enabled", False) else 0
+                else:
+                    recap_ka = 0
+                    recap_pref_ctx = 0
                 md = run_catch_me_up(
                     lines,
                     opts,
                     window_min=w_min,
+                    keep_alive=recap_ka,
+                    preferred_num_ctx=recap_pref_ctx,
                     cancel_evt=cancel_evt,
                     on_status=_on_status,
                     on_token=_on_token,
@@ -3467,13 +3491,20 @@ class OverlayApp(QObject):
         cfg_snap = self.bridge_adapter.get_config()
         vram_mb = self.bridge_adapter.get_vram_mb()
         # Adaptive VRAM coexistence: release Ollama VRAM immediately if Canary-1B (~12.8 GB) is
-        # active on CUDA or total GPU VRAM < 11.5 GB; use short 45s lease otherwise.
+        # active on CUDA or total GPU VRAM < 11.5 GB. When Pass 3C is active, keep the lease
+        # longer than 2 * pass3_window_s + settle so Ollama does not evict between blocks.
         heavy_canary = (
             cfg_snap.provider == "cuda"
             and cfg_snap.refiner_enabled
             and cfg_snap.refiner_model == "canary-1b"
         )
-        keep_alive: int | str = 0 if (heavy_canary or (0 < vram_mb < 11500)) else "45s"
+        if heavy_canary or (0 < vram_mb < 11500):
+            keep_alive: int | str = 0
+        elif bool(getattr(cfg_snap, "pass3_refiner_enabled", False)):
+            win_s = max(30, min(60, int(getattr(cfg_snap, "pass3_window_s", 45) or 45)))
+            keep_alive = f"{max(120, win_s * 2 + 30)}s"
+        else:
+            keep_alive = "45s"
         vocab_terms: tuple[str, ...] = ()
         if cfg_snap.dual_vocab_hints_enabled:
             rules = self.buffer._get_vocab(cfg_snap)
@@ -3493,7 +3524,11 @@ class OverlayApp(QObject):
         cfg_snap, keep_alive, vocab_terms = self._llm_translation_runtime_opts(text)
         # Always pass source_lang="auto" so any incoming spoken language (even a 3rd language
         # or non-English speech while source_language defaults to "en") translates to tgt_lang.
+        # Unify num_ctx=8192 with Pass 3C (and Catch Me Up) when Pass 3C is active to
+        # eliminate Ollama runner reload thrashing (3.6-10.0 s per ctx-switch vs ~2 ms warm)
+        # while preserving full 5-min multilingual/Hebrew context (only +68 MiB vs 4096 on qwen35).
         _ = src_lang
+        unified_ctx = 8192 if bool(getattr(cfg_snap, "pass3_refiner_enabled", False)) else 2048
         return translate_utterance_llm(
             text,
             source_lang="auto",
@@ -3504,7 +3539,7 @@ class OverlayApp(QObject):
             api_key_env=cfg_snap.summary_api_key_env,
             keep_alive=keep_alive,
             timeout=12.0,
-            num_ctx=1024,
+            num_ctx=unified_ctx,
             context_lines=context_lines,
             vocab_terms=vocab_terms,
             cancel_evt=cancel_evt,
@@ -3531,6 +3566,7 @@ class OverlayApp(QObject):
             base_url=cfg_snap.summary_base_url,
             api_key_env=cfg_snap.summary_api_key_env,
             keep_alive=keep_alive,
+            num_ctx=8192,
             cancel_evt=cancel_evt,
         )
 

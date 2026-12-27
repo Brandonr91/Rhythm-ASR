@@ -192,15 +192,52 @@ def load_or_create_bridge_token(path: Path = DEFAULT_TOKEN_PATH) -> str:
     return token
 
 
-def suggest_ollama_model(vram_mb: int) -> dict[str, Any]:
-    """Return VRAM-matched local Ollama suggestion per docs/spine/CONTRACTS.md Section 4."""
+def suggest_ollama_model(
+    vram_mb: int,
+    *,
+    concurrent_asr_live: bool = False,
+    free_vram_mb: int | None = None,
+) -> dict[str, Any]:
+    """Return VRAM-matched local Ollama suggestion per docs/spine/CONTRACTS.md Section 4.
+
+    Distinguishes post-session / ASR-unloaded capacity (`recommended_model` by default) from
+    simultaneous live ASR + local LLM coexistence (`live_recommended_model`), because a 9B
+    local model (~6.55 GiB) alongside desktop + live ASR (~8.8-9.3 GiB) spills WDDM VRAM on
+    12-16 GB GPUs.
+    """
     v = max(0, int(vram_mb))
+    free_mb = max(0, int(free_vram_mb)) if free_vram_mb is not None else None
+    if v >= 20000 or (free_mb is not None and free_mb >= 7500 and v >= 11500):
+        live_model = "qwen3.5:9b"
+        live_smaller = False
+        live_note = "Sufficient VRAM headroom for simultaneous live ASR + qwen3.5:9b."
+    elif v >= 11500:
+        live_model = "qwen3.5:4b"
+        live_smaller = True
+        live_note = (
+            "For simultaneous live ASR + local LLM (Live Translate / Pass 3C) on 12-16 GB GPUs, "
+            "use qwen3.5:4b or a remote OpenAI-compatible API to avoid WDDM VRAM spill; "
+            "qwen3.5:9b works best post-session or with Unload ASR GPU."
+        )
+    elif v >= 7500:
+        live_model = "qwen3.5:4b"
+        live_smaller = True
+        live_note = "Use qwen3.5:4b with Unload ASR GPU or configure a remote OpenAI-compatible API."
+    else:
+        live_model = ""
+        live_smaller = True
+        live_note = "Use $0 Speaker Talk Stats or configure a remote OpenAI-compatible env-var API key."
+
     if v >= 11500:
+        rec_model = live_model if concurrent_asr_live else "qwen3.5:9b"
         return {
-            "recommended_model": "qwen3.5:9b",
+            "recommended_model": rec_model,
             "tier": "high_vram",
-            "recommend_unload_asr": False,
-            "note": "Plenty of VRAM to run qwen3.5:9b with keep_alive=0 release.",
+            "recommend_unload_asr": bool(concurrent_asr_live and live_smaller),
+            "note": live_note if concurrent_asr_live else "Plenty of VRAM for post-session qwen3.5:9b with keep_alive=0 release.",
+            "live_recommended_model": live_model,
+            "live_recommend_remote_or_smaller": live_smaller,
+            "live_note": live_note,
         }
     if v >= 7500:
         return {
@@ -208,12 +245,18 @@ def suggest_ollama_model(vram_mb: int) -> dict[str, Any]:
             "tier": "mid_vram",
             "recommend_unload_asr": True,
             "note": "Use qwen3.5:4b or enable Unload ASR GPU during analysis.",
+            "live_recommended_model": live_model,
+            "live_recommend_remote_or_smaller": live_smaller,
+            "live_note": live_note,
         }
     return {
         "recommended_model": "",
         "tier": "low_vram_or_cpu",
         "recommend_unload_asr": True,
         "note": "Use $0 Speaker Talk Stats or configure an OpenAI-compatible env-var API key.",
+        "live_recommended_model": "",
+        "live_recommend_remote_or_smaller": True,
+        "live_note": live_note,
     }
 
 
@@ -833,19 +876,25 @@ class LocalWebBridge:
         return self._ws_dropped_frames
 
     def _fanout_frame(self, event_type: str, frame: bytes) -> None:
+        _ = event_type
         for client in list(self._clients.values()):
             q = client.queue
             if q.full():
-                # Drop oldest queued frame for live streaming events so slow tabs never bloat RAM
-                if event_type in ("caption", "transcript_line", "status"):
-                    try:
-                        q.get_nowait()
+                # Evict oldest queued frame so slow/backgrounded tabs never bloat RAM or
+                # drop newer critical control events (config_updated, speaker_update, etc.).
+                try:
+                    evicted = q.get_nowait()
+                    if evicted is None:
+                        # Preserve shutdown sentinel; client is closing.
+                        try:
+                            q.put_nowait(None)
+                        except asyncio.QueueFull:
+                            pass
                         self._ws_dropped_frames += 1
-                    except asyncio.QueueEmpty:
-                        pass
-                else:
+                        continue
                     self._ws_dropped_frames += 1
-                    continue
+                except asyncio.QueueEmpty:
+                    pass
             try:
                 q.put_nowait(frame)
             except asyncio.QueueFull:
@@ -2007,10 +2056,40 @@ class LocalWebBridge:
                         "message": f"Recapping last {window_min} min ({turn_count} turns)...",
                     },
                 )
+                cfg_recap = self.adapter.get_config()
+                vram_recap = self.adapter.get_vram_mb()
+                live_llm_active = bool(
+                    getattr(cfg_recap, "pass3_refiner_enabled", False)
+                    or getattr(cfg_recap, "dual_subtitles_enabled", False)
+                )
+                heavy_canary_recap = (
+                    cfg_recap.provider == "cuda"
+                    and cfg_recap.refiner_enabled
+                    and cfg_recap.refiner_model == "canary-1b"
+                )
+                same_live_model = (
+                    (opts.provider or "").strip().lower()
+                    == (getattr(cfg_recap, "summary_provider", "ollama") or "ollama").strip().lower()
+                    and (opts.model or "").strip()
+                    == (getattr(cfg_recap, "summary_model", "") or "").strip()
+                )
+                if live_llm_active and same_live_model and not heavy_canary_recap and not (0 < vram_recap < 11500):
+                    win_s_recap = max(30, min(60, int(getattr(cfg_recap, "pass3_window_s", 45) or 45)))
+                    recap_ka: int | str = (
+                        f"{max(120, win_s_recap * 2 + 30)}s"
+                        if getattr(cfg_recap, "pass3_refiner_enabled", False)
+                        else "45s"
+                    )
+                    recap_pref_ctx = 8192 if getattr(cfg_recap, "pass3_refiner_enabled", False) else 0
+                else:
+                    recap_ka = 0
+                    recap_pref_ctx = 0
                 md = run_catch_me_up(
                     lines,
                     opts,
                     window_min=window_min,
+                    keep_alive=recap_ka,
+                    preferred_num_ctx=recap_pref_ctx,
                     cancel_evt=cancel_evt,
                     on_status=lambda msg: self.publish(
                         "recap_status",

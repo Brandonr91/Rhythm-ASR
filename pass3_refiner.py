@@ -141,6 +141,11 @@ class Pass3JobResult:
 def _normalize_record_tuples(
     records: Sequence[TranscriptEntry | tuple[int, str, str, str, bool, bool, float, float]],
 ) -> list[tuple[int, str, str, str, bool, bool, float, float]]:
+    if not records:
+        return []
+    # Fast-path when snapshot_pass3_records() already produced normalized 8-tuples
+    if isinstance(records, list) and not isinstance(records[0], TranscriptEntry):
+        return records  # type: ignore[return-value]
     out: list[tuple[int, str, str, str, bool, bool, float, float]] = []
     for pos, item in enumerate(records):
         if isinstance(item, TranscriptEntry):
@@ -449,7 +454,7 @@ def copyedit_pass3_block_llm(
     model: str = "qwen3.5:9b",
     base_url: str = "",
     api_key_env: str = "",
-    keep_alive: int | str = "45s",
+    keep_alive: int | str = "120s",
     timeout: float = PASS3_LLM_TIMEOUT_S,
     num_ctx: int = 8192,
     cancel_evt: threading.Event | None = None,
@@ -693,7 +698,11 @@ class Pass3Refiner:
         else:
             pass2_active = bool(getattr(cfg, "refiner_enabled", True))
 
-        rows = self.transcript.snapshot_pass3_records()
+        lookback_s = max(float(PASS3_MAX_EDIT_AGE_S), float(win_s) + float(self._settle_delay_s)) + float(
+            self._context_horizon_s
+        ) + 20.0
+        min_created_t = max(0.0, t_now - lookback_s) if t_now > lookback_s else 0.0
+        rows = self.transcript.snapshot_pass3_records(min_created_t=min_created_t)
         cand_block, tiny_skips = select_pass3_candidate_block(
             rows,
             now=t_now,
@@ -742,7 +751,8 @@ class Pass3Refiner:
                     model=model_name,
                     base_url=str(getattr(cfg, "summary_base_url", "") or ""),
                     api_key_env=str(getattr(cfg, "summary_api_key_env", "") or ""),
-                    keep_alive="45s",
+                    keep_alive=f"{max(120, int(win_s) * 2 + 30)}s",
+                    num_ctx=8192,
                     timeout=PASS3_LLM_TIMEOUT_S,
                     cancel_evt=cancel_evt,
                 )

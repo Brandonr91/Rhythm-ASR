@@ -216,6 +216,17 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
     ref_ok = [r for r in ref_jobs if not r.get("dropped")]
     ref_infers = [v for r in ref_ok if (v := _safe_float(r.get("infer_ms"))) is not None]
     ref_rtfs = [v for r in ref_ok if (v := _safe_float(r.get("rtf"))) is not None]
+    ref_w_infer_ms = 0.0
+    ref_w_audio_s = 0.0
+    for r in ref_ok:
+        ims = _safe_float(r.get("infer_ms"))
+        ts_val = _safe_float(r.get("trimmed_s"))
+        if ts_val is None or ts_val <= 0.0:
+            ts_val = _safe_float(r.get("audio_s"))
+        if ims is not None and ts_val is not None and ts_val > 0.0:
+            ref_w_infer_ms += ims
+            ref_w_audio_s += ts_val
+    ref_weighted_rtf = round((ref_w_infer_ms / 1000.0) / ref_w_audio_s, 4) if ref_w_audio_s > 0.0 else 0.0
     ref_changed = sum(1 for r in ref_ok if r.get("changed"))
     word_diffs: Counter[tuple[str, str]] = Counter()
     for r in ref_ok:
@@ -302,6 +313,7 @@ def analyze_jsonl(path: Path) -> dict[str, Any]:
             "infer_p50_ms": round(_pct(ref_infers, 0.5), 1),
             "infer_p95_ms": round(_pct(ref_infers, 0.95), 1),
             "avg_rtf": round(sum(ref_rtfs) / len(ref_rtfs), 4) if ref_rtfs else 0.0,
+            "weighted_rtf": ref_weighted_rtf,
             "top_word_fixes": word_diffs.most_common(12),
         },
         "pass3": {
@@ -409,7 +421,7 @@ def format_scorecard(report: dict[str, Any]) -> str:
     lines.append("\n2. PASS 2 REFINER & VOCAB DIFFS")
     lines.append(
         f"   Jobs: {r['completed']} completed, {r['dropped']} dropped, {r.get('errors', 0)} errors | Changed: {r['changed_pct']}% | "
-        f"Latency p50={r['infer_p50_ms']} ms, p95={r['infer_p95_ms']} ms | Avg RTF={r['avg_rtf']}"
+        f"Latency p50={r['infer_p50_ms']} ms, p95={r['infer_p95_ms']} ms | Avg RTF={r['avg_rtf']} (weighted={r.get('weighted_rtf', 0.0)})"
     )
     if r["top_word_fixes"]:
         lines.append("   Top Pass 1 -> Pass 2 corrections (custom_vocab candidates):")

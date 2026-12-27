@@ -480,24 +480,44 @@ class RollingAudioSlotRing:
         sr_f = float(self.sample_rate)
         pieces = []
         cursor_t = t0
-        with self._lock:
-            if not self._enabled or not self._slots:
-                return empty
-            for slot in self._slots:
-                if slot.filled <= 0 or slot.end_mono_t <= cursor_t or slot.start_mono_t >= t1:
-                    continue
-                ov0 = cursor_t if cursor_t > slot.start_mono_t else slot.start_mono_t
-                ov1 = t1 if t1 < slot.end_mono_t else slot.end_mono_t
+        # Copy in bounded chunks (~10 s = 320 KB) releasing _lock between chunks so the
+        # 10 ms WASAPI writer thread never stalls across a full 5-slot (9.44 MB) copy.
+        max_chunk_samples = max(16_000, min(160_000, self._slot_samples))
+        max_iters = max(16, self._max_slots * ((self._slot_samples // max_chunk_samples) + 3))
+        iters = 0
+        while cursor_t < t1 and iters < max_iters:
+            iters += 1
+            copied = False
+            with self._lock:
+                if not self._enabled or not self._slots:
+                    break
+                target_slot = None
+                for slot in self._slots:
+                    if slot.filled <= 0 or slot.end_mono_t <= cursor_t or slot.start_mono_t >= t1:
+                        continue
+                    target_slot = slot
+                    break
+                if target_slot is None:
+                    break
+                ov0 = cursor_t if cursor_t > target_slot.start_mono_t else target_slot.start_mono_t
+                ov1 = t1 if t1 < target_slot.end_mono_t else target_slot.end_mono_t
                 if ov1 <= ov0:
-                    continue
-                i0 = max(0, min(slot.filled, int(round((ov0 - slot.start_mono_t) * sr_f))))
-                i1 = max(i0, min(slot.filled, int(round((ov1 - slot.start_mono_t) * sr_f))))
+                    break
+                i0 = max(0, min(target_slot.filled, int(round((ov0 - target_slot.start_mono_t) * sr_f))))
+                i1_full = max(i0, min(target_slot.filled, int(round((ov1 - target_slot.start_mono_t) * sr_f))))
+                i1 = min(i1_full, i0 + max_chunk_samples)
                 if i1 > i0:
-                    if np is not None and isinstance(slot.pcm, np.ndarray):
-                        pieces.append(slot.pcm[i0:i1].copy())
+                    if np is not None and isinstance(target_slot.pcm, np.ndarray):
+                        pieces.append(target_slot.pcm[i0:i1].copy())
                     else:
-                        pieces.append(slot.pcm[i0:i1])
+                        pieces.append(target_slot.pcm[i0:i1])
+                    cursor_t = target_slot.start_mono_t + (i1 / sr_f)
+                    copied = True
+                else:
+                    # Sub-sample remainder at slot boundary; ov1 > cursor_t is guaranteed above
                     cursor_t = ov1
+            if copied and cursor_t < t1:
+                time.sleep(0)
 
         if not pieces:
             return empty

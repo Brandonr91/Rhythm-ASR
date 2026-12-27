@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { type BridgeClient, copyTextToClipboard } from "../lib/bridge";
 import { compileKeywordWatch, matchLogLineKeywords } from "../lib/keywordWatch";
 import { SUBTITLE_LANG_OPTIONS } from "../lib/languages";
@@ -37,6 +45,11 @@ export interface VirtualLogViewCache {
   queryKey: string;
 }
 
+export interface PendingLineStore {
+  get: () => string;
+  subscribe: (listener: () => void) => () => void;
+}
+
 interface VirtualLogProps {
   client: BridgeClient;
   theme: UiTheme;
@@ -44,12 +57,14 @@ interface VirtualLogProps {
   transcriptRev: number;
   lastDelta?: TranscriptDelta | null;
   pendingLine?: string;
+  pendingLineStore?: PendingLineStore;
   translateEnabled?: boolean;
   dualLogTranslations?: boolean;
   targetLang?: string;
   translationView?: TranslationView;
   fontSizePx?: number;
   onTranslationViewChange?: (view: TranslationView) => void;
+  onWindowTailSync?: (tailItems: TranscriptItem[] | null) => void;
   loggingEnabled: boolean;
   keywordWatchEnabled: boolean;
   keywordWatchTerms: string;
@@ -84,8 +99,47 @@ function fnv1a32(str: string): string {
   return (h >>> 0).toString(36);
 }
 
+const _itemHashCache = new WeakMap<TranscriptItem, string>();
+const _itemParseCache = new WeakMap<TranscriptItem, ReturnType<typeof parseTranscriptLine>>();
+const _itemSplitCache = new WeakMap<
+  TranscriptItem,
+  { lang: string; res: ReturnType<typeof splitTranscriptTranslation> }
+>();
+
+function getCachedItemHash(item: TranscriptItem): string {
+  let cached = _itemHashCache.get(item);
+  if (cached === undefined) {
+    cached = fnv1a32(item.line);
+    _itemHashCache.set(item, cached);
+  }
+  return cached;
+}
+
+function getCachedParse(item: TranscriptItem): ReturnType<typeof parseTranscriptLine> {
+  let cached = _itemParseCache.get(item);
+  if (cached === undefined) {
+    cached = parseTranscriptLine(item.line);
+    _itemParseCache.set(item, cached);
+  }
+  return cached;
+}
+
+function getCachedSplit(
+  item: TranscriptItem,
+  targetLang: string
+): ReturnType<typeof splitTranscriptTranslation> {
+  const langKey = (targetLang || "en").toLowerCase();
+  const cached = _itemSplitCache.get(item);
+  if (cached !== undefined && cached.lang === langKey) {
+    return cached.res;
+  }
+  const res = splitTranscriptTranslation(item.line, targetLang);
+  _itemSplitCache.set(item, { lang: langKey, res });
+  return res;
+}
+
 function rowMeasureKey(item: TranscriptItem, kwSig: string, trModeSig: string): string {
-  return `${item.line.length}:${item.spans.length}:${kwSig}:${trModeSig}:${fnv1a32(item.line)}`;
+  return `${item.line.length}:${item.spans.length}:${kwSig}:${trModeSig}:${getCachedItemHash(item)}`;
 }
 
 function estimateRowHeight(lineLen: number, viewportWidth: number, fontSizePx = 14): number {
@@ -108,7 +162,7 @@ function estimateItemHeight(
   if (!activeTr) {
     return estimateRowHeight(item.line.length, viewportWidth, fontSizePx);
   }
-  const sp = splitTranscriptTranslation(item.line, targetLang);
+  const sp = getCachedSplit(item, targetLang);
   if (translationView === "per_turn" && sp.hasTranslation) {
     return (
       estimateRowHeight(sp.nativeLine.length, viewportWidth, fontSizePx) +
@@ -326,6 +380,300 @@ function renderHighlightedLine(
   return parts;
 }
 
+const _EMPTY_PENDING_SUBSCRIBE = () => () => {};
+const _EMPTY_PENDING_GET = () => "";
+
+interface LivePendingDockProps {
+  pendingLineStore?: PendingLineStore;
+  pendingLine?: string;
+  loggingEnabled: boolean;
+  hasQuery: boolean;
+  speakerFilter: string;
+  fontSizePx: number;
+  speakerColorMap: Map<string, string>;
+  isLightTheme: boolean;
+  onOpenSpeaker: (label: string) => void;
+}
+
+const LivePendingDock = React.memo(function LivePendingDock({
+  pendingLineStore,
+  pendingLine,
+  loggingEnabled,
+  hasQuery,
+  speakerFilter,
+  fontSizePx,
+  speakerColorMap,
+  isLightTheme,
+  onOpenSpeaker,
+}: LivePendingDockProps): React.ReactElement {
+  const liveDockRef = useRef<HTMLDivElement | null>(null);
+  const subscribed = useSyncExternalStore(
+    pendingLineStore ? pendingLineStore.subscribe : _EMPTY_PENDING_SUBSCRIBE,
+    pendingLineStore ? pendingLineStore.get : _EMPTY_PENDING_GET,
+    _EMPTY_PENDING_GET
+  );
+  const rawPending = pendingLineStore ? subscribed : pendingLine || "";
+
+  const visiblePendingLine = useMemo(() => {
+    if (!loggingEnabled || !rawPending || hasQuery) return "";
+    if (speakerFilter) {
+      const parsed = parseTranscriptLine(rawPending);
+      if (parsed.speaker.toLowerCase() !== speakerFilter.toLowerCase()) {
+        return "";
+      }
+    }
+    return rawPending;
+  }, [hasQuery, loggingEnabled, rawPending, speakerFilter]);
+
+  useEffect(() => {
+    const el = liveDockRef.current;
+    if (!el) return;
+    el.scrollTop = visiblePendingLine ? el.scrollHeight : 0;
+  }, [fontSizePx, visiblePendingLine]);
+
+  return (
+    <div
+      ref={liveDockRef}
+      className="log-live-dock"
+      data-empty={visiblePendingLine ? "false" : "true"}
+      aria-label="Live in-progress turn"
+      aria-live="polite"
+    >
+      {visiblePendingLine ? (
+        <>
+          {renderHighlightedLine(
+            visiblePendingLine,
+            [],
+            [],
+            false,
+            speakerColorMap,
+            isLightTheme,
+            onOpenSpeaker
+          )}
+          <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
+            LIVE
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+});
+
+interface SplitTranslatedRow {
+  index: number;
+  line: string;
+  speaker: string;
+  hasTranslation: boolean;
+}
+
+interface SplitTranslationPaneProps {
+  rows: SplitTranslatedRow[];
+  targetLangLabel: string;
+  fontSizePx: number;
+  speakerColorMap: Map<string, string>;
+  isLightTheme: boolean;
+  onOpenSpeaker: (label: string) => void;
+  onNotify: (msg: string) => void;
+}
+
+const TR_OVERSCAN = 8;
+
+const SplitTranslationPane = React.memo(function SplitTranslationPane({
+  rows,
+  targetLangLabel,
+  fontSizePx,
+  speakerColorMap,
+  isLightTheme,
+  onOpenSpeaker,
+  onNotify,
+}: SplitTranslationPaneProps): React.ReactElement {
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const [trScrollTop, setTrScrollTop] = useState(0);
+  const [trHeight, setTrHeight] = useState(180);
+  const [trWidth, setTrWidth] = useState(860);
+  const [trFollowBottom, setTrFollowBottom] = useState(true);
+  const trFollowRef = useRef(true);
+  trFollowRef.current = trFollowBottom;
+  const trSuppressFollowRef = useRef(false);
+  const trProgrammaticTopRef = useRef<number | null>(null);
+  const trSuppressRafRef = useRef<number | null>(null);
+
+  const applyTrProgrammaticScrollTop = useCallback((el: HTMLDivElement, nextTop: number): void => {
+    const safeTop = Math.max(0, nextTop);
+    trSuppressFollowRef.current = true;
+    el.scrollTop = safeTop;
+    const appliedTop = el.scrollTop;
+    trProgrammaticTopRef.current = appliedTop;
+    setTrScrollTop((prev) => (Math.abs(prev - appliedTop) > 0.5 ? appliedTop : prev));
+    if (trSuppressRafRef.current !== null) {
+      window.cancelAnimationFrame(trSuppressRafRef.current);
+    }
+    trSuppressRafRef.current = window.requestAnimationFrame(() => {
+      trSuppressRafRef.current = null;
+      trSuppressFollowRef.current = false;
+      trProgrammaticTopRef.current = null;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (trSuppressRafRef.current !== null) {
+        window.cancelAnimationFrame(trSuppressRafRef.current);
+        trSuppressRafRef.current = null;
+      }
+      trSuppressFollowRef.current = false;
+      trProgrammaticTopRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = paneRef.current;
+    if (!el) return;
+    const sync = () => {
+      if (el.clientHeight > 0) setTrHeight(el.clientHeight);
+      if (el.clientWidth > 0) setTrWidth(el.clientWidth);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const { trOffsets, trTotalHeight } = useMemo(() => {
+    const n = rows.length;
+    const arr = new Float64Array(n + 1);
+    for (let i = 0; i < n; i += 1) {
+      arr[i + 1] = arr[i] + estimateRowHeight(rows[i].line.length, trWidth, fontSizePx);
+    }
+    return { trOffsets: arr, trTotalHeight: arr[n] || 0 };
+  }, [fontSizePx, rows, trWidth]);
+
+  const clampedTop = Math.max(0, Math.min(trScrollTop, Math.max(0, trTotalHeight - trHeight)));
+  const firstVis = findRowAtOffset(trOffsets, clampedTop, rows.length);
+  const startIdx = Math.max(0, firstVis - TR_OVERSCAN);
+  const bottomEdge = clampedTop + trHeight;
+  let lastVis = firstVis;
+  while (lastVis < rows.length && trOffsets[lastVis] < bottomEdge) {
+    lastVis += 1;
+  }
+  const endIdx = Math.min(rows.length, lastVis + TR_OVERSCAN);
+  const trSlice = useMemo(() => rows.slice(startIdx, endIdx), [endIdx, rows, startIdx]);
+  const topPad = trOffsets[startIdx] || 0;
+  const bottomPad = Math.max(0, trTotalHeight - (trOffsets[endIdx] || 0));
+
+  useLayoutEffect(() => {
+    const el = paneRef.current;
+    if (!trFollowRef.current || !el) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - targetTop) > 1) {
+      applyTrProgrammaticScrollTop(el, targetTop);
+    }
+  }, [applyTrProgrammaticScrollTop, fontSizePx, rows.length, trHeight, trSlice, trTotalHeight, trWidth]);
+
+  return (
+    <div className="log-tr-pane" aria-label={`Translation document (${targetLangLabel})`}>
+      <div className="log-pane-head log-pane-head-tr">
+        <span>Translation Doc · {targetLangLabel}</span>
+        <span className="tabular">{rows.length} lines</span>
+      </div>
+      <div
+        ref={paneRef}
+        className="log-tr-scroll"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          setTrScrollTop(el.scrollTop);
+          const isProgrammatic =
+            trSuppressFollowRef.current &&
+            trProgrammaticTopRef.current !== null &&
+            Math.abs(el.scrollTop - trProgrammaticTopRef.current) <= 2;
+          if (!isProgrammatic) {
+            if (trSuppressRafRef.current !== null) {
+              window.cancelAnimationFrame(trSuppressRafRef.current);
+              trSuppressRafRef.current = null;
+            }
+            trSuppressFollowRef.current = false;
+            trProgrammaticTopRef.current = null;
+            const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 48;
+            trFollowRef.current = nearBottom;
+            setTrFollowBottom(nearBottom);
+          }
+        }}
+      >
+        {rows.length > 0 ? (
+          <div style={{ minHeight: trTotalHeight, position: "relative" }}>
+            {topPad > 0 ? <div style={{ height: topPad }} aria-hidden="true" /> : null}
+            <div>
+              {trSlice.map((trItem) => {
+                const trColor = trItem.speaker ? speakerColorMap.get(trItem.speaker) : undefined;
+                return (
+                  <div
+                    key={`tr-row-${trItem.index}`}
+                    className={
+                      trItem.hasTranslation
+                        ? "virtual-row log-tr-row"
+                        : "virtual-row log-tr-row log-tr-passthrough"
+                    }
+                  >
+                    {renderHighlightedLine(
+                      trItem.line,
+                      [],
+                      [],
+                      false,
+                      speakerColorMap,
+                      isLightTheme,
+                      onOpenSpeaker
+                    )}
+                    <div className="row-quote-actions">
+                      <button
+                        className="row-quote-btn"
+                        type="button"
+                        title="Copy translated quote snippet"
+                        onClick={() => {
+                          const md = formatQuoteMarkdown(trItem.line);
+                          if (!md) return;
+                          void copyTextToClipboard(md).then((ok) =>
+                            onNotify(ok ? "Copied quote snippet." : "Could not access clipboard.")
+                          );
+                        }}
+                      >
+                        Quote
+                      </button>
+                      <button
+                        className="row-quote-btn"
+                        type="button"
+                        title="Download OLED Quote Card PNG"
+                        onClick={() => {
+                          void import("../lib/quoteCard")
+                            .then(({ downloadQuoteCardPng }) =>
+                              downloadQuoteCardPng(trItem.line, trColor)
+                            )
+                            .then((ok) =>
+                              onNotify(
+                                ok ? "Saved OLED Quote Card PNG." : "Could not export Quote Card."
+                              )
+                            )
+                            .catch(() => onNotify("Could not export Quote Card."));
+                        }}
+                      >
+                        Card PNG
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {bottomPad > 0 ? <div style={{ height: bottomPad }} aria-hidden="true" /> : null}
+          </div>
+        ) : (
+          <div className="log-tr-empty">
+            Translation Doc ({targetLangLabel}) lines will appear here as utterances finish.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export const VirtualLog = React.memo(function VirtualLog({
   client,
   theme,
@@ -333,12 +681,14 @@ export const VirtualLog = React.memo(function VirtualLog({
   transcriptRev,
   lastDelta,
   pendingLine,
+  pendingLineStore,
   translateEnabled = false,
   dualLogTranslations = true,
   targetLang = "en",
   translationView = "per_turn",
   fontSizePx = 14,
   onTranslationViewChange,
+  onWindowTailSync,
   loggingEnabled,
   keywordWatchEnabled,
   keywordWatchTerms,
@@ -392,8 +742,6 @@ export const VirtualLog = React.memo(function VirtualLog({
   );
   const [measureTick, setMeasureTick] = useState(0);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [trFollowBottom, setTrFollowBottom] = useState(true);
-  const [trShowAll, setTrShowAll] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(() => Boolean(query.trim() || speakerFilterId));
   const [inlineSpTarget, setInlineSpTarget] = useState<{ id: string; label: string; isActive: boolean } | null>(null);
   const [inlineRenameDraft, setInlineRenameDraft] = useState("");
@@ -433,8 +781,6 @@ export const VirtualLog = React.memo(function VirtualLog({
   };
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const trPaneRef = useRef<HTMLDivElement | null>(null);
-  const liveDockRef = useRef<HTMLDivElement | null>(null);
   const sliceWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const preSearchFollowRef = useRef(true);
@@ -496,6 +842,13 @@ export const VirtualLog = React.memo(function VirtualLog({
     initCache && initCache.viewportWidth > 0 ? initCache.viewportWidth : 860
   );
   const seenHistoricalSpeakersRef = useRef<Map<string, string>>(new Map());
+  const seenHistoricalItemsRef = useRef<WeakSet<TranscriptItem>>(new WeakSet());
+  const visibleEndIdxRef = useRef(0);
+  const syncedRevRef = useRef(
+    initCache && initCache.queryKey.startsWith("||") ? initCache.rev : -1
+  );
+  const transcriptRevRef = useRef(transcriptRev);
+  const onWindowTailSyncRef = useRef(onWindowTailSync);
 
   // Sync refs synchronously so pre-paint ResizeObserver callbacks never read stale state
   activeMatchPosRef.current = activeMatchPos;
@@ -505,6 +858,8 @@ export const VirtualLog = React.memo(function VirtualLog({
   targetLangRef.current = targetLang;
   itemsRef.current = items;
   transcriptCountRef.current = transcriptCount;
+  transcriptRevRef.current = transcriptRev;
+  onWindowTailSyncRef.current = onWindowTailSync;
 
   const applyProgrammaticScrollTop = useCallback((el: HTMLDivElement, nextTop: number): number => {
     const safeTop = Math.max(0, nextTop);
@@ -596,10 +951,12 @@ export const VirtualLog = React.memo(function VirtualLog({
   );
 
   useEffect(() => {
+    // Avoid synchronous DOM getBoundingClientRect() on every render in !followBottom;
+    // unmount useLayoutEffect cleanup captures the exact live DOM anchor right before tab switch.
     const savedAnchor =
       followBottom || query.trim() || speakerFilter || items.length === 0
         ? null
-        : (pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor() ?? lastSavedAnchorRef.current);
+        : (pendingScrollAnchorRef.current ?? lastSavedAnchorRef.current);
     lastSavedAnchorRef.current = savedAnchor;
     viewCacheRef.current = {
       items,
@@ -610,13 +967,12 @@ export const VirtualLog = React.memo(function VirtualLog({
       scrollTop,
       scrollAnchor: savedAnchor,
       viewportWidth,
-      rev: transcriptRev,
+      rev: syncedRevRef.current,
       deltaSeq: lastAppliedDeltaSeqRef.current,
       queryKey: currentQueryKey,
     };
   }, [
     activeMatchPos,
-    captureVisibleScrollAnchor,
     currentQueryKey,
     followBottom,
     items,
@@ -625,7 +981,6 @@ export const VirtualLog = React.memo(function VirtualLog({
     scrollTop,
     sessionTotal,
     speakerFilter,
-    transcriptRev,
     viewCacheRef,
     viewportWidth,
   ]);
@@ -715,14 +1070,14 @@ export const VirtualLog = React.memo(function VirtualLog({
   // Complete time-tagged Translation Doc rows (with seamless same-language pass-through)
   const translatedRows = useMemo(() => {
     if (!translateEnabled || translationView !== "split_docs") return [];
-    const out: { index: number; line: string; speaker: string; hasTranslation: boolean }[] = [];
+    const out: SplitTranslatedRow[] = [];
     for (const it of items) {
-      const split = splitTranscriptTranslation(it.line, targetLang);
+      const split = getCachedSplit(it, targetLang);
       if (split.translatedLine) {
         out.push({
           index: it.index,
           line: split.translatedLine,
-          speaker: parseTranscriptLine(it.line).speaker,
+          speaker: getCachedParse(it).speaker,
           hasTranslation: split.hasTranslation,
         });
       }
@@ -730,27 +1085,10 @@ export const VirtualLog = React.memo(function VirtualLog({
     return out;
   }, [items, targetLang, translateEnabled, translationView]);
 
-  const TR_WINDOW_CAP = 200;
-  const visibleTranslatedRows = useMemo(() => {
-    if (trShowAll || translatedRows.length <= TR_WINDOW_CAP) return translatedRows;
-    return translatedRows.slice(-TR_WINDOW_CAP);
-  }, [trShowAll, translatedRows]);
-
   useEffect(() => {
     measuredHeightsRef.current.clear();
     setMeasureTick((t) => t + 1);
   }, [kwSig, trModeSig]);
-
-  useEffect(() => {
-    if (
-      translateEnabled &&
-      translationView === "split_docs" &&
-      trFollowBottom &&
-      trPaneRef.current
-    ) {
-      trPaneRef.current.scrollTop = trPaneRef.current.scrollHeight;
-    }
-  }, [fontSizePx, trFollowBottom, translateEnabled, translationView, visibleTranslatedRows]);
 
   const fetchWindow = useCallback(
     async (focusEntryIndex?: number) => {
@@ -774,6 +1112,7 @@ export const VirtualLog = React.memo(function VirtualLog({
             signal: sig,
           });
           if (reqId !== fetchSeqRef.current) return;
+          syncedRevRef.current = -1;
           setSessionTotal(res.session_total);
           setMatchItems(res.items);
           hasLoadedInitialRef.current = true;
@@ -850,6 +1189,7 @@ export const VirtualLog = React.memo(function VirtualLog({
             lastAutoScrollKeyRef.current = "";
           }
         } else {
+          const fetchRev = transcriptRevRef.current;
           const offset = Math.max(0, transcriptCountRef.current - 2000);
           const res = await client.fetchTranscript({ offset, limit: 2000, signal: sig });
           if (reqId !== fetchSeqRef.current) return;
@@ -859,22 +1199,34 @@ export const VirtualLog = React.memo(function VirtualLog({
             const anchor = pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor();
             armPendingScrollAnchor(anchor, res.items);
           }
+          syncedRevRef.current = fetchRev;
           setSessionTotal(res.session_total);
           setItems(res.items);
           setMatchItems([]);
           lastAutoScrollKeyRef.current = "";
           hasLoadedInitialRef.current = true;
           itemsAreContiguousRef.current = true;
+          onWindowTailSyncRef.current?.(res.items.length > 30 ? res.items.slice(-30) : res.items);
         }
       } catch {
-        // Ignore aborted or transient network errors during reconnect
+        // Ignore aborted errors; on non-aborted unfiltered fetch failures release App hydration latch
+        if (reqId === fetchSeqRef.current && !sig.aborted && !query.trim() && !speakerFilter) {
+          onWindowTailSyncRef.current?.(null);
+        }
       } finally {
         if (fetchAbortRef.current === abortCtrl) {
           fetchAbortRef.current = null;
         }
       }
     },
-    [armPendingScrollAnchor, captureVisibleScrollAnchor, client, matchesOnly, query, speakerFilter]
+    [
+      armPendingScrollAnchor,
+      captureVisibleScrollAnchor,
+      client,
+      matchesOnly,
+      query,
+      speakerFilter,
+    ]
   );
 
   useEffect(() => {
@@ -952,9 +1304,17 @@ export const VirtualLog = React.memo(function VirtualLog({
     const trimmedHead = nextRows.length > 2000 ? nextRows.length - 2000 : 0;
     const finalRows = trimmedHead > 0 ? nextRows.slice(trimmedHead) : nextRows;
 
-    const anchor = pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor();
-    if (anchor !== null && (trimmedHead > 0 || lastDelta.tailOffset <= anchor.oldIndex)) {
-      armPendingScrollAnchor(anchor, finalRows);
+    if (!followBottomRef.current) {
+      const visEndEntryIdx =
+        prev.length > 0
+          ? prev[Math.min(prev.length - 1, Math.max(0, visibleEndIdxRef.current))]?.index ?? Infinity
+          : Infinity;
+      if (trimmedHead > 0 || lastDelta.tailOffset <= visEndEntryIdx) {
+        const anchor = pendingScrollAnchorRef.current ?? captureVisibleScrollAnchor();
+        if (anchor !== null && (trimmedHead > 0 || lastDelta.tailOffset <= anchor.oldIndex)) {
+          armPendingScrollAnchor(anchor, finalRows);
+        }
+      }
     }
 
     setSessionTotal(lastDelta.count);
@@ -1000,15 +1360,11 @@ export const VirtualLog = React.memo(function VirtualLog({
     const activeTr = translateEnabled && !query.trim();
     for (let i = 0; i < n; i += 1) {
       const it = items[i];
-      const estH = estimateItemHeight(
-        it,
-        viewportWidth,
-        fontSizePx,
-        activeTr,
-        targetLang,
-        translationView
-      );
-      const h = cache.get(rowMeasureKey(it, kwSig, trModeSig)) ?? estH;
+      const cachedH = cache.get(rowMeasureKey(it, kwSig, trModeSig));
+      const h =
+        cachedH !== undefined
+          ? cachedH
+          : estimateItemHeight(it, viewportWidth, fontSizePx, activeTr, targetLang, translationView);
       arr[i + 1] = arr[i] + h;
     }
     return { offsets: arr, totalHeight: arr[n] || 0 };
@@ -1144,6 +1500,7 @@ export const VirtualLog = React.memo(function VirtualLog({
       suppressFollowCheckRef.current = false;
       programmaticScrollTopRef.current = null;
       pendingScrollAnchorRef.current = null;
+      lastSavedAnchorRef.current = null;
       if (!query.trim()) {
         const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - DEFAULT_ROW_HEIGHT * 2;
         followBottomRef.current = nearBottom;
@@ -1246,7 +1603,8 @@ export const VirtualLog = React.memo(function VirtualLog({
     lastVis += 1;
   }
   const endIdx = Math.min(items.length, lastVis + OVERSCAN);
-  const slice = items.slice(startIdx, endIdx);
+  visibleEndIdxRef.current = endIdx;
+  const slice = useMemo(() => items.slice(startIdx, endIdx), [endIdx, items, startIdx]);
   const topSpacerPx = offsets[startIdx] || 0;
   const bottomSpacerPx = Math.max(0, totalHeight - (offsets[endIdx] || 0));
 
@@ -1275,29 +1633,26 @@ export const VirtualLog = React.memo(function VirtualLog({
         anchorNode = node;
       }
       if (!key) continue;
+      const prev = cache.get(key);
+      // Skip forced synchronous layout on rows already measured at the current width/mode
+      if (prev !== undefined) continue;
       const h = node.getBoundingClientRect().height;
       if (h > 0) {
-        const prev = cache.get(key);
         const item = slice[i];
-        const baseline =
-          prev !== undefined
-            ? prev
-            : item
-              ? estimateItemHeight(
-                  item,
-                  viewportWidth,
-                  fontSizePx,
-                  activeTr,
-                  targetLang,
-                  translationView
-                )
-              : h;
-        if (prev === undefined || Math.abs(prev - h) > 0.5) {
-          cache.set(key, h);
-          changed = true;
-          if (!Number.isNaN(rowIdx) && rowIdx < firstVis) {
-            deltaAbove += h - baseline;
-          }
+        const baseline = item
+          ? estimateItemHeight(
+              item,
+              viewportWidth,
+              fontSizePx,
+              activeTr,
+              targetLang,
+              translationView
+            )
+          : h;
+        cache.set(key, h);
+        changed = true;
+        if (!Number.isNaN(rowIdx) && rowIdx < firstVis) {
+          deltaAbove += h - baseline;
         }
       }
     }
@@ -1410,11 +1765,16 @@ export const VirtualLog = React.memo(function VirtualLog({
       activeNames.add(sp.id.trim().toLowerCase());
     }
     const seen = seenHistoricalSpeakersRef.current;
+    let seenItems = seenHistoricalItemsRef.current;
     if (sessionTotal === 0) {
       seen.clear();
+      seenItems = new WeakSet<TranscriptItem>();
+      seenHistoricalItemsRef.current = seenItems;
     }
     for (const it of items) {
-      const spName = parseTranscriptLine(it.line).speaker.trim();
+      if (seenItems.has(it)) continue;
+      seenItems.add(it);
+      const spName = getCachedParse(it).speaker.trim();
       if (!spName) continue;
       const low = spName.toLowerCase();
       if (!seen.has(low)) {
@@ -1430,23 +1790,6 @@ export const VirtualLog = React.memo(function VirtualLog({
     out.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
     return out;
   }, [items, sessionTotal, speakers]);
-
-  const visiblePendingLine = useMemo(() => {
-    if (!loggingEnabled || !pendingLine || query.trim()) return "";
-    if (speakerFilter) {
-      const parsed = parseTranscriptLine(pendingLine);
-      if (parsed.speaker.toLowerCase() !== speakerFilter.toLowerCase()) {
-        return "";
-      }
-    }
-    return pendingLine;
-  }, [loggingEnabled, pendingLine, query, speakerFilter]);
-
-  useEffect(() => {
-    const el = liveDockRef.current;
-    if (!el) return;
-    el.scrollTop = visiblePendingLine ? el.scrollHeight : 0;
-  }, [fontSizePx, visiblePendingLine]);
 
   return (
     <section
@@ -1651,97 +1994,15 @@ export const VirtualLog = React.memo(function VirtualLog({
       ) : null}
 
       {translateEnabled && translationView === "split_docs" ? (
-        <div className="log-tr-pane" aria-label={`Translation document (${targetLangLabel})`}>
-          <div className="log-pane-head log-pane-head-tr">
-            <span>Translation Doc · {targetLangLabel}</span>
-            <span className="tabular">{translatedRows.length} lines</span>
-          </div>
-          <div
-            ref={trPaneRef}
-            className="log-tr-scroll"
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 48;
-              setTrFollowBottom(nearBottom);
-            }}
-          >
-            {!trShowAll && translatedRows.length > TR_WINDOW_CAP ? (
-              <div className="log-tr-older-bar">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setTrShowAll(true)}
-                >
-                  Show all {translatedRows.length} translated lines
-                </button>
-              </div>
-            ) : null}
-            {visibleTranslatedRows.length > 0 ? (
-              visibleTranslatedRows.map((trItem) => {
-                const trColor = trItem.speaker ? speakerColorMap.get(trItem.speaker) : undefined;
-                return (
-                  <div
-                    key={`tr-row-${trItem.index}`}
-                    className={
-                      trItem.hasTranslation
-                        ? "virtual-row log-tr-row"
-                        : "virtual-row log-tr-row log-tr-passthrough"
-                    }
-                  >
-                    {renderHighlightedLine(
-                      trItem.line,
-                      [],
-                      [],
-                      false,
-                      speakerColorMap,
-                      isLightTheme,
-                      handleOpenInlineSpeaker
-                    )}
-                    <div className="row-quote-actions">
-                      <button
-                        className="row-quote-btn"
-                        type="button"
-                        title="Copy translated quote snippet"
-                        onClick={() => {
-                          const md = formatQuoteMarkdown(trItem.line);
-                          if (!md) return;
-                          void copyTextToClipboard(md).then((ok) =>
-                            onNotify(ok ? "Copied quote snippet." : "Could not access clipboard.")
-                          );
-                        }}
-                      >
-                        Quote
-                      </button>
-                      <button
-                        className="row-quote-btn"
-                        type="button"
-                        title="Download OLED Quote Card PNG"
-                        onClick={() => {
-                          void import("../lib/quoteCard")
-                            .then(({ downloadQuoteCardPng }) =>
-                              downloadQuoteCardPng(trItem.line, trColor)
-                            )
-                            .then((ok) =>
-                              onNotify(
-                                ok ? "Saved OLED Quote Card PNG." : "Could not export Quote Card."
-                              )
-                            )
-                            .catch(() => onNotify("Could not export Quote Card."));
-                        }}
-                      >
-                        Card PNG
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="log-tr-empty">
-                Translation Doc ({targetLangLabel}) lines will appear here as utterances finish.
-              </div>
-            )}
-          </div>
-        </div>
+        <SplitTranslationPane
+          rows={translatedRows}
+          targetLangLabel={targetLangLabel}
+          fontSizePx={fontSizePx}
+          speakerColorMap={speakerColorMap}
+          isLightTheme={isLightTheme}
+          onOpenSpeaker={handleOpenInlineSpeaker}
+          onNotify={onNotify}
+        />
       ) : null}
 
       <div className="virtual-viewport-wrap">
@@ -1882,7 +2143,7 @@ export const VirtualLog = React.memo(function VirtualLog({
                 const isSearching = Boolean(query.trim());
                 const split =
                   translateEnabled && !isSearching
-                    ? splitTranscriptTranslation(item.line, targetLang)
+                    ? getCachedSplit(item, targetLang)
                     : null;
                 const displayLine =
                   split === null
@@ -1892,7 +2153,7 @@ export const VirtualLog = React.memo(function VirtualLog({
                       : split.nativeLine;
                 const showPerTurnTr =
                   split !== null && translationView === "per_turn" && split.hasTranslation;
-                const parsedRow = parseTranscriptLine(displayLine);
+                const parsedRow = getCachedParse(item);
                 const rowColor = parsedRow.speaker ? speakerColorMap.get(parsedRow.speaker) : undefined;
                 const kwHit = matchLogLineKeywords(displayLine, compiledKw);
                 const quoteTargetLine =
@@ -2004,30 +2265,17 @@ export const VirtualLog = React.memo(function VirtualLog({
       ) : null}
       </div>
 
-      <div
-        ref={liveDockRef}
-        className="log-live-dock"
-        data-empty={visiblePendingLine ? "false" : "true"}
-        aria-label="Live in-progress turn"
-        aria-live="polite"
-      >
-        {visiblePendingLine ? (
-          <>
-            {renderHighlightedLine(
-              visiblePendingLine,
-              [],
-              [],
-              false,
-              speakerColorMap,
-              isLightTheme,
-              handleOpenInlineSpeaker
-            )}
-            <span className="log-live-badge" title="Streaming live; polishes on sentence boundary">
-              LIVE
-            </span>
-          </>
-        ) : null}
-      </div>
+      <LivePendingDock
+        pendingLineStore={pendingLineStore}
+        pendingLine={pendingLine}
+        loggingEnabled={loggingEnabled}
+        hasQuery={Boolean(query.trim())}
+        speakerFilter={speakerFilter}
+        fontSizePx={fontSizePx}
+        speakerColorMap={speakerColorMap}
+        isLightTheme={isLightTheme}
+        onOpenSpeaker={handleOpenInlineSpeaker}
+      />
 
       <div className="log-footer tabular">
         <span>

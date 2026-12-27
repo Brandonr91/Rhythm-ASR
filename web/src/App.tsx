@@ -161,7 +161,24 @@ export function App(): React.ReactElement {
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
   const [captions, setCaptions] = useState<CaptionLine[]>([]);
   const [captionBlocks, setCaptionBlocks] = useState<CaptionBlocks | null>(null);
-  const [pendingTranscriptLine, setPendingTranscriptLine] = useState("");
+  const pendingLineStore = useMemo(() => {
+    let value = "";
+    const listeners = new Set<() => void>();
+    return {
+      get: () => value,
+      set: (next: string) => {
+        if (next === value) return;
+        value = next;
+        for (const fn of listeners) fn();
+      },
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+  }, []);
   const [transcriptDelta, setTranscriptDelta] = useState<TranscriptDelta | null>(null);
   const [transcriptRev, setTranscriptRev] = useState(0);
   const deltaSeqRef = useRef(0);
@@ -355,7 +372,7 @@ export function App(): React.ReactElement {
           typeof st.transcript_count === "number" ? st.transcript_count : null;
         wsHelloSeenRef.current = false;
         setSnapshot(st);
-        setPendingTranscriptLine(
+        pendingLineStore.set(
           typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
         );
         setConnMode("connected");
@@ -491,7 +508,7 @@ export function App(): React.ReactElement {
                   recapJobIdRef.current = null;
                 }
               }
-              setPendingTranscriptLine(
+              pendingLineStore.set(
                 typeof st.pending_transcript_line === "string" ? st.pending_transcript_line : ""
               );
               if (st.caption_blocks && typeof st.caption_blocks === "object") {
@@ -525,7 +542,7 @@ export function App(): React.ReactElement {
               setCaptions(data.lines as CaptionLine[]);
             }
             if (typeof data.pending_line === "string") {
-              setPendingTranscriptLine(data.pending_line);
+              pendingLineStore.set(data.pending_line);
             }
             if (data.caption_blocks && typeof data.caption_blocks === "object") {
               setCaptionBlocks(data.caption_blocks as CaptionBlocks);
@@ -538,7 +555,7 @@ export function App(): React.ReactElement {
             const boundFn = typeof data.bound_filename === "string" ? data.bound_filename : undefined;
             const hasUns = typeof data.has_unsaved === "boolean" ? data.has_unsaved : undefined;
             if (typeof data.pending_line === "string") {
-              setPendingTranscriptLine(data.pending_line);
+              pendingLineStore.set(data.pending_line);
             }
             if (count !== undefined || boundFn !== undefined || hasUns !== undefined) {
               setSnapshot((prev) =>
@@ -933,7 +950,7 @@ export function App(): React.ReactElement {
     setToken("");
     setSnapshot(null);
     setCaptions([]);
-    setPendingTranscriptLine("");
+    pendingLineStore.set("");
     setTranscriptDelta(null);
     logViewCacheRef.current = null;
     setLogQuery("");
@@ -1090,12 +1107,42 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const handleTranslationViewChange = useCallback(
+    (nextView: TranslationView) => {
+      void handlePatchConfig({ translation_view: nextView });
+    },
+    [handlePatchConfig]
+  );
+
+  const handleWindowTailSync = useCallback((tailItems: TranscriptItem[] | null) => {
+    liveTrFetchSeqRef.current += 1;
+    liveTrHydratingRef.current = false;
+    const postOverlay = liveTrPostFetchOverlayRef.current;
+    if (tailItems === null) {
+      postOverlay.clear();
+      return;
+    }
+    if (postOverlay.size === 0) {
+      setLiveTrTailItems(tailItems.length > 30 ? tailItems.slice(-30) : tailItems);
+      return;
+    }
+    const byIdx = new Map<number, TranscriptItem>();
+    for (const it of tailItems) byIdx.set(it.index, it);
+    for (const [k, it] of postOverlay.entries()) byIdx.set(k, it);
+    postOverlay.clear();
+    const merged = Array.from(byIdx.values()).sort((a, b) => a.index - b.index);
+    setLiveTrTailItems(merged.length > 30 ? merged.slice(-30) : merged);
+  }, []);
+
   const isTranscriptFit = connMode === "connected" && Boolean(snapshot) && activeTab === "transcript";
   const liveTrLogSyncActive = Boolean(
     connMode === "connected" &&
       snapshot?.config.dual_subtitles_enabled &&
       snapshot?.logging_enabled &&
       snapshot?.config.dual_log_translations
+  );
+  const virtualLogOwnsUnfilteredRemap = Boolean(
+    activeTab === "transcript" && !logQuery.trim() && !logSpeakerFilterId
   );
 
   // Hydrate the top Live Translation box from grouped, refined transcript paragraphs on connect / clear / remap / toggle-ON
@@ -1116,6 +1163,25 @@ export function App(): React.ReactElement {
     if (count <= 0) {
       liveTrHydratingRef.current = false;
       setLiveTrTailItems([]);
+      return;
+    }
+    // On the unfiltered Transcript tab, VirtualLog's fetchWindow already fetches the tail for
+    // this transcriptRev and forwards the trailing 30 rows via handleWindowTailSync (avoiding 2x HTTP).
+    if (virtualLogOwnsUnfilteredRemap && transcriptRev > 0) {
+      const cache = logViewCacheRef.current;
+      const latestSeq = curDelta ? curDelta.seq : 0;
+      if (
+        cache &&
+        cache.queryKey.startsWith("||") &&
+        cache.items.length > 0 &&
+        cache.rev === transcriptRev &&
+        cache.deltaSeq >= latestSeq
+      ) {
+        setLiveTrTailItems(cache.items.length > 30 ? cache.items.slice(-30) : cache.items);
+        liveTrHydratingRef.current = false;
+      } else {
+        liveTrHydratingRef.current = true;
+      }
       return;
     }
     liveTrHydratingRef.current = true;
@@ -1148,7 +1214,7 @@ export function App(): React.ReactElement {
     return () => {
       ctrl.abort();
     };
-  }, [client, liveTrLogSyncActive, transcriptRev]);
+  }, [client, liveTrLogSyncActive, transcriptRev, virtualLogOwnsUnfilteredRemap]);
 
   // 0-HTTP live patch: keep the top Live Translation box locked 1:1 to every append & Pass-2 refine/translate update
   useEffect(() => {
@@ -1182,6 +1248,51 @@ export function App(): React.ReactElement {
     });
   }, [liveTrLogSyncActive, transcriptDelta]);
 
+  const liveTrTargetCode = (snapshot?.config.target_language || "en").toLowerCase();
+  const liveTrStacked = useMemo(() => {
+    if (!liveTrLogSyncActive) return [] as (CaptionBlockLine & { rowKey?: string })[];
+    const spColorMap = new Map<string, string>();
+    for (const sp of snapshot?.speakers || []) {
+      if (sp.color) {
+        spColorMap.set(sp.label, sp.color);
+        spColorMap.set(sp.id, sp.color);
+      }
+    }
+    const rows: (CaptionBlockLine & { rowKey?: string })[] = [];
+    for (const it of liveTrTailItems) {
+      const split = splitTranscriptTranslation(it.line, liveTrTargetCode, true);
+      if (!split.hasTranslation || !split.translatedBody) continue;
+      const parsed = parseTranscriptLine(it.line);
+      const spLabel = parsed.speaker || "";
+      rows.push({
+        rowKey: `log-${it.index}`,
+        speaker_id: spLabel,
+        speaker_label: spLabel,
+        speaker_prefix: spLabel ? `${spLabel}: ` : "",
+        color: spLabel ? spColorMap.get(spLabel) || "" : "",
+        speaker_color: spLabel ? spColorMap.get(spLabel) || "" : "",
+        text: split.translatedBody,
+        is_passthrough: false,
+      });
+    }
+    return rows;
+  }, [liveTrLogSyncActive, liveTrTailItems, liveTrTargetCode, snapshot?.speakers]);
+
+  const fallbackCaptionStacked = useMemo((): (CaptionBlockLine & { rowKey?: string })[] => {
+    if (!snapshot?.config.dual_subtitles_enabled || liveTrLogSyncActive) {
+      return [];
+    }
+    if (captionBlocks && captionBlocks.translated.length > 0) {
+      const onlyTr = captionBlocks.translated.filter((c) => !c.is_passthrough);
+      return mergeConsecutiveSpeakerBlocks(
+        onlyTr.length > 0 ? onlyTr : captionBlocks.translated
+      );
+    }
+    return mergeConsecutiveSpeakerBlocks(
+      reflowPreviewCaptionLines(captions.filter((c) => Boolean(c.is_translation)))
+    );
+  }, [captionBlocks, captions, liveTrLogSyncActive, snapshot?.config.dual_subtitles_enabled]);
+
   const captionView = useMemo(() => {
     const cfg = snapshot?.config;
     const fontSize = transcriptFontPx;
@@ -1196,54 +1307,10 @@ export function App(): React.ReactElement {
         ? rawTrView
         : "per_turn";
     const textOpacity = Math.max(0.1, Math.min(1, (Number(cfg?.text_opacity) || 100) / 100));
-    const tgtCode = (cfg?.target_language || "en").toLowerCase();
-    const tgtEntry = SUBTITLE_LANG_OPTIONS.find(([c]) => c === tgtCode);
+    const tgtEntry = SUBTITLE_LANG_OPTIONS.find(([c]) => c === liveTrTargetCode);
     const targetLangLabel = tgtEntry
-      ? `${tgtEntry[1]} (${tgtCode.toUpperCase()})`
-      : tgtCode.toUpperCase();
-
-    // Dedicated Live Translation monitor: only active when Translate is ON.
-    // Primary source: grouped, Pass-2 refined paragraphs from TranscriptLogger (synced 1:1 with VirtualLog).
-    // Fallback (only if logging or translation logging is disabled): speaker-merged captionBlocks.translated.
-    let stackedTranslated: (CaptionBlockLine & { rowKey?: string })[] = [];
-    if (translateOn) {
-      if (liveTrLogSyncActive) {
-        const spColorMap = new Map<string, string>();
-        for (const sp of snapshot?.speakers || []) {
-          if (sp.color) {
-            spColorMap.set(sp.label, sp.color);
-            spColorMap.set(sp.id, sp.color);
-          }
-        }
-        const rows: (CaptionBlockLine & { rowKey?: string })[] = [];
-        for (const it of liveTrTailItems) {
-          const split = splitTranscriptTranslation(it.line, tgtCode, true);
-          if (!split.hasTranslation || !split.translatedBody) continue;
-          const parsed = parseTranscriptLine(it.line);
-          const spLabel = parsed.speaker || "";
-          rows.push({
-            rowKey: `log-${it.index}`,
-            speaker_id: spLabel,
-            speaker_label: spLabel,
-            speaker_prefix: spLabel ? `${spLabel}: ` : "",
-            color: spLabel ? spColorMap.get(spLabel) || "" : "",
-            speaker_color: spLabel ? spColorMap.get(spLabel) || "" : "",
-            text: split.translatedBody,
-            is_passthrough: false,
-          });
-        }
-        stackedTranslated = rows;
-      } else if (captionBlocks && captionBlocks.translated.length > 0) {
-        const onlyTr = captionBlocks.translated.filter((c) => !c.is_passthrough);
-        stackedTranslated = mergeConsecutiveSpeakerBlocks(
-          onlyTr.length > 0 ? onlyTr : captionBlocks.translated
-        );
-      } else {
-        stackedTranslated = mergeConsecutiveSpeakerBlocks(
-          reflowPreviewCaptionLines(captions.filter((c) => Boolean(c.is_translation)))
-        );
-      }
-    }
+      ? `${tgtEntry[1]} (${liveTrTargetCode.toUpperCase()})`
+      : liveTrTargetCode.toUpperCase();
 
     return {
       fontSize,
@@ -1254,15 +1321,18 @@ export function App(): React.ReactElement {
       translateOn,
       translationView,
       targetLangLabel,
-      stackedTranslated,
+      stackedTranslated: translateOn
+        ? liveTrLogSyncActive
+          ? liveTrStacked
+          : fallbackCaptionStacked
+        : [],
     };
   }, [
-    captionBlocks,
-    captions,
+    fallbackCaptionStacked,
     liveTrLogSyncActive,
-    liveTrTailItems,
+    liveTrStacked,
+    liveTrTargetCode,
     snapshot?.config,
-    snapshot?.speakers,
     transcriptFontPx,
   ]);
 
@@ -1833,15 +1903,14 @@ export function App(): React.ReactElement {
                 transcriptCount={snapshot.transcript_count}
                 transcriptRev={transcriptRev}
                 lastDelta={transcriptDelta}
-                pendingLine={pendingTranscriptLine}
+                pendingLineStore={pendingLineStore}
                 translateEnabled={Boolean(snapshot.config.dual_subtitles_enabled)}
                 dualLogTranslations={Boolean(snapshot.config.dual_log_translations)}
                 targetLang={snapshot.config.target_language || "en"}
                 translationView={captionView.translationView}
                 fontSizePx={transcriptFontPx}
-                onTranslationViewChange={(nextView) => {
-                  void handlePatchConfig({ translation_view: nextView });
-                }}
+                onTranslationViewChange={handleTranslationViewChange}
+                onWindowTailSync={liveTrLogSyncActive ? handleWindowTailSync : undefined}
                 loggingEnabled={snapshot.logging_enabled}
                 keywordWatchEnabled={Boolean(snapshot.config.keyword_watch_enabled)}
                 keywordWatchTerms={snapshot.config.keyword_watch_terms || ""}

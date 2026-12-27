@@ -574,13 +574,15 @@ def stage_4_unit_regressions() -> None:
     _test_ml_opt_batch5_pass2_cohere()
     _test_speaker_confidence_automerge_v2()
     _test_pass3_phase1()
+    _test_perf_batch_issue29()
 
     print(
         "[ok] Core regression suite passed (boundary dedupe, analyzer, telemetry math, "
         "HotkeyFilter leak guard, Vocab Packs #8, Live Log search #1, Idle/Standby Watchdog #2, "
         "v2 Wave 0 Web Bridge #10, v2 PWA Bundle #11, OBS Browser Source #7, WebSetup Installer #12, "
         "ShadowPlay Replay & Quote Card #4, Catch Me Up Live Recap #5, Keyword Watch & Mention Pings #6, "
-        "Live Dual-Language Subtitles #9, Pass 3C & 5x60s Rolling Buffer #28 Phase 1)"
+        "Live Dual-Language Subtitles #9, Pass 3C & 5x60s Rolling Buffer #28 Phase 1, "
+        "Full-Stack Performance Batch #29)"
     )
 
 
@@ -4544,6 +4546,166 @@ def _test_pass3_phase1() -> None:
             "scrollAnchor?: ScrollAnchor | null",
         ):
             assert req_tok in vlog_p3_src, f"VirtualLog.tsx missing scroll-anchor wiring: {req_tok}"
+
+
+def _test_perf_batch_issue29() -> None:
+    import asyncio
+    import random
+    import tempfile
+    import types as _types
+    import analyze_telemetry
+    import gui_config
+    import pass3_refiner
+    import replay_clip
+    import text_format
+    import web_bridge
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        cfg = gui_config.OverlayConfig(
+            speaker_id_enabled=True,
+            dual_subtitles_enabled=True,
+            dual_log_translations=True,
+            target_language="es",
+            pass3_refiner_enabled=True,
+        )
+
+        # 1. Checkpoint-resume equivalence vs uncached full scan across 360 varied records (B-02)
+        rng = random.Random(2929)
+        tx_fast = text_format.TranscriptLogger(td_path)
+        tx_ref = text_format.TranscriptLogger(td_path)
+        t_cur = 1000.0
+        speakers_pool = ["Speaker 1", "Speaker 2", "Speaker 3"]
+        cur_sp = speakers_pool[0]
+        for idx in range(360):
+            if rng.random() < 0.18:
+                cur_sp = rng.choice(speakers_pool)
+            gap = rng.choice([0.5, 1.2, 2.5, 14.0])
+            t_cur += gap
+            if idx in (63, 64, 128, 191, 256):
+                # Force boundary cases right at 64-record checkpoints
+                txt = "" if idx == 191 else f"boundary checkpoint word{idx} continued cleanly."
+            elif rng.random() < 0.05:
+                txt = ""
+            else:
+                w_n = rng.randint(4, 18)
+                end_p = "." if rng.random() < 0.55 else ""
+                lead = "and " if rng.random() < 0.35 else "Now "
+                txt = lead + " ".join(f"tok{idx}_{k}" for k in range(w_n)) + end_p
+            st = f"12:{(idx // 60) % 60:02d}:{idx % 60:02d}"
+            e1 = text_format.TranscriptEntry(st, cur_sp, txt, polished=True, started_t=t_cur - 0.4, created_t=t_cur)
+            e2 = text_format.TranscriptEntry(st, cur_sp, txt, polished=True, started_t=t_cur - 0.4, created_t=t_cur)
+            tx_fast._records.append(e1)
+            tx_ref._records.append(e2)
+
+        _ = tx_fast._get_grouped()  # Populate 64-record checkpoints
+        assert len(tx_fast._group_checkpoints) >= 5, "Expected >= 5 checkpoints for 360 records"
+
+        check_indices = sorted(
+            {0, 1, 62, 63, 64, 65, 127, 128, 129, 190, 191, 192, 255, 256, 257, 358, 359}
+            | {rng.randint(0, 359) for _ in range(45)}
+        )
+        for q_idx in check_indices:
+            # Force tx_ref to run with zero checkpoints (pure full scan from idx=0)
+            tx_ref._invalidate_grouped_cache()
+            with tx_fast._records_lock:
+                span_fast = tx_fast._find_group_span_locked(q_idx)
+                ov_fast = tx_fast._group_overlap_info_locked(q_idx, min(359, q_idx + 2))
+            with tx_ref._records_lock:
+                # Reference full scan without checkpoints: temporarily bypass checkpoint list
+                tx_ref._group_checkpoints.clear()
+                span_ref = tx_ref._find_group_span_locked(q_idx)
+                tx_ref._group_checkpoints.clear()
+                ov_ref = tx_ref._group_overlap_info_locked(q_idx, min(359, q_idx + 2), ensure_cache=False)
+            assert span_fast == span_ref, f"Checkpoint span mismatch at {q_idx}: {span_fast} != {span_ref}"
+            assert ov_fast == ov_ref, f"Checkpoint overlap mismatch at {q_idx}: {ov_fast} != {ov_ref}"
+            assert tx_fast.ws_action_for_entry(q_idx) == tx_ref.ws_action_for_entry(q_idx)
+
+        # 2. Verify apply_pass3_block & lock-free _materialize_dual_doc_payloads (B-02, B-06)
+        tx_fast._records[256].text = "boundary checkpoint word256 continued cleanly today."
+        tx_ref._records[256].text = "boundary checkpoint word256 continued cleanly today."
+        tx_fast._invalidate_grouped_from(256)
+        tx_ref._invalidate_grouped_cache()
+        assert tx_fast.entries == tx_ref.entries, "Checkpoint partial invalidation diverged from full rebuild"
+        orig_fast, tr_fast = tx_fast._materialize_dual_doc_payloads()
+        orig_ref, tr_ref = tx_ref._materialize_dual_doc_payloads()
+        assert orig_fast == orig_ref and tr_fast == tr_ref and len(orig_fast) > 100
+
+        # 3. Tail-bounded snapshot_pass3_records(min_created_t=...) (B-08)
+        cutoff_t = t_cur - 40.0
+        full_snap = tx_fast.snapshot_pass3_records()
+        tail_snap = tx_fast.snapshot_pass3_records(min_created_t=cutoff_t)
+        expected_tail = [r for r in full_snap if r[7] >= cutoff_t]
+        assert tail_snap and len(tail_snap) < len(full_snap), "Expected tail snapshot to prune old records"
+        assert tail_snap[-len(expected_tail):] == expected_tail
+        assert pass3_refiner._normalize_record_tuples(tail_snap) is tail_snap
+
+        tx_fast.close()
+        tx_ref.close()
+
+        # 4. Chunked RollingAudioSlotRing.extract_range exactness across multiple slots (B-09)
+        ring = replay_clip.RollingAudioSlotRing(enabled=True, sample_rate=16000, slot_seconds=2, max_slots=5)
+        for sec in range(6):
+            # 16000 samples per second with distinct ramp value
+            blk = [((sec * 0.1) + 0.05) for _ in range(16000)]
+            ring.push(blk, mono_t=100.0 + sec + 1.0)
+        sliced = ring.extract_range(101.0, 105.5, as_float32=False)
+        assert len(sliced) == int(round(4.5 * 16000)), f"Unexpected chunked extract length: {len(sliced)}"
+
+        # 5. LocalWebBridge._fanout_frame delivers 100% of control frames on full queue (B-10)
+        bridge = web_bridge.LocalWebBridge(
+            adapter=_types.SimpleNamespace(),
+            token_path=td_path / "tok.secret",
+            web_dist_dir=td_path,
+        )
+        q_full: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=web_bridge.WS_CLIENT_QUEUE_MAX)
+        for i_c in range(web_bridge.WS_CLIENT_QUEUE_MAX):
+            q_full.put_nowait(f"cap-{i_c}".encode("utf-8"))
+        bridge._clients["slow-1"] = _types.SimpleNamespace(queue=q_full)  # type: ignore[assignment]
+        for i_ctrl in range(32):
+            bridge._fanout_frame("config_updated", f"ctrl-{i_ctrl}".encode("utf-8"))
+        drained: list[bytes | None] = []
+        while not q_full.empty():
+            drained.append(q_full.get_nowait())
+        ctrl_delivered = [x for x in drained if isinstance(x, bytes) and x.startswith(b"ctrl-")]
+        assert len(ctrl_delivered) == 32, f"Expected 32/32 control frames delivered, got {len(ctrl_delivered)}"
+        # Ensure shutdown sentinel None is never evicted
+        q_closing: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=2)
+        q_closing.put_nowait(None)
+        q_closing.put_nowait(b"cap-0")
+        bridge._clients["closing-1"] = _types.SimpleNamespace(queue=q_closing)  # type: ignore[assignment]
+        bridge._fanout_frame("config_updated", b"ctrl-late")
+        closing_items = [q_closing.get_nowait(), q_closing.get_nowait()]
+        assert None in closing_items, "Shutdown sentinel None must never be evicted by _fanout_frame"
+
+        # 6. suggest_ollama_model live coexistence guard + analyze_telemetry weighted_rtf (B-01, B-03, B-12)
+        rec_16_post = web_bridge.suggest_ollama_model(16000)
+        rec_16_live = web_bridge.suggest_ollama_model(16000, concurrent_asr_live=True)
+        rec_24_live = web_bridge.suggest_ollama_model(24000, concurrent_asr_live=True)
+        assert rec_16_post["recommended_model"] == "qwen3.5:9b"
+        assert rec_16_post["live_recommended_model"] == "qwen3.5:4b"
+        assert rec_16_live["recommended_model"] == "qwen3.5:4b"
+        assert rec_24_live["recommended_model"] == "qwen3.5:9b"
+
+        telem_path = td_path / "telemetry-test.jsonl"
+        telem_rows = [
+            {"ts": "2026-12-26T00:00:01Z", "t_s": 1.0, "ev": "refiner_job", "infer_ms": 380.0, "trimmed_s": 1.2, "rtf": 0.3167, "dropped": False},
+            {"ts": "2026-12-26T00:00:10Z", "t_s": 10.0, "ev": "refiner_job", "infer_ms": 500.0, "trimmed_s": 6.0, "rtf": 0.0833, "dropped": False},
+        ]
+        telem_path.write_text("\n".join(json.dumps(x) for x in telem_rows) + "\n", encoding="utf-8")
+        rep = analyze_telemetry.analyze_jsonl(telem_path)
+        assert abs(rep["refiner"]["avg_rtf"] - 0.2000) < 0.001
+        assert abs(rep["refiner"]["weighted_rtf"] - 0.1222) < 0.002
+
+        # 7. Structural guard for Ollama num_ctx unification & Web PWA performance fixes (B-01, B-04, B-05, B-07, B-11)
+        ov_src = (REPO_ROOT / "overlay_app.py").read_text(encoding="utf-8")
+        assert "unified_ctx = 8192 if bool(getattr(cfg_snap, \"pass3_refiner_enabled\", False)) else 2048" in ov_src
+        vlog_src = (REPO_ROOT / "web" / "src" / "components" / "VirtualLog.tsx").read_text(encoding="utf-8")
+        app_src = (REPO_ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
+        css_src = (REPO_ROOT / "web" / "src" / "styles.css").read_text(encoding="utf-8")
+        assert "SplitTranslationPane" in vlog_src and "LivePendingDock" in vlog_src and "_itemSplitCache" in vlog_src
+        assert "pendingLineStore" in app_src and "handleTranslationViewChange" in app_src and "handleWindowTailSync" in app_src
+        assert "contain: layout style;" in css_src
 
 
 def stage_5_audit_stamps() -> None:

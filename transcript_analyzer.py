@@ -1004,6 +1004,8 @@ def run_catch_me_up(
     window_min: int = 5,
     min_words: int = RECAP_MIN_WORDS,
     min_span_s: float = RECAP_MIN_SPAN_S,
+    keep_alive: int | str = 0,
+    preferred_num_ctx: int = 0,
     cancel_evt: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
     on_token: Callable[[str], None] | None = None,
@@ -1018,7 +1020,10 @@ def run_catch_me_up(
         min_span_s=min_span_s,
     )
     sys_prompt, user_prompt = build_catch_me_up_prompts(turns, window_min=w_min)
-    recap_ctx = 8192 if len(user_prompt) <= 18_000 else 16384
+    if preferred_num_ctx >= 4096 and len(user_prompt) <= 9_000:
+        recap_ctx = int(preferred_num_ctx)
+    else:
+        recap_ctx = 8192 if len(user_prompt) <= 18_000 else 16384
     t0 = time.perf_counter()
     if on_status is not None:
         on_status(f"Recapping last {w_min} min ({len(turns)} turns, {first_ts} - {last_ts}) via {options.model}...")
@@ -1031,7 +1036,7 @@ def run_catch_me_up(
         user_prompt=user_prompt,
         fast_no_think=options.fast_no_think,
         num_ctx=recap_ctx,
-        keep_alive=0,
+        keep_alive=keep_alive,
         cancel_evt=cancel_evt,
         on_token=on_token,
     )
@@ -1222,6 +1227,8 @@ def translate_utterance_llm(
         delimited_user = f"<context>\n{ctx_join}\n</context>\n<utterance>\n{safe_src}\n</utterance>"
     else:
         delimited_user = f"<utterance>\n{safe_src}\n</utterance>"
+    word_n = len(safe_src.split())
+    max_pred = max(160, min(512, max(int(word_n * 2.5) + 48, int(len(safe_src) * 0.75) + 48)))
     out = _stream_chat_request(
         provider=provider,
         model=model,
@@ -1231,7 +1238,7 @@ def translate_utterance_llm(
         user_prompt=delimited_user,
         fast_no_think=True,
         num_ctx=max(512, int(num_ctx)),
-        num_predict=160,
+        num_predict=max_pred,
         keep_alive=keep_alive,
         timeout=timeout,
         cancel_evt=cancel_evt,

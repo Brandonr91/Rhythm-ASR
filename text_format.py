@@ -1794,7 +1794,7 @@ def _tail_context_words(prev_plain: str, next_plain: str, max_words: int = 8) ->
     return " ".join(combined[-max_words:])
 
 
-@dataclass
+@dataclass(slots=True)
 class TranscriptEntry:
     stamp: str
     speaker: str
@@ -2176,31 +2176,22 @@ class TranscriptLogger:
         if record_index <= 0 or self._grouped_cache is None or not self._group_checkpoints:
             self._invalidate_grouped_cache()
             return
-        chosen_cp: tuple[
-            int,
-            int,
-            tuple[
-                int,
-                str,
-                str,
-                tuple[tuple[str, str, str, str, str, int, int], ...],
-                int,
-                float,
-                str,
-            ] | None,
-        ] | None = None
-        keep_n = 0
-        for idx_cp, cp in enumerate(self._group_checkpoints):
-            if cp[0] <= record_index:
-                chosen_cp = cp
-                keep_n = idx_cp + 1
+        cps = self._group_checkpoints
+        lo = 0
+        hi = len(cps)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if cps[mid][0] <= record_index:
+                lo = mid + 1
             else:
-                break
-        if chosen_cp is None:
+                hi = mid
+        if lo == 0:
             self._invalidate_grouped_cache()
             return
+        keep_n = lo
+        chosen_cp = cps[keep_n - 1]
         cp_rec_idx, cp_completed_len, cp_tail = chosen_cp
-        del self._group_checkpoints[keep_n:]
+        del cps[keep_n:]
         del self._grouped_cache[cp_completed_len:]
         if cp_tail is not None:
             g_start_idx, g_stamp, g_speaker, g_entries_tup, g_words, g_last_t, g_last_plain = cp_tail
@@ -2221,6 +2212,51 @@ class TranscriptLogger:
         else:
             self._g_tail_state = None
         self._grouped_cache_len = cp_rec_idx
+
+    def _resume_group_state_from_checkpoint_locked(
+        self,
+        target_idx: int,
+        *,
+        ensure_cache: bool = True,
+        require_nonempty_plains: bool = False,
+    ) -> tuple[int, int, bool, int, int, str, list[str], int, float, str]:
+        """Binary-search 64-record checkpoints <= target_idx to resume grouping in O(1) amortized."""
+        if ensure_cache:
+            self._get_grouped()
+        cps = self._group_checkpoints
+        if cps and target_idx > 0:
+            lo = 0
+            hi = len(cps)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if cps[mid][0] <= target_idx:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            cp_idx = lo - 1
+            while cp_idx >= 0:
+                cp_rec_idx, cp_completed_len, cp_tail = cps[cp_idx]
+                if cp_tail is None:
+                    return cp_rec_idx, cp_completed_len, False, -1, -1, "", [], 0, 0.0, ""
+                g_start_idx, _g_stamp, g_speaker, g_entries_tup, g_words, g_last_t, g_last_plain = cp_tail
+                g_plains = [ent[0] for ent in g_entries_tup if ent[0]]
+                if require_nonempty_plains and not g_plains:
+                    cp_idx -= 1
+                    continue
+                g_last_idx = g_entries_tup[-1][6] if g_entries_tup else (cp_rec_idx - 1)
+                return (
+                    cp_rec_idx,
+                    cp_completed_len,
+                    True,
+                    g_start_idx,
+                    g_last_idx,
+                    g_speaker,
+                    g_plains,
+                    g_words,
+                    g_last_t,
+                    g_last_plain,
+                )
+        return 0, 0, False, -1, -1, "", [], 0, 0.0, ""
 
     def _maybe_save_group_checkpoint(self, next_rec_count: int) -> None:
         if (
@@ -2677,6 +2713,28 @@ class TranscriptLogger:
         emit()
         return orig_out, tr_out
 
+    def _snapshot_records_for_grouping_locked(self) -> list[TranscriptEntry]:
+        """Return a shallow immutable copy of _records so dual-doc grouping runs lock-free."""
+        _entry = TranscriptEntry
+        return [
+            _entry(
+                r.stamp,
+                r.speaker,
+                r.text,
+                r.polished,
+                r.pass2_settled,
+                r.pass3_done,
+                r.created_t,
+                r.started_t,
+                r.translation,
+                r.translation_lang,
+                r.group_translation,
+                r.group_translation_lang,
+                r.group_translation_start,
+            )
+            for r in self._records
+        ]
+
     def save_to_file(
         self,
         path: Path,
@@ -2709,7 +2767,8 @@ class TranscriptLogger:
         tr_payload: str | None = None
         if dual_lang:
             with self._records_lock:
-                orig_lines, tr_lines = self._group_records_dual_docs(self._records)
+                snap = self._snapshot_records_for_grouping_locked()
+            orig_lines, tr_lines = self._group_records_dual_docs(snap)
             if pending_line:
                 orig_lines.append(pending_line)
                 tr_lines.append(pending_line)
@@ -2828,9 +2887,40 @@ class TranscriptLogger:
 
     def snapshot_pass3_records(
         self,
+        *,
+        min_created_t: float = 0.0,
     ) -> list[tuple[int, str, str, str, bool, bool, float, float]]:
-        """Return immutable snapshots `(idx, stamp, speaker, text, pass2_settled, pass3_done, started_t, created_t)`."""
+        """Return immutable snapshots `(idx, stamp, speaker, text, pass2_settled, pass3_done, started_t, created_t)`.
+
+        When `min_created_t > 0`, walks backward from the tail and stops once records fall strictly
+        older than `min_created_t` (preserving chronological order and original record indices).
+        """
+        cutoff = float(min_created_t) if min_created_t else 0.0
         with self._records_lock:
+            recs = self._records
+            n = len(recs)
+            if n == 0:
+                return []
+            if cutoff <= 0.0:
+                return [
+                    (
+                        idx,
+                        r.stamp,
+                        r.speaker,
+                        r.text,
+                        bool(r.polished or r.pass2_settled),
+                        bool(r.pass3_done),
+                        float(r.started_t),
+                        float(r.created_t),
+                    )
+                    for idx, r in enumerate(recs)
+                ]
+            start_i = n
+            for idx in range(n - 1, -1, -1):
+                ct = float(recs[idx].created_t)
+                if ct > 0.0 and ct < cutoff:
+                    break
+                start_i = idx
             return [
                 (
                     idx,
@@ -2842,7 +2932,8 @@ class TranscriptLogger:
                     float(r.started_t),
                     float(r.created_t),
                 )
-                for idx, r in enumerate(self._records)
+                for idx in range(start_i, n)
+                for r in (recs[idx],)
             ]
 
     def mark_pass3_done(
@@ -2879,6 +2970,7 @@ class TranscriptLogger:
         end_idx: int,
         *,
         group_map_out: dict[int, int] | None = None,
+        ensure_cache: bool = True,
     ) -> tuple[int, tuple[int, ...], int, int]:
         """Return `(min_grouped_idx, affected_group_tails, min_rec_idx, max_rec_idx)` for [start_idx..end_idx]."""
         n = len(self._records)
@@ -2890,14 +2982,20 @@ class TranscriptLogger:
         min_rec = start_idx
         max_rec = end_idx
 
-        g_idx = 0
-        g_start = 0
-        g_last_idx = -1
-        g_speaker = ""
-        g_words = 0
-        g_last_t = 0.0
-        g_last_plain = ""
-        has_group = False
+        (
+            scan_start,
+            g_idx,
+            has_group,
+            g_start,
+            g_last_idx,
+            g_speaker,
+            _g_plains,
+            g_words,
+            g_last_t,
+            g_last_plain,
+        ) = self._resume_group_state_from_checkpoint_locked(
+            start_idx, ensure_cache=ensure_cache
+        )
 
         def _close(g_end: int) -> None:
             nonlocal min_g_idx, min_rec, max_rec
@@ -2915,7 +3013,9 @@ class TranscriptLogger:
                     for k_idx in range(lo_k, hi_k + 1):
                         group_map_out[k_idx] = g_idx
 
-        for idx, r in enumerate(self._records):
+        recs = self._records
+        for idx in range(scan_start, n):
+            r = recs[idx]
             if self._is_empty_record(r):
                 continue
             w_cnt = len(r.text.split())
@@ -2939,6 +3039,9 @@ class TranscriptLogger:
                 if has_group:
                     _close(g_last_idx)
                     g_idx += 1
+                if idx > end_idx:
+                    has_group = False
+                    break
                 g_start = idx
                 g_last_idx = idx
                 g_speaker = r.speaker
@@ -3201,8 +3304,9 @@ class TranscriptLogger:
                             target_rec.translation_lang = base_lang
 
             # Inspect post-edit group boundaries first so splits and merges are both captured
-            _post_g_raw, _post_tails_raw, post_min_rec, post_max_rec = self._group_overlap_info_locked(
-                start_idx, end_idx
+            # (ensure_cache=False reuses pre-mutation checkpoints <= start_idx safely before invalidation)
+            post_g_raw, post_tails_raw, post_min_rec, post_max_rec = self._group_overlap_info_locked(
+                start_idx, end_idx, ensure_cache=False
             )
             union_min = max(0, min(start_idx, pre_min_rec, post_min_rec))
             union_max = min(n - 1, max(end_idx, pre_max_rec, post_max_rec))
@@ -3231,9 +3335,12 @@ class TranscriptLogger:
             self._invalidate_grouped_from(union_min)
             grouped_now = self._get_grouped()
             total_grouped = len(grouped_now)
-            min_g_idx, post_tails, _final_min, _final_max = self._group_overlap_info_locked(
-                union_min, union_max
-            )
+            if union_min == start_idx and union_max == end_idx:
+                min_g_idx, post_tails = post_g_raw, post_tails_raw
+            else:
+                min_g_idx, post_tails, _final_min, _final_max = self._group_overlap_info_locked(
+                    union_min, union_max
+                )
             eff_min_g = (
                 min(pre_min_g, min_g_idx)
                 if (pre_min_g >= 0 and min_g_idx >= 0)
@@ -3271,14 +3378,23 @@ class TranscriptLogger:
         n = len(self._records)
         if entry_index < 0 or entry_index >= n:
             return None
-        g_start = -1
-        g_last_idx = -1
-        g_speaker = ""
-        g_plains: list[str] = []
-        g_words = 0
-        g_last_t = 0.0
-        g_last_plain = ""
-        for idx, r in enumerate(self._records):
+        (
+            scan_start,
+            _g_idx,
+            _has_group,
+            g_start,
+            g_last_idx,
+            g_speaker,
+            g_plains,
+            g_words,
+            g_last_t,
+            g_last_plain,
+        ) = self._resume_group_state_from_checkpoint_locked(
+            entry_index, ensure_cache=True, require_nonempty_plains=True
+        )
+        recs = self._records
+        for idx in range(scan_start, n):
+            r = recs[idx]
             if self._is_empty_record(r):
                 continue
             w_cnt = len(r.text.split())
@@ -3306,6 +3422,8 @@ class TranscriptLogger:
             else:
                 if g_start >= 0 and g_start <= entry_index <= g_last_idx:
                     return g_start, g_last_idx, " ".join(g_plains).strip()
+                if idx > entry_index:
+                    return None
                 g_start = idx
                 g_last_idx = idx
                 g_speaker = r.speaker
@@ -3542,11 +3660,12 @@ class TranscriptLogger:
         with self._records_lock:
             if not self._records:
                 return "", ""
-            orig_lines, tr_lines = self._group_records_dual_docs(self._records)
-            return (
-                ("\n".join(orig_lines) + "\n") if orig_lines else "",
-                ("\n".join(tr_lines) + "\n") if tr_lines else "",
-            )
+            snap = self._snapshot_records_for_grouping_locked()
+        orig_lines, tr_lines = self._group_records_dual_docs(snap)
+        return (
+            ("\n".join(orig_lines) + "\n") if orig_lines else "",
+            ("\n".join(tr_lines) + "\n") if tr_lines else "",
+        )
 
     @staticmethod
     def _atomic_replace_text(dest: Path, text_payload: str) -> None:
